@@ -1,0 +1,9 @@
+internal/
+draft/
+data/
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+.DS_Store
+node_modules/
