@@ -352,7 +352,11 @@
   function storageById(id) {
     return storageByIdIn(state.settings.storages, id) || state.settings.storages[0];
   }
-  function storageLabel(s) { return s && (s.name || s.id) ? (s.name || s.id) : 'local'; }
+  function storageLabel(s) {
+    if (!s) return 'local';
+    if (s.type === 'local') return tr('misc.m012');
+    return s.name || s.id || 'local';
+  }
   function storageOptions() {
     return state.settings.storages.map(function (s) {
       return { id: s.id, label: s.type === 'local' ? tr('misc.m012') : storageLabel(s) + ' (' + s.id + ')' };
