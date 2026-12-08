@@ -37,6 +37,8 @@ func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleUpload(w, r)
+	case "storages":
+		s.handleStorages(w, r, parts[1:])
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	}

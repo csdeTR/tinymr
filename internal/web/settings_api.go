@@ -27,6 +27,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		preserveSecrets(&next, current)
+		fallbackKeepStorage(&next)
 		hash, hashErr := s.store.Setting(ctx, store.KeyPlayPasswordHash)
 		hasPassword := hashErr == nil && hash != ""
 		if next.PlayPasswordOn && !hasPassword {
@@ -62,6 +63,15 @@ func (s *Server) writeSettings(w http.ResponseWriter, r *http.Request) {
 		"playPasswordSet": hashErr == nil && hash != "",
 		"adminUsername":   username,
 	})
+}
+
+func fallbackKeepStorage(next *settings.Settings) {
+	for _, storage := range next.Storages {
+		if storage.ID == next.KeepOriginalStorage {
+			return
+		}
+	}
+	next.KeepOriginalStorage = "local"
 }
 
 func preserveSecrets(next *settings.Settings, current settings.Settings) {
