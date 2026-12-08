@@ -58,6 +58,7 @@ type Storage struct {
 	URL       string `json:"url,omitempty"`
 	Username  string `json:"username,omitempty"`
 	Password  string `json:"password,omitempty"`
+	SecretSet bool   `json:"secretSet,omitempty"`
 }
 
 type Settings struct {
@@ -205,10 +206,28 @@ func (s *Settings) normalize() {
 	if s.Appearance.Mode == "" {
 		s.Appearance.Mode = "dark"
 	}
-	if len(s.Storages) == 0 {
-		s.Storages = []Storage{{ID: "local", Type: "local", Builtin: true}}
+	localFound := false
+	for i := range s.Storages {
+		if s.Storages[i].ID == "local" {
+			s.Storages[i].Type = "local"
+			s.Storages[i].Builtin = true
+			localFound = true
+		}
+	}
+	if !localFound {
+		s.Storages = append([]Storage{{ID: "local", Type: "local", Builtin: true}}, s.Storages...)
 	}
 	if s.KeepOriginalStorage == "" {
+		s.KeepOriginalStorage = "local"
+	}
+	foundStorage := false
+	for _, storage := range s.Storages {
+		if storage.ID == s.KeepOriginalStorage {
+			foundStorage = true
+			break
+		}
+	}
+	if !foundStorage {
 		s.KeepOriginalStorage = "local"
 	}
 }
@@ -255,15 +274,30 @@ func (s Settings) Validate() error {
 	if s.Dock.Hidden.OffsetY < 8 || s.Dock.Hidden.OffsetY > 24 {
 		return errors.New("dock hidden offset must be between 8 and 24")
 	}
+	ids := make(map[string]bool, len(s.Storages))
+	localFound := false
 	for _, st := range s.Storages {
 		if !validStorageID(st.ID) {
 			return fmt.Errorf("invalid storage id %q", st.ID)
 		}
+		if ids[st.ID] {
+			return fmt.Errorf("duplicate storage id %q", st.ID)
+		}
+		ids[st.ID] = true
 		switch st.Type {
 		case "local", "s3", "webdav":
 		default:
 			return fmt.Errorf("invalid storage type %q", st.Type)
 		}
+		if st.ID == "local" {
+			localFound = true
+		}
+	}
+	if !localFound {
+		return errors.New("local storage is required")
+	}
+	if !ids[s.KeepOriginalStorage] {
+		return errors.New("keep_original_storage does not exist")
 	}
 	return nil
 }

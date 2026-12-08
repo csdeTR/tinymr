@@ -29,6 +29,7 @@ type Server struct {
 	transcode     *transcode.Service
 	engine        *timeline.Engine
 	listeners     *listenerTokens
+	presence      *Presence
 	loginLimiter  *auth.Limiter
 	setupLimiter  *auth.Limiter
 	envLimiter    *auth.Limiter
@@ -45,6 +46,7 @@ func New(cfg config.Config, st *store.Store) *Server {
 		transcode:     transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
 		engine:        timeline.New(st.DB, cat),
 		listeners:     newListenerTokens(),
+		presence:      NewPresence(),
 		loginLimiter:  auth.NewLimiter(5, 5),
 		setupLimiter:  auth.NewLimiter(3, 3),
 		envLimiter:    auth.NewLimiter(10, 10),
@@ -79,6 +81,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleHistory(w, r)
 	case r.URL.Path == "/api/listen/auth":
 		s.handleListenAuth(w, r)
+	case r.URL.Path == "/api/listen/ping":
+		s.handleListenPing(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/stream/"):
 		s.handleStream(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/segment/"):
@@ -109,6 +113,10 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		s.handleSession(w, r)
 	case "/api/admin/account":
 		s.handleAccount(w, r)
+	case "/api/admin/settings":
+		s.handleSettings(w, r)
+	case "/api/admin/play-password":
+		s.handlePlayPassword(w, r)
 	default:
 		if _, _, ok := s.requireAdmin(w, r); !ok {
 			return

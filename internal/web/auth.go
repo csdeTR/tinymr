@@ -329,10 +329,12 @@ func (s *Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	listeners := s.presence.List(time.Now())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"username":  session.Username,
-		"expiresAt": session.ExpiresAt,
-		"listeners": []any{},
+		"username":      session.Username,
+		"expiresAt":     session.ExpiresAt,
+		"listeners":     listeners,
+		"listenerCount": len(listeners),
 	})
 }
 

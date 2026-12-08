@@ -30,6 +30,18 @@ func (t *listenerTokens) add(hash string, expiresAt int64) {
 	t.tokens[hash] = expiresAt
 }
 
+func (t *listenerTokens) clear() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.tokens = make(map[string]int64)
+}
+
+func (t *listenerTokens) remove(hash string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.tokens, hash)
+}
+
 func (t *listenerTokens) valid(hash string, now int64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -161,8 +173,85 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"current":    status.Current,
 		"cache":      status.Cache,
+		"listeners":  s.presence.Count(time.Now()),
 		"serverTime": time.Now().UnixMilli(),
 	})
+}
+
+func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		Mode string `json:"mode"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.Mode != "live" && body.Mode != "cache" {
+		body.Mode = "live"
+	}
+	now := time.Now()
+	hash := s.listeners.hashFor(r)
+	if hash != "" && s.presence.Revoked(hash, now) {
+		s.listeners.remove(hash)
+		writeError(w, http.StatusUnauthorized, "listener_disconnected", "该听众已被断开。")
+		return
+	}
+	required, _, err := s.listenRequired(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "读取访问设置失败。")
+		return
+	}
+	if required {
+		if hash == "" || !s.listeners.valid(hash, now.UnixMilli()) {
+			writeError(w, http.StatusUnauthorized, "listen_password", "请先输入收听密码。")
+			return
+		}
+	} else if hash == "" || !s.listeners.valid(hash, now.UnixMilli()) {
+		hash, _ = s.ensureListenToken(w, r)
+		if hash == "" {
+			writeError(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。")
+			return
+		}
+	}
+	listener := s.presence.Touch(hash, clientIP(r, s.cfg.TrustProxy), r.UserAgent(), body.Mode, now)
+	status, err := s.engine.Status(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal", "读取播放状态失败。")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"current":    status.Current,
+		"cache":      status.Cache,
+		"listeners":  s.presence.Count(now),
+		"me":         listener,
+		"serverTime": now.UnixMilli(),
+	})
+}
+
+func (s *Server) handleListeners(w http.ResponseWriter, r *http.Request, parts []string) {
+	if len(parts) == 0 {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		listeners := s.presence.List(time.Now())
+		writeJSON(w, http.StatusOK, map[string]any{"listeners": listeners})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "disconnect" && r.Method == http.MethodPost {
+		hash, ok := s.presence.Disconnect(parts[0], time.Now())
+		if !ok {
+			writeError(w, http.StatusNotFound, "not_found", "听众不存在。")
+			return
+		}
+		s.listeners.remove(hash)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {

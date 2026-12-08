@@ -1,0 +1,183 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+	"time"
+
+	"github.com/csdeTR/tinymr/internal/settings"
+)
+
+func setupAdmin(t *testing.T, srv *Server) *http.Cookie {
+	t.Helper()
+	rec := postJSON(t, srv, "/api/admin/setup", setupRequest{
+		Username: "admin", Password: "tinyradio", Brand: "Test", Language: "zh-CN",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	return rec.Result().Cookies()[0]
+}
+
+func TestSettingsMaskAndPlayPassword(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+
+	cfg := settings.Default()
+	cfg.Storages = append(cfg.Storages, settings.Storage{
+		ID: "remote", Type: "s3", SecretKey: "top-secret", Endpoint: "https://example.com",
+	})
+	rec := postJSON(t, srv, "/api/admin/settings", cfg, admin)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("settings POST status = %d", rec.Code)
+	}
+
+	raw, _ := json.Marshal(cfg)
+	req := jsonRequest("PATCH", "/api/admin/settings", raw, admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("settings PATCH status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings        settings.Settings `json:"settings"`
+		PlayPasswordSet bool              `json:"playPasswordSet"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	remote := findStorage(payload.Settings.Storages, "remote")
+	if remote == nil || remote.SecretKey != "" || !remote.SecretSet {
+		t.Fatalf("secret not masked: %+v", remote)
+	}
+
+	rec = postJSON(t, srv, "/api/admin/play-password", map[string]string{"password": "listenpass"}, admin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("set play password status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = getJSON(t, srv, "/api/admin/settings", admin)
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.PlayPasswordSet || !payload.Settings.PlayPasswordOn {
+		t.Fatalf("play password not enabled: %+v", payload)
+	}
+
+	rec = postJSON(t, srv, "/api/listen/ping", map[string]string{"mode": "live"}, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("ping without password status = %d", rec.Code)
+	}
+	rec = postJSON(t, srv, "/api/listen/auth", map[string]string{"password": "listenpass"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("listen auth status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	listenCookie := rec.Result().Cookies()[0]
+	rec = postJSON(t, srv, "/api/listen/ping", map[string]string{"mode": "live"}, listenCookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = getJSON(t, srv, "/api/admin/listeners", admin)
+	var listeners struct {
+		Listeners []Listener `json:"listeners"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &listeners); err != nil {
+		t.Fatal(err)
+	}
+	if len(listeners.Listeners) != 1 {
+		t.Fatalf("listeners = %+v", listeners.Listeners)
+	}
+	id := listeners.Listeners[0].ID
+	rec = postJSON(t, srv, "/api/admin/listeners/"+id+"/disconnect", map[string]bool{}, admin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("disconnect status = %d", rec.Code)
+	}
+	rec = postJSON(t, srv, "/api/listen/ping", map[string]string{"mode": "live"}, listenCookie)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("ping after disconnect status = %d", rec.Code)
+	}
+
+	req = jsonRequest("DELETE", "/api/admin/play-password", nil, admin)
+	res = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("disable play password status = %d body=%s", res.Code, res.Body.String())
+	}
+}
+
+func TestSettingsPartialPatchKeepsFields(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	req := jsonRequest("PATCH", "/api/admin/settings", []byte(`{"brand":"Renamed"}`), admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("patch status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings settings.Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Settings.Brand != "Renamed" || payload.Settings.CacheSeconds != 180 || payload.Settings.Dock.Active.BgAlpha != 0.72 {
+		t.Fatalf("partial patch lost defaults: %+v", payload.Settings)
+	}
+}
+
+func TestPingTracksListeners(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	rec := postJSON(t, srv, "/api/listen/ping", map[string]string{"mode": "cache"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ping status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != listenCookie {
+		t.Fatal("listen cookie missing")
+	}
+	for i := 0; i < 3; i++ {
+		time.Sleep(time.Millisecond)
+		rec = postJSON(t, srv, "/api/listen/ping", map[string]string{"mode": "live"}, cookies[0])
+		if rec.Code != http.StatusOK {
+			t.Fatalf("repeat ping status = %d", rec.Code)
+		}
+	}
+	rec = getJSON(t, srv, "/api/admin/listeners", admin)
+	var payload struct {
+		Listeners []Listener `json:"listeners"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if len(payload.Listeners) != 1 || payload.Listeners[0].Mode != "live" {
+		t.Fatalf("presence not updated: %+v", payload.Listeners)
+	}
+}
+
+func findStorage(storages []settings.Storage, id string) *settings.Storage {
+	for i := range storages {
+		if storages[i].ID == id {
+			return &storages[i]
+		}
+	}
+	return nil
+}
+
+func jsonRequest(method, path string, body []byte, cookie *http.Cookie) *http.Request {
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TMR-CSRF", "1")
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	return req
+}
