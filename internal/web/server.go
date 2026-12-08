@@ -87,6 +87,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleStream(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/segment/"):
 		s.handleSegment(w, r)
+	case strings.HasPrefix(r.URL.Path, "/media/"):
+		s.handleMedia(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/admin"):
 		if !s.checkCSRF(w, r) {
 			return
@@ -102,6 +104,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/admin/assets/") {
+		if _, _, ok := s.requireAdmin(w, r); !ok {
+			return
+		}
+		s.handleAssetUpload(w, r)
+		return
+	}
 	switch r.URL.Path {
 	case "/api/admin/setup":
 		s.handleSetup(w, r)
@@ -207,6 +216,10 @@ func contentTypeFor(name string) string {
 		return "font/ttf"
 	case ".woff2":
 		return "font/woff2"
+	case ".woff":
+		return "font/woff"
+	case ".otf":
+		return "font/otf"
 	default:
 		return "application/octet-stream"
 	}
@@ -218,7 +231,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https://dist.csdetr.dpdns.org; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			h.Set("Cache-Control", "no-store")
 		}

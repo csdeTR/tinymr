@@ -3,7 +3,7 @@
 
   var tr = window.t;
   var STORE_KEY = 'tinymr-proto-v1';
-  var SPEED = 30;
+  var SPEED = 1;
   var IDLE_MS = 15000;
   var APP_VERSION = '0.1.0';
   var DEFAULT_BRAND = 'Tiny Music Radio';
@@ -12,6 +12,187 @@
   var DEFAULT_FONT_FAMILY = 'MiSans VF';
   var SYSTEM_FONT_STACK = 'ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
   var REPO_URL = 'https://github.com/csdeTR/tinymr';
+
+  var player = { playing: false, hls: null, mode: 'live', unlocked: false, loading: false, lastTrackId: '' };
+  var audioEl = null;
+
+  async function api(path, options) {
+    options = options || {};
+    var headers = options.headers || {};
+    if (options.body && typeof options.body !== 'string' && !(options.body instanceof FormData)) {
+      headers['Content-Type'] = 'application/json';
+      options.body = JSON.stringify(options.body);
+    }
+    if ((options.method || 'GET') !== 'GET') headers['X-TMR-CSRF'] = '1';
+    options.headers = headers;
+    options.credentials = 'same-origin';
+    var res = await fetch(path, options);
+    var data = null;
+    try { data = await res.json(); } catch (e) { /* 空响应 */ }
+    if (!res.ok) {
+      var msg = data && data.error ? data.error.message : tr('play.m052');
+      var err = new Error(msg);
+      err.status = res.status;
+      err.code = data && data.error ? data.error.code : '';
+      throw err;
+    }
+    return data;
+  }
+
+  function adaptSettings(pub) {
+    if (!pub) return;
+    state.brand = pub.brand || DEFAULT_BRAND;
+    var s = pub;
+    s.aboutMarkdown = pub.pageInfo || '';
+    if (!s.storages || !s.storages.length) {
+      s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }];
+    }
+    if (!s.dock) s.dock = { alwaysActive: false, active: { bgAlpha: 0.72, alpha: 1, scale: 1 }, hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 } };
+    if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
+    state.settings = s;
+  }
+
+  function adaptCurrent(cur) {
+    if (!cur || !cur.trackId) return { playing: false, startedAt: 0, trackId: null, title: '', artist: '', album: '', offsetSec: 0, durationMs: 0 };
+    return {
+      playing: !!cur.playing, startedAt: cur.playing ? Date.now() : 0, trackId: cur.trackId,
+      title: cur.title || '', artist: cur.artist || '', album: cur.album || '',
+      offsetSec: (Number(cur.positionMs) || 0) / 1000, durationMs: Number(cur.durationMs) || 0
+    };
+  }
+
+  function ensureAudio() {
+    if (audioEl) return;
+    audioEl = document.createElement('audio');
+    audioEl.preload = 'none';
+    audioEl.id = 'tmr-audio';
+    document.body.appendChild(audioEl);
+  }
+
+  function updatePlayButton() {
+    var btn = $('.play-btn');
+    if (!btn) return;
+    btn.classList.toggle('stop', player.playing);
+    btn.innerHTML = icon(player.playing ? 'pause' : 'play');
+    btn.setAttribute('aria-label', player.playing ? tr('play.m005') : tr('play.m006'));
+  }
+
+  function passwordPrompt() {
+    if ($('#pp')) return;
+    openModal(
+      modalHead(tr('play.m018'), tr('play.m019')) +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="pp">' + tr('play.m020') + '</label><input class="input" id="pp" type="password" placeholder="' + tr('play.m021') + '"></div>' +
+      '<p class="hint" id="pp-err" style="color:var(--danger);min-height:16px"></p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m022') + '</button><button class="btn btn-primary" data-action="play-unlock">' + tr('play.m023') + '</button></div>'
+    );
+  }
+
+  function destroyPlayer() {
+    if (player.hls) {
+      try { player.hls.destroy(); } catch (e) { /* 忽略 */ }
+      player.hls = null;
+    }
+    if (audioEl) {
+      try { audioEl.pause(); } catch (e) { /* 忽略 */ }
+      audioEl.removeAttribute('src');
+      try { audioEl.load(); } catch (e) { /* 忽略 */ }
+    }
+    player.playing = false;
+  }
+
+  async function startAudio() {
+    ensureAudio();
+    if (state.settings.playPasswordOn && !player.unlocked) { passwordPrompt(); return; }
+    if (!state.current || !state.current.trackId) { toast(tr('play.m051')); return; }
+    if (player.loading) return;
+    player.loading = true;
+    var mode = player.mode === 'cache' ? 'cache' : 'live';
+    try {
+      var head = await fetch('/api/stream/' + mode + '.m3u8', { method: 'HEAD', credentials: 'same-origin' });
+      if (head.status === 401) {
+        player.loading = false;
+        player.unlocked = false;
+        passwordPrompt();
+        return;
+      }
+      if (!head.ok) {
+        var msg = tr('play.m052');
+        try { var data = await head.json(); if (data && data.error) msg = data.error.message; } catch (e) { /* 忽略 */ }
+        throw new Error(msg);
+      }
+      var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
+      destroyPlayer();
+      var url = '/api/stream/' + mode + '.m3u8';
+      if (window.Hls && window.Hls.isSupported()) {
+        var hls = new Hls({
+          liveSyncDurationCount: segmentCount,
+          liveMaxLatencyDurationCount: segmentCount + 2,
+          maxBufferLength: mode === 'cache' ? Math.max(30, Number(state.settings.cacheSeconds) + 10) : 30,
+          backBufferLength: 30,
+          enableWorker: true
+        });
+        hls.on(Hls.Events.MANIFEST_PARSED, function () {
+          if (!audioEl) return;
+          audioEl.play().catch(function () {
+            player.playing = false;
+            updatePlayButton();
+          });
+        });
+        hls.on(Hls.Events.ERROR, function (_, data) {
+          if (!data || !data.fatal) return;
+          player.playing = false;
+          player.loading = false;
+          updatePlayButton();
+          toast(tr('play.m052'));
+        });
+        hls.loadSource(url);
+        hls.attachMedia(audioEl);
+        player.hls = hls;
+      } else {
+        audioEl.src = url;
+        await audioEl.play();
+      }
+      player.playing = true;
+      player.loading = false;
+      updatePlayButton();
+    } catch (e) {
+      player.loading = false;
+      player.playing = false;
+      updatePlayButton();
+      toast(e.message || tr('play.m052'));
+    }
+  }
+
+  function pauseAudio() {
+    if (audioEl) {
+      try { audioEl.pause(); } catch (e) { /* 忽略 */ }
+    }
+    if (player.hls && player.hls.stopLoad) {
+      try { player.hls.stopLoad(); } catch (e) { /* 忽略 */ }
+    }
+    player.playing = false;
+    updatePlayButton();
+  }
+
+  async function pingPlay() {
+    try {
+      var data = await api('/api/listen/ping', { method: 'POST', body: { mode: player.mode } });
+      var oldID = state.current && state.current.trackId;
+      state.current = adaptCurrent(data.current);
+      state.cacheInfo = data.cache || null;
+      state.listenersCount = Number(data.listeners) || 0;
+      player.unlocked = true;
+      var globe = $('.online-globe b');
+      if (globe) globe.textContent = state.listenersCount;
+      if (oldID !== state.current.trackId && routeName() === 'play') renderPlay();
+      var cacheStatus = $('#cache-status');
+      if (cacheStatus) cacheStatus.textContent = cacheHint();
+    } catch (e) {
+      if (e.status === 401 && state.settings.playPasswordOn) player.unlocked = false;
+    }
+  }
 
   var DEFAULT_ABOUT = [
     '# Tiny Music Radio',
@@ -140,7 +321,7 @@
     return {
       version: 1,
       brand: DEFAULT_BRAND,
-      admin: { setup: false, username: 'admin', password: 'tinyradio' },
+      admin: { setup: false, username: '' },
       loggedIn: false,
       playMode: 'live',
       playUnlocked: false,
@@ -361,9 +542,62 @@
     } catch (e) { return null; }
   }
 
-  var state = loadState() || seed();
+  var state = emptyState();
+
+  function emptyState() {
+    return {
+      version: 1,
+      brand: DEFAULT_BRAND,
+      admin: { setup: false, username: '' },
+      loggedIn: false,
+      playMode: 'live',
+      playUnlocked: false,
+      playCount: 0,
+      listenersCount: 0,
+      cacheInfo: null,
+      settings: {
+        bitrate: 128,
+        cacheSeconds: 180,
+        cacheMode: 'deferred',
+        playPasswordOn: false,
+        autoShuffle: true,
+        keepOriginal: false,
+        keepOriginalStorage: 'local',
+        displayOrder: 'stacked',
+        language: DEFAULT_LANG,
+        motion: true,
+        showAdmin: true,
+        idleWakePx: 500,
+        sidebarWidth: 224,
+        dock: {
+          alwaysActive: false,
+          active: { bgAlpha: 0.72, alpha: 1, scale: 1 },
+          hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 }
+        },
+        aboutMarkdown: DEFAULT_ABOUT,
+        storages: [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }],
+        appearance: {
+          mode: 'dark',
+          font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' },
+          dark: { accent: '#ffb46b', playBg: '', adminBg: '' },
+          light: { accent: '#b25a1f', playBg: '', adminBg: '' }
+        }
+      },
+      onboarding: { step: 0, env: { checked: false, checking: false, ffmpeg: {}, ffprobe: {} } },
+      tracks: [],
+      dirs: [],
+      playlists: [],
+      queue: [],
+      current: { playing: false, startedAt: 0, trackId: null, title: '', artist: '', album: '', offsetSec: 0, durationMs: 0 },
+      history: [],
+      incoming: [],
+      streamStartedAt: 0,
+      cacheReadyAt: 0
+    };
+  }
+
   function save() {
-    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* 忽略容量问题 */ }
+    /* 服务端为唯一数据源，本地不再持久化业务状态。 */
   }
 
   function trackById(id) {
@@ -371,7 +605,8 @@
     return null;
   }
   function playlistById(id) {
-    for (var i = 0; i < state.playlists.length; i++) if (state.playlists[i].id === id) return state.playlists[i];
+    if (id == null) return null;
+    for (var i = 0; i < state.playlists.length; i++) if (String(state.playlists[i].id) === String(id)) return state.playlists[i];
     return null;
   }
   function settingsPathSet(key, val) {
@@ -414,13 +649,11 @@
 
   function cacheTotalSec() { return Math.max(60, Number(state.settings.cacheSeconds) || 180); }
   function cacheRemainingSec() {
-    if (state.settings.cacheMode === 'immediate') return 0;
-    if (!state.cacheReadyAt) return cacheTotalSec();
-    return Math.max(0, Math.ceil((state.cacheReadyAt - Date.now()) / 1000 * SPEED));
+    if (!state.cacheInfo) return cacheTotalSec();
+    return Math.max(0, Number(state.cacheInfo.remainingSeconds) || 0);
   }
   function cacheIsReady() {
-    if (state.settings.cacheMode === 'immediate') return true;
-    return !!state.cacheReadyAt && Date.now() >= state.cacheReadyAt;
+    return !!(state.cacheInfo && state.cacheInfo.ready);
   }
   function fmtDur2(sec) {
     sec = Math.max(0, Math.round(Number(sec) || 0));
@@ -474,13 +707,12 @@
     if (!t) return null;
     return { title: e.title || t.title, artist: e.artist || t.artist, album: e.album || t.album, track: t };
   }
-  function currentMeta() { return entryMeta(state.current); }
+  function currentMeta() {
+    if (!state.current || !state.current.trackId) return null;
+    return { title: state.current.title, artist: state.current.artist, album: state.current.album, track: { duration: (Number(state.current.durationMs) || 0) / 1000 } };
+  }
 
-  var LISTENERS = [
-    { device: 'Chrome / macOS', ip: '192.168.1.24', mode: tr('misc.m013'), joinedAt: Date.now() - 12 * 60000 },
-    { device: 'Safari / iPhone', ip: '192.168.1.31', mode: tr('misc.m015'), joinedAt: Date.now() - 6 * 60000 },
-    { device: 'Firefox / Linux', ip: '192.168.1.8', mode: tr('misc.m017'), joinedAt: Date.now() - 2 * 60000 }
-  ];
+  var LISTENERS = [];
 
   var ui = {
     selected: {},
@@ -618,7 +850,7 @@
 
     if (f.source === 'local' && f.dataUrl) {
       if (link) link.remove();
-      style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + f.dataUrl + '");font-display:swap;}';
+      style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + (f.url || f.dataUrl).replace(/"/g, '%22') + '");font-display:swap;}';
     } else if ((f.source === 'url' || f.source === 'mirror') && f.url) {
       if (/\.css($|\?)/i.test(f.url)) {
         style.textContent = '';
@@ -921,14 +1153,14 @@
   }
 
   function renderPlay() {
-    var playing = !!(state.current.playing && state.current.trackId);
+    var playing = !!player.playing;
     var dock = state.settings.dock;
     var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="#/admin" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
     $('#app').innerHTML =
       '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
       '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
       '<header class="play-top">' + renderTopText() + '</header>' +
-      '<button class="online-globe" data-action="globe-info" aria-label="' + tr('play.m004') + '">' + icon('globe') + '<b>' + LISTENERS.length + '</b></button>' +
+      '<button class="online-globe" data-action="globe-info" aria-label="' + tr('play.m004') + '">' + icon('globe') + '<b>' + (state.listenersCount || 0) + '</b></button>' +
       '<main class="play-center">' +
       '<button class="play-btn' + (playing ? ' stop' : '') + '" data-action="toggle-play" aria-label="' + (playing ? tr('play.m005') : tr('play.m006')) + '">' + icon(playing ? 'pause' : 'play') + '</button>' +
       '</main>' +
@@ -1055,48 +1287,48 @@
   }
 
   function globeInfo() {
-    var names = LISTENERS.map(function (l) { return l.device; }).join('，');
-    toast(tr('play.m016') + ' ' + LISTENERS.length + ' ' + tr('play.m017') + names + '。');
+    toast(tr('play.m050', { n: state.listenersCount || 0 }));
   }
 
   function togglePlay() {
-    if (state.current.playing) pausePlayback();
-    else playStart();
+    if (player.playing) pauseAudio();
+    else startAudio();
   }
 
-  function playStart() {
-    if (state.settings.playPasswordOn && !state.playUnlocked) {
-      openModal(
-        modalHead(tr('play.m018'), tr('play.m019')) +
-        '<div class="modal-body">' +
-        '<div class="field"><label for="pp">' + tr('play.m020') + '</label><input class="input" id="pp" type="password" placeholder="' + tr('play.m021') + '"></div>' +
-        '<p class="hint" id="pp-err" style="color:var(--danger);min-height:16px"></p>' +
-        '</div>' +
-        '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m022') + '</button><button class="btn btn-primary" data-action="play-unlock">' + tr('play.m023') + '</button></div>'
-      );
+  async function playStart() {
+    if (state.settings.playPasswordOn && !player.unlocked) {
+      passwordPrompt();
       return;
     }
-    beginPlay();
+    await startAudio();
   }
 
-  function unlockPlay() {
+  async function unlockPlay() {
     var input = $('#pp');
     if (!input) return;
-    if (input.value !== state.settings.playPassword) {
-      $('#pp-err').textContent = tr('play.m024');
-      return;
+    try {
+      await api('/api/listen/auth', { method: 'POST', body: { password: input.value } });
+      player.unlocked = true;
+      await pingPlay();
+      closeModal();
+      await startAudio();
+    } catch (e) {
+      var err = $('#pp-err');
+      if (err) err.textContent = e.message || tr('play.m055');
     }
-    state.playUnlocked = true;
-    save();
-    closeModal();
-    beginPlay();
   }
 
-  function openHistory() {
-    var rows = state.history.slice(0, 20).map(function (h, i) {
-      var t = trackById(h.trackId);
-      if (!t) return '';
-      return '<div class="history-row"><span class="idx">' + (i + 1) + '</span><span class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + '</span></span><span class="at">' + fmtClock(h.at) + '</span></div>';
+  async function openHistory() {
+    var items = [];
+    try {
+      var data = await api('/api/history');
+      items = data.history || [];
+    } catch (e) {
+      toast(e.message);
+      return;
+    }
+    var rows = items.slice(0, 20).map(function (h, i) {
+      return '<div class="history-row"><span class="idx">' + (i + 1) + '</span><span class="t-title"><b>' + esc(h.title) + '</b><span>' + esc(h.artist) + '</span></span><span class="at">' + fmtClock(h.startedAt) + '</span></div>';
     }).join('');
     openModal(
       modalHead(tr('play.m025'), tr('play.m026') + ' 200 ' + tr('play.m027')) +
@@ -1107,13 +1339,13 @@
 
   function cacheHint() {
     var total = cacheTotalSec();
-    if (!state.streamStartedAt) return tr('play.cachePrepare', { sec: total });
+    if (!state.current || !state.current.trackId) return tr('play.cachePrepare', { sec: total });
     if (cacheIsReady()) return state.settings.cacheMode === 'immediate' ? tr('play.m030') : tr('play.m031');
     return tr('play.m032') + ' ' + cacheRemainingSec() + ' ' + tr('play.m033') + ' ' + total + ' ' + tr('play.m034');
   }
 
   function openListenSettings() {
-    var mode = state.playMode || 'live';
+    var mode = player.mode || 'live';
     var ready = cacheIsReady();
     openModal(
       modalHead(tr('play.m035'), tr('play.m036') + ' 8 ' + tr('play.m037')) +
@@ -1133,11 +1365,12 @@
       toast(tr('play.m044'));
       return;
     }
-    state.playMode = mode === 'cache' ? 'cache' : 'live';
-    save();
+    var wasPlaying = player.playing;
+    player.mode = mode === 'cache' ? 'cache' : 'live';
+    state.playMode = player.mode;
     closeModal();
-    render();
-    toast(state.playMode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
+    toast(player.mode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
+    if (wasPlaying) startAudio();
   }
 
   function inlineMd(s) {
@@ -1203,7 +1436,6 @@
       (opts.hideBrand ? '' : '<div class="auth-brand">' + esc(state.brand) + '</div>') +
       '<h1>' + title + '</h1><p class="sub">' + sub + '</p>' +
       body + foot +
-      '<div class="demo-note">' + tr('auth.m001') + '</div>' +
       '</div></div>';
   }
 
@@ -1215,39 +1447,27 @@
       '</div>';
   }
 
-  function startSetupEnvCheck(fp, pp) {
+  async function startSetupEnvCheck(fp, pp) {
     var ob = state.onboarding;
-    if (fp == null) fp = (($('#env-ffmpeg') || {}).value) || ((ob.env.ffmpeg && ob.env.ffmpeg.path) || '/usr/bin/ffmpeg');
-    if (pp == null) pp = (($('#env-ffprobe') || {}).value) || ((ob.env.ffprobe && ob.env.ffprobe.path) || '/usr/bin/ffprobe');
+    if (fp == null) fp = (($('#env-ffmpeg') || {}).value) || ((ob.env.ffmpeg && ob.env.ffmpeg.path) || 'ffmpeg');
+    if (pp == null) pp = (($('#env-ffprobe') || {}).value) || ((ob.env.ffprobe && ob.env.ffprobe.path) || 'ffprobe');
     ob.env.checking = true;
     ui.envChecking = true;
     renderSetup();
-    setTimeout(function () {
-      simulateEnvCheck(fp, pp);
-      ob.env.checking = false;
-      ui.envChecking = false;
-      save();
-      if (routeName() === 'admin/setup') renderSetup();
-    }, 800);
-  }
-
-  function simulateEnvCheck(ffmpegPath, ffprobePath) {
-    var env = state.onboarding.env;
-    function probe(path, name) {
-      path = String(path || '').trim();
-      var valid = /^\//.test(path) && path.indexOf(name) >= 0 && path.indexOf('missing') < 0;
-      var version = '7.1.5';
-      var vm = path.match(/(\d+)\.(\d+)/);
-      if (vm) {
-        version = vm[1] + '.' + vm[2] + '.0';
-        valid = valid && Number(vm[1]) >= 7;
-      }
-      return { path: path, version: valid ? version : '', ok: valid };
+    try {
+      var query = '?ffmpeg=' + encodeURIComponent(fp) + '&ffprobe=' + encodeURIComponent(pp);
+      var data = await api('/api/setup/env' + query);
+      ob.env.ffmpeg = data.ffmpeg || { ok: false, path: fp, error: '' };
+      ob.env.ffprobe = data.ffprobe || { ok: false, path: pp, error: '' };
+      ob.env.checked = true;
+    } catch (e) {
+      ob.env.ffmpeg = { ok: false, path: fp, error: e.message };
+      ob.env.ffprobe = { ok: false, path: pp, error: e.message };
+      ob.env.checked = true;
     }
-    env.ffmpeg = probe(ffmpegPath, 'ffmpeg');
-    env.ffprobe = probe(ffprobePath, 'ffprobe');
-    env.checked = true;
-    save();
+    ob.env.checking = false;
+    ui.envChecking = false;
+    if (routeName() === 'admin/setup') renderSetup();
   }
 
   function renderSetup() {
@@ -1277,7 +1497,7 @@
         '</div>' +
         '<div class="field"><label for="env-ffmpeg">ffmpeg ' + tr('auth.m017') + '</label><input class="input" id="env-ffmpeg" value="' + esc((env.ffmpeg && env.ffmpeg.path) || '/usr/bin/ffmpeg') + '"></div>' +
         '<div class="field"><label for="env-ffprobe">ffprobe ' + tr('auth.m018') + '</label><input class="input" id="env-ffprobe" value="' + esc((env.ffprobe && env.ffprobe.path) || '/usr/bin/ffprobe') + '"></div>' +
-        '<p class="hint">' + tr('auth.m019') + ' Go ' + tr('auth.m020') + '</p>' +
+        '<p class="hint">' + tr('auth.m019') + tr('auth.m020') + '</p>' +
         '<p class="hint" id="env-error" style="color:var(--danger);min-height:16px"></p>';
       foot =
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
@@ -1288,12 +1508,12 @@
         setupSteps(step) +
         '<div class="field"><label for="sb">' + tr('auth.m028') + '</label><input class="input" id="sb" value="' + esc(state.brand) + '"></div>' +
         '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="admin"></div>' +
-        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" placeholder="' + tr('auth.m031') + ' 6 ' + tr('auth.m032') + '"></div>' +
+        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" placeholder="' + tr('auth.m031') + ' 8 ' + tr('auth.m032') + '"></div>' +
         '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password"></div>' +
         '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
         '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
       foot =
-        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m037') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m038') + '</button><button class="btn" data-action="demo-admin">' + tr('auth.m039') + '</button></div>' +
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m037') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m038') + '</button></div>' +
         '<div class="auth-foot"><a href="#/play">' + tr('auth.m040') + '</a></div>';
     }
     $('#app').innerHTML = authShell(tr('auth.m041'), sub, body, foot, { hideBrand: true });
@@ -1304,7 +1524,7 @@
     }
   }
 
-  function setupSubmit() {
+  async function setupSubmit() {
     var brand = (($('#sb') || {}).value || '').trim() || DEFAULT_BRAND;
     var u = (($('#su') || {}).value || '').trim();
     var p = ($('#sp') || {}).value || '';
@@ -1312,48 +1532,46 @@
     var about = (($('#sabout') || {}).value || '').trim();
     var err = $('#se');
     if (!u) { err.textContent = tr('auth.m042'); return; }
-    if (p.length < 6) { err.textContent = tr('auth.m043') + ' 6 ' + tr('auth.m044'); return; }
+    if (p.length < 8) { err.textContent = tr('auth.m043') + ' 8 ' + tr('auth.m044'); return; }
     if (p !== p2) { err.textContent = tr('auth.m045'); return; }
-    state.brand = brand;
-    if (about) state.settings.aboutMarkdown = about;
-    state.admin = { setup: true, username: u, password: p };
-    state.loggedIn = true;
-    state.onboarding.step = 3;
-    save();
-    applyAppearance();
-    toast(tr('auth.m046'));
-    navigate('#/admin/queue');
-  }
-
-  function demoAdmin() {
-    state.admin = { setup: true, username: 'admin', password: 'tinyradio' };
-    state.loggedIn = true;
-    state.onboarding.step = 3;
-    save();
-    toast(tr('auth.m047') + ' admin / tinyradio');
-    navigate('#/admin/queue');
+    try {
+      await api('/api/admin/setup', { method: 'POST', body: { username: u, password: p, brand: brand, language: 'zh-CN', pageInfo: about || state.settings.aboutMarkdown } });
+      state.brand = brand;
+      if (about) state.settings.aboutMarkdown = about;
+      state.admin = { setup: true, username: u };
+      state.loggedIn = true;
+      state.onboarding.step = 3;
+      await refreshAdmin();
+      applyAppearance();
+      toast(tr('auth.m046'));
+      navigate('#/admin/queue');
+    } catch (e) {
+      err.textContent = e.message;
+    }
   }
 
   function renderLogin() {
     $('#app').innerHTML = authShell(tr('auth.m048'), tr('auth.m049'),
-      '<div class="field"><label for="lu">' + tr('auth.m050') + '</label><input class="input" id="lu" value="admin"></div>' +
-      '<div class="field"><label for="lp">' + tr('auth.m051') + '</label><input class="input" id="lp" type="password"></div>' +
+      '<div class="field"><label for="lu">' + tr('auth.m050') + '</label><input class="input" id="lu" autocomplete="username"></div>' +
+      '<div class="field"><label for="lp">' + tr('auth.m051') + '</label><input class="input" id="lp" type="password" autocomplete="current-password"></div>' +
       '<p class="hint" id="le" style="color:var(--danger);min-height:16px"></p>',
       '<button class="btn btn-primary" data-action="login-submit">' + tr('auth.m052') + '</button>' +
-      '<div class="auth-foot"><a href="#/admin/setup">' + tr('auth.m053') + '</a><a href="#/play">' + tr('auth.m054') + '</a></div>' +
-      '<div class="demo-note" style="border-top:0;padding-top:0">' + tr('auth.m055') + ' <code>admin</code> / <code>tinyradio</code>。</div>');
+      '<div class="auth-foot"><a href="#/play">' + tr('auth.m054') + '</a></div>');
   }
 
-  function loginSubmit() {
+  async function loginSubmit() {
     var u = ($('#lu') || {}).value || '';
     var p = ($('#lp') || {}).value || '';
-    if (u !== state.admin.username || p !== state.admin.password) {
-      $('#le').textContent = tr('auth.m056');
-      return;
+    try {
+      await api('/api/admin/login', { method: 'POST', body: { username: u, password: p } });
+      state.loggedIn = true;
+      state.admin.username = u;
+      await refreshAdmin();
+      navigate('#/admin/queue');
+    } catch (e) {
+      var err = $('#le');
+      if (err) err.textContent = e.message;
     }
-    state.loggedIn = true;
-    save();
-    navigate('#/admin/queue');
   }
 
   /* ---------- 管理端骨架 ---------- */
@@ -1373,7 +1591,6 @@
       navItem('library', tr('admin.m004'), 'folder', sub === 'library') +
       navItem('import', tr('admin.m005'), 'upload', sub === 'import') +
       navItem('settings', tr('admin.m006'), 'settings', sub === 'settings') +
-      '<div class="side-foot">' + tr('admin.m007') + '<br>' + tr('admin.m008') + '</div>' +
       '<div class="side-resizer" data-resizer></div>' +
       '</aside>' +
       '<div class="drawer-veil" id="drawer-veil" data-action="close-drawer"></div>' +
@@ -1381,7 +1598,7 @@
       '<button class="btn-icon menu-btn" data-action="toggle-drawer" aria-label="' + tr('admin.m009') + '">' + icon('menu') + '</button>' +
       '<span class="brand-label">' + esc(state.brand) + '</span>' +
       '<div class="topbar-right">' +
-      '<span class="online">' + LISTENERS.length + ' ' + tr('admin.m010') + '</span>' +
+      '<span class="online">' + (state.listenersCount || 0) + ' ' + tr('admin.m010') + '</span>' +
       '<a class="btn btn-ghost btn-sm" href="#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
       '<button class="btn btn-ghost btn-sm" data-action="logout">' + icon('logout') + '<span class="lbl">' + tr('admin.m012') + '</span></button>' +
       '</div></header>' +
@@ -1406,7 +1623,7 @@
       function up() {
         document.removeEventListener('mousemove', move);
         document.removeEventListener('mouseup', up);
-        save();
+        persistSettingsNow();
       }
       document.addEventListener('mousemove', move);
       document.addEventListener('mouseup', up);
@@ -1467,7 +1684,7 @@
       '<div class="stat"><div class="k">' + tr('queue.m009') + '</div><div class="v">' + state.queue.length + ' ' + tr('queue.m010') + '</div></div>' +
       '<div class="stat"><div class="k">' + tr('queue.m011') + '</div><div class="v">' + state.playCount + '</div></div>' +
       '<div class="stat"><div class="k">' + tr('queue.m012') + '</div><div class="v" style="font-size:15px">' + (state.settings.autoShuffle ? tr('queue.m013') : tr('queue.m014')) + '</div></div>' +
-      '<div class="stat"><div class="k">' + tr('queue.m015') + '</div><div class="v">' + LISTENERS.length + ' ' + tr('queue.m016') + '</div></div>' +
+      '<div class="stat"><div class="k">' + tr('queue.m015') + '</div><div class="v">' + (state.listenersCount || 0) + ' ' + tr('queue.m016') + '</div></div>' +
       '</div>' +
       '<div class="card now-card" style="margin-bottom:14px">' +
       (cur ?
@@ -1476,7 +1693,7 @@
         '<button class="btn btn-sm btn-primary" data-action="queue-play-toggle">' + icon(playing ? 'pause' : 'play') + (playing ? tr('queue.m019') : tr('queue.m020')) + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="queue-stop">' + icon('stop') + tr('queue.m021') + '</button></div>' +
         '<div><div class="progress"><i data-live-progress style="width:' + pct + '%"></i></div><div class="progress-meta"><span data-live-cur>' + fmtDur(elapsed) + '</span><span>' + fmtDur(currentDuration()) + '</span></div></div>' +
-        '<p class="hint" style="color:var(--dim);font-size:12px">' + tr('queue.m022') + ' 30 ' + tr('queue.m023') + ' <span data-cache-live>' + esc(queueCacheText()) + '</span></p>'
+        '<p class="hint" style="color:var(--dim);font-size:12px">' + tr('queue.m022') + tr('queue.m023') + ' <span data-cache-live>' + esc(queueCacheText()) + '</span></p>'
         : '<div class="empty" style="padding:18px"><strong>' + tr('queue.m024') + '</strong>' + tr('queue.m025') + '<div style="margin-top:12px"><button class="btn btn-primary" data-action="queue-play-toggle">' + icon('play') + tr('queue.m026') + '</button></div><p class="hint" data-cache-live>' + esc(queueCacheText()) + '</p></div>') +
       '</div>' +
       '<div class="card" style="overflow:hidden">' +
@@ -1635,7 +1852,11 @@
     });
   }
 
-  function plSelect(id) { ui.playlistId = id; render(); }
+  function plSelect(id) {
+    var n = Number(id);
+    ui.playlistId = isNaN(n) ? id : n;
+    render();
+  }
 
   function openNewPlaylist() {
     openModal(
@@ -2274,7 +2495,7 @@
       '<button class="seg-btn' + (ui.dockEditState === 'active' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="active">' + tr('settings.m184') + '</button>' +
       '<button class="seg-btn' + (ui.dockEditState === 'hidden' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="hidden">' + tr('settings.m185') + '</button>' +
       '</div>' +
-      '<p class="hint">' + tr('settings.m187') + '</p>' +
+      '<p class="hint">' + tr('settings.m192') + '</p>' +
       dockStateFieldsHTML(ui.dockEditState) +
       '</div>' +
       '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m186') + '</h3>' +
@@ -2474,9 +2695,9 @@
       '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '</div>' +
-      '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + LISTENERS.length + '</span></h3>' +
+      '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + (state.listenersCount || 0) + '</span></h3>' +
       visible.map(listenerRow).join('') +
-      (LISTENERS.length > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
+      ((state.listenersCount || 0) > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
       '<p class="desc">' + tr('settings.m182') + '</p>' +
       '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
       '</div>' +
@@ -2545,7 +2766,6 @@
       body += '<div class="field"><label for="bg-file">' + tr('bg.m004') + '</label><input class="input" id="bg-file" type="file" accept="image/*"><span class="hint">' + tr('bg.m005') + ' 2MB ' + tr('bg.m006') + '</span></div>';
     } else {
       body += '<div class="field"><label for="bg-url">' + tr('bg.m007') + ' URL</label><input class="input" id="bg-url" value="' + (current.indexOf('data:') === 0 ? '' : esc(current)) + '"></div>' +
-        '<div class="seg"><button class="seg-btn' + (ui.bgMode === 'url' ? ' active' : '') + '" data-action="bg-delivery" data-mode="direct">' + tr('bg.m008') + ' URL</button><button class="seg-btn' + (ui.bgMode === 'url' && ui.bgDelivery === 'mirror' ? ' active' : '') + '" data-action="bg-delivery" data-mode="mirror">' + tr('bg.m009') + '</button></div>' +
         '<p class="hint">' + tr('bg.m010') + '</p>';
     }
     body += '<div class="bg-row"><div class="bg-thumb" style="background-image:' + (ui.bgDraft ? cssUrl(ui.bgDraft) : 'none') + '"></div><div class="info"><b>' + tr('bg.m011') + '</b><span>' + (ui.bgDraft ? tr('bg.m012') : tr('bg.m013')) + '</span></div></div>' +
@@ -2611,7 +2831,12 @@
       case 'listen-mode': setListenMode(el.getAttribute('data-mode')); break;
       case 'open-about': openAbout(); break;
       case 'globe-info': globeInfo(); break;
-      case 'logout': state.loggedIn = false; save(); navigate('#/admin/login'); break;
+      case 'logout':
+        api('/api/admin/logout', { method: 'POST', body: {} }).catch(function () {}).then(function () {
+          state.loggedIn = false;
+          navigate('#/admin/login');
+        });
+        break;
       case 'setup-submit': setupSubmit(); break;
       case 'setup-lang':
         state.settings.language = DEFAULT_LANG;
@@ -2634,11 +2859,10 @@
         startSetupEnvCheck();
         break;
       case 'login-submit': loginSubmit(); break;
-      case 'demo-admin': demoAdmin(); break;
       case 'queue-play-toggle': queuePlayToggle(); break;
       case 'cache-mode-setting':
         state.settings.cacheMode = el.getAttribute('data-mode') === 'immediate' ? 'immediate' : 'deferred';
-        save();
+        persistSettingsNow();
         render();
         toast(state.settings.cacheMode === 'immediate' ? tr('events.m001') : tr('events.m002'));
         break;
@@ -2651,8 +2875,8 @@
       case 'storage-edit': openStorageModal(el.getAttribute('data-id')); break;
       case 'storage-save': saveStorage(); break;
       case 'storage-delete': deleteStorage(el.getAttribute('data-id')); break;
-      case 'storage-test': toast(tr('events.m004')); break;
-      case 'storage-sync': toast(tr('events.m005') + ' 3 ' + tr('events.m006')); break;
+      case 'storage-test': testStorage(id); break;
+      case 'storage-sync': syncStorage(id); break;
       case 'toggle-drawer': toggleDrawer(); break;
 
       case 'set-settings-tab':
@@ -2672,18 +2896,17 @@
         break;
       case 'appearance-mode':
         state.settings.appearance.mode = el.getAttribute('data-mode');
-        save(); applyAppearance(); render();
+        persistSettingsNow(); applyAppearance(); render();
         toast(state.settings.appearance.mode === 'system' ? tr('events.m007') : tr('events.m008') + (state.settings.appearance.mode === 'light' ? tr('events.m009') : tr('events.m010')));
         break;
       case 'font-source':
         var fsrc = el.getAttribute('data-source');
         state.settings.appearance.font.source = fsrc === 'local' ? 'local' : (fsrc === 'system' ? 'system' : 'url');
-        save(); applyAppearance(); render();
+        persistSettingsNow(); applyAppearance(); render();
         break;
       case 'font-delivery':
         state.settings.appearance.font.source = el.getAttribute('data-mode') === 'mirror' ? 'mirror' : 'url';
-        save(); render();
-        if (el.getAttribute('data-mode') === 'mirror') toast(tr('events.m011') + ' Go ' + tr('events.m012'));
+        persistSettingsNow(); render();
         break;
       case 'apply-font':
         applyFontSettings();
@@ -2692,14 +2915,14 @@
         confirmBox(tr('events.m013'), tr('events.m014') + ' MiSans VF ' + tr('events.m015'), tr('events.m016'), false, function (ok) {
           if (!ok) return;
           state.settings.appearance.font = { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' };
-          save(); applyAppearance(); render();
+          persistSettingsNow(); applyAppearance(); render();
           toast(tr('events.m017'));
         });
         break;
       case 'bg-open': openBgModal(el.getAttribute('data-scheme'), el.getAttribute('data-slot')); break;
       case 'bg-reset':
         state.settings.appearance[el.getAttribute('data-scheme')][el.getAttribute('data-slot')] = '';
-        save(); applyAppearance(); render();
+        persistSettingsNow(); applyAppearance(); render();
         toast(tr('events.m018'));
         break;
       case 'bg-mode': ui.bgMode = el.getAttribute('data-mode'); renderBgModal(); break;
@@ -2749,7 +2972,7 @@
         closeModal(); openPlaylistPicker([id]);
         break;
       case 'lib-more-retrans':
-        state.settings.keepOriginal ? toast(tr('events.m021')) : toast(tr('events.m022'));
+        retranscodeTrack(id);
         break;
       case 'lib-more-delete':
         closeModal(); ui.refsTrack = id; renderRefsModal();
@@ -2770,14 +2993,8 @@
       case 'pl-to-queue': plToQueue(); break;
       case 'pl-up':
       case 'pl-down':
-        var plp = playlistById(ui.playlistId);
-        var pidx = Number(el.getAttribute('data-idx'));
-        if (!plp) break;
-        var pto = a === 'pl-up' ? pidx - 1 : pidx + 1;
-        if (pto < 0 || pto >= plp.items.length) break;
-        var pm = plp.items.splice(pidx, 1)[0];
-        plp.items.splice(pto, 0, pm);
-        save(); render(); break;
+        plMove(Number(el.getAttribute('data-idx')), a === 'pl-up' ? -1 : 1);
+        break;
       case 'pl-more': openPlMore(Number(el.getAttribute('data-idx'))); break;
       case 'pl-more-save': savePlMore(Number(el.getAttribute('data-idx'))); break;
       case 'pl-more-remove': removePlItem(Number(el.getAttribute('data-idx'))); break;
@@ -2786,7 +3003,7 @@
       case 'import-retry': importRetry(Number(el.getAttribute('data-idx'))); break;
       case 'import-upload': importUpload(); break;
 
-      case 'listener-kick': toast(tr('events.m023')); break;
+      case 'listener-kick': kickListener(id); break;
       case 'listeners-more': openListenersModal(); break;
       case 'admin-save': saveAdminAccount(); break;
       case 'reset-demo': resetDemo(); break;
@@ -2819,18 +3036,17 @@
     }
     if (t.id === 'bg-file' && t.files && t.files[0]) {
       var file = t.files[0];
-      if (file.size > 2.5 * 1048576) { toast(tr('events.m024') + ' 2.5MB，' + tr('events.m025')); return; }
-      var reader = new FileReader();
-      reader.onload = function () { ui.bgDraft = String(reader.result); renderBgModal(); };
-      reader.readAsDataURL(file);
+      if (file.size > 16 * 1048576) { toast(tr('events.m024') + ' 16MB，' + tr('events.m025')); return; }
+      ui.bgFile = file;
+      ui.bgDraft = URL.createObjectURL(file);
+      renderBgModal();
       return;
     }
     if (t.id === 'font-file' && t.files && t.files[0]) {
       var ff = t.files[0];
-      if (ff.size > 5 * 1048576) { toast(tr('events.m026') + ' 5MB，' + tr('events.m027')); }
-      var fr = new FileReader();
-      fr.onload = function () { ui.fontDraft = String(fr.result); };
-      fr.readAsDataURL(ff);
+      if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB，' + tr('events.m027')); return; }
+      ui.fontFile = ff;
+      ui.fontDraft = ff.name;
       return;
     }
     if (t.hasAttribute('data-brand')) {
@@ -3002,7 +3218,6 @@
       var url = (input ? input.value : '').trim();
       if (!url) { toast(tr('fontbg.m007') + ' URL'); return; }
       state.settings.appearance[scheme][slot] = url;
-      if (ui.bgDelivery === 'mirror') toast(tr('fontbg.m008') + ' Go ' + tr('fontbg.m009'));
     }
     save();
     applyAppearance();
@@ -3017,42 +3232,934 @@
     try { history.replaceState(null, '', location.pathname + '#/admin'); } catch (e) { location.hash = '#/admin'; }
   }
 
+  /* ---------- 服务端数据层 ---------- */
+
+  var adminState = { prefetch: null, dirPaths: {}, lastImport: 0, lastListeners: 0, importSig: '', settingsTimer: null };
+
+  function adaptDirs(list) {
+    var byID = {};
+    list.forEach(function (d) { byID[d.id] = d; });
+    adminState.dirPaths = {};
+    list.forEach(function (d) { adminState.dirPaths[d.id] = d.path; });
+    return list.map(function (d) {
+      var parent = d.parentId && byID[d.parentId] ? byID[d.parentId].path : null;
+      return { id: d.path, dirId: d.id, name: d.name, parent: parent };
+    });
+  }
+
+  function adaptTrack(t) {
+    return {
+      id: t.id, dirId: t.dirId, dir: adminState.dirPaths[t.dirId] || 'default',
+      title: t.title, artist: t.artist, album: t.album,
+      duration: (Number(t.durationMs) || 0) / 1000, durationMs: t.durationMs,
+      bitrate: t.bitrate, sampleRate: t.sampleRate, channels: t.channels,
+      size: (Number(t.sizeBytes) || 0) / 1048576, addedAt: t.createdAt,
+      originalKept: !!t.originalKept, remoteSynced: !!t.remoteSynced, segmentCount: t.segmentCount
+    };
+  }
+
+  function adaptPlaylistList(list, itemsByID) {
+    return list.map(function (p) {
+      var items = itemsByID[p.id] || [];
+      return { id: p.id, name: p.name, itemCount: p.itemCount, items: items };
+    });
+  }
+
+  function adaptJob(j) {
+    return {
+      jobId: j.id, name: j.originalName, size: (Number(j.sizeBytes) || 0) / 1048576,
+      status: j.status === 'ready' ? 'done' : j.status,
+      progress: Number(j.progress) || 0, error: j.error || '', trackId: j.trackId || ''
+    };
+  }
+
+  function deviceLabel(ua) {
+    ua = String(ua || '');
+    var browser = 'Browser';
+    if (/Edg\//.test(ua)) browser = 'Edge';
+    else if (/Chrome\//.test(ua)) browser = 'Chrome';
+    else if (/Firefox\//.test(ua)) browser = 'Firefox';
+    else if (/Safari\//.test(ua)) browser = 'Safari';
+    var os = '';
+    if (/Windows/.test(ua)) os = 'Windows';
+    else if (/Android/.test(ua)) os = 'Android';
+    else if (/iPhone|iPad/.test(ua)) os = 'iOS';
+    else if (/Mac OS X/.test(ua)) os = 'macOS';
+    else if (/Linux/.test(ua)) os = 'Linux';
+    return os ? browser + ' / ' + os : browser;
+  }
+
+  function adaptListeners(list) {
+    return list.map(function (l) {
+      return { id: l.id, device: deviceLabel(l.userAgent), ip: l.ip, mode: l.mode, joinedAt: l.joinedAt, lastSeen: l.lastSeen, userAgent: l.userAgent };
+    });
+  }
+
+  function applyStatus(s) {
+    state.current = adaptCurrent(s.current);
+    if (state.current.playing) state.current.startedAt = Date.now();
+    state.queue = (s.queue || []).map(function (e) {
+      return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '', durationMs: e.durationMs };
+    });
+    state.cacheInfo = s.cache || null;
+    adminState.prefetch = null;
+    if (s.cache && s.cache.prefetch) {
+      var b = s.cache.prefetch;
+      adminState.prefetch = {
+        scope: b.scope, queueNo: b.index || 0, offset: (Number(b.offsetMs) || 0) / 1000,
+        loops: Number(b.loops) || 0, inCurrent: b.scope === 'current'
+      };
+    }
+  }
+
+  async function refreshPlaylists() {
+    var res = await api('/api/admin/playlists');
+    var list = res.playlists || [];
+    var details = await Promise.all(list.map(function (p) {
+      return api('/api/admin/playlists/' + p.id + '/items').then(function (r) { return r.items || []; }).catch(function () { return []; });
+    }));
+    var byID = {};
+    list.forEach(function (p, i) { byID[p.id] = details[i]; });
+    state.playlists = adaptPlaylistList(list, byID);
+    if (ui.playlistId && !playlistById(ui.playlistId)) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
+  }
+
+  async function refreshTracks() {
+    var res = await api('/api/admin/tracks?limit=500');
+    state.tracks = (res.tracks || []).map(adaptTrack);
+  }
+
+  async function refreshStatus() {
+    applyStatus(await api('/api/admin/queue'));
+  }
+
+  async function refreshJobs() {
+    var res = await api('/api/admin/import/status');
+    state.incoming = (res.jobs || []).map(adaptJob);
+    adminState.lastImport = Date.now();
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+  }
+
+  async function refreshListeners() {
+    var res = await api('/api/admin/listeners');
+    state.adminListeners = adaptListeners(res.listeners || []);
+    state.listenersCount = state.adminListeners.length;
+    adminState.lastListeners = Date.now();
+  }
+
+  async function refreshSettingsOnly() {
+    var res = await api('/api/admin/settings');
+    adaptSettings(res.settings || {});
+    applyAppearance();
+  }
+
+  async function refreshAdmin() {
+    var results = await Promise.all([
+      api('/api/admin/dirs'), api('/api/admin/tracks'), api('/api/admin/queue'),
+      api('/api/admin/import/status'), api('/api/admin/listeners'), api('/api/admin/settings')
+    ]);
+    state.dirs = adaptDirs(results[0].dirs || []);
+    state.tracks = (results[1].tracks || []).map(adaptTrack);
+    applyStatus(results[2]);
+    state.incoming = (results[3].jobs || []).map(adaptJob);
+    state.adminListeners = adaptListeners(results[4].listeners || []);
+    state.listenersCount = state.adminListeners.length;
+    adaptSettings(results[5].settings || {});
+    await refreshPlaylists();
+    if (!state.dirs.some(function (d) { return d.id === ui.libraryDir; })) {
+      ui.libraryDir = state.dirs[0] ? state.dirs[0].id : '';
+    }
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+    adminState.lastImport = Date.now();
+    adminState.lastListeners = Date.now();
+    applyAppearance();
+  }
+
+  async function pollAdmin() {
+    var r = routeName();
+    try {
+      if (r === 'admin/queue' && Date.now() - (adminState.lastQueue || 0) > 1800) {
+        adminState.lastQueue = Date.now();
+        var status = await api('/api/admin/queue');
+        if (routeName() !== 'admin/queue') return;
+        applyStatus(status);
+        renderQueue();
+        return;
+      }
+      if (r === 'admin/import' && Date.now() - adminState.lastImport > 900) {
+        var res = await api('/api/admin/import/status');
+        var jobs = (res.jobs || []).map(adaptJob);
+        var sig = jobs.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+        adminState.lastImport = Date.now();
+        state.incoming = jobs;
+        if (sig !== adminState.importSig && routeName() === 'admin/import') {
+          adminState.importSig = sig;
+          renderImport();
+        }
+        return;
+      }
+      if (r === 'admin/settings' && ui.settingsTab === 'account' && Date.now() - adminState.lastListeners > 5000) {
+        await refreshListeners();
+        if (routeName() === 'admin/settings' && ui.settingsTab === 'account') renderSettings();
+      }
+    } catch (e) {
+      if (e.status === 401) {
+        state.loggedIn = false;
+        navigate('#/admin/login');
+      }
+    }
+  }
+
+  function settingsPayload() {
+    var s = state.settings;
+    return {
+      brand: state.brand || s.brand || DEFAULT_BRAND,
+      pageInfo: s.aboutMarkdown || '',
+      language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheMode: s.cacheMode,
+      playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
+      keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
+      displayOrder: s.displayOrder, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
+      idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
+      appearance: {
+        mode: s.appearance.mode,
+        font: {
+          source: s.appearance.font.source,
+          url: s.appearance.font.url || '',
+          family: s.appearance.font.family || DEFAULT_FONT_FAMILY,
+          fileName: s.appearance.font.fileName || ''
+        },
+        dark: s.appearance.dark,
+        light: s.appearance.light
+      },
+      storages: (s.storages || []).map(function (st) {
+        return {
+          id: st.id, name: st.name || '', type: st.type === 'r2' ? 's3' : st.type,
+          builtin: !!st.builtin, endpoint: st.endpoint || '', bucket: st.bucket || '', region: st.region || '',
+          accessKey: st.accessKey || '', secretKey: st.secretKey || '', url: st.url || '',
+          username: st.username || '', password: st.password || ''
+        };
+      })
+    };
+  }
+
+  async function persistSettingsNow() {
+    if (!state.loggedIn) return false;
+    try {
+      var res = await api('/api/admin/settings', { method: 'PATCH', body: settingsPayload() });
+      if (res && res.settings) {
+        adaptSettings(res.settings);
+        applyAppearance();
+      }
+      return true;
+    } catch (e) {
+      toast(e.message);
+      try { await refreshSettingsOnly(); } catch (e2) { /* 保持当前界面 */ }
+      if (routeName() === 'admin/settings') renderSettings();
+      return false;
+    }
+  }
+
+  function scheduleSettingsSave() {
+    clearTimeout(adminState.settingsTimer);
+    adminState.settingsTimer = setTimeout(function () { persistSettingsNow(); }, 250);
+  }
+
+  async function savePlayPassword(value) {
+    if (!value) return;
+    try {
+      await api('/api/admin/play-password', { method: 'POST', body: { password: value } });
+      state.settings.playPasswordOn = true;
+      toast(tr('settings.m194'));
+      if (routeName() === 'admin/settings') renderSettings();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+    if (!t || !t.hasAttribute) return;
+    if (t.hasAttribute('data-setting')) {
+      var key = t.getAttribute('data-setting');
+      if (key === 'playPassword') {
+        savePlayPassword(t.value);
+        t.value = '';
+        return;
+      }
+      scheduleSettingsSave();
+      return;
+    }
+    if (t.hasAttribute('data-brand')) scheduleSettingsSave();
+  });
+
+  /* ---------- 队列动作 ---------- */
+
+  async function queueReplace(items) {
+    try {
+      await api('/api/admin/queue', {
+        method: 'PATCH',
+        body: { items: items.map(function (e) { return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '' }; }) }
+      });
+      await refreshStatus();
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function queuePlayToggle() {
+    try {
+      var action = state.current && state.current.playing ? 'pause' : 'play';
+      await api('/api/admin/queue/' + action, { method: 'POST', body: {} });
+      await refreshStatus();
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function queueStop() {
+    confirmBox(tr('playback.m004'), tr('playback.m005'), tr('playback.m006'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/queue/stop', { method: 'POST', body: {} }).then(refreshStatus).then(function () {
+        toast(tr('playback.m007'));
+        render();
+      }).catch(function (e) { toast(e.message); });
+    });
+  }
+
+  async function queueAdd(entries) {
+    if (!entries || !entries.length) return;
+    try {
+      await api('/api/admin/queue/append', { method: 'POST', body: { trackIds: entries.map(function (e) { return e.trackId; }) } });
+      await refreshStatus();
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function queueRemoveAt(idx) {
+    var items = state.queue.slice();
+    items.splice(idx, 1);
+    await queueReplace(items);
+  }
+
+  async function queueMove(idx, delta) {
+    var to = idx + delta;
+    if (to < 0 || to >= state.queue.length) return;
+    var items = state.queue.slice();
+    var item = items.splice(idx, 1)[0];
+    items.splice(to, 0, item);
+    await queueReplace(items);
+  }
+
+  async function queueShuffle() {
+    if (state.queue.length < 2) { toast(tr('queue.m040')); return; }
+    try {
+      await api('/api/admin/queue/shuffle', { method: 'POST', body: {} });
+      await refreshStatus();
+      toast(tr('queue.m041'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function queueClear() {
+    confirmBox(tr('queue.m042'), tr('queue.m043'), tr('queue.m044'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/queue/clear', { method: 'POST', body: {} }).then(refreshStatus).then(function () {
+        toast(tr('queue.m045'));
+        render();
+      }).catch(function (e) { toast(e.message); });
+    });
+  }
+
+  async function queueAddPlaylist(pid) {
+    var pl = playlistById(Number(pid)) || playlistById(pid);
+    if (!pl || !pl.items.length) { toast(tr('queue.m030')); return; }
+    try {
+      await api('/api/admin/queue/append', { method: 'POST', body: { playlistId: pl.id } });
+      await refreshStatus();
+      closeModal();
+      toast(tr('queue.m031') + ' ' + pl.items.length + ' ' + tr('queue.m032'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function bindQueueDrag() {
+    var row = $('.queue-row');
+    if (!row || !window.Sortable) return;
+    var host = row.parentElement;
+    if (!host) return;
+    Sortable.create(host, {
+      animation: 150,
+      draggable: '.queue-row',
+      filter: 'button',
+      onEnd: function (evt) {
+        if (evt.oldIndex === evt.newIndex) return;
+        var items = state.queue.slice();
+        var item = items.splice(evt.oldIndex, 1)[0];
+        if (!item) return;
+        items.splice(evt.newIndex, 0, item);
+        queueReplace(items);
+      }
+    });
+  }
+
+  function queueCacheText() {
+    var b = adminState.prefetch;
+    if (!b) return cacheHint();
+    var text = b.inCurrent ? tr('queue.m046', { time: fmtDur2(b.offset) })
+      : tr('queue.m047', { n: b.queueNo, time: fmtDur2(b.offset) });
+    if (b.loops > 0) text += tr('queue.m048');
+    return text;
+  }
+
+  function tick() {
+    updateCacheIndicators();
+    if (routeName() !== 'admin/queue' || !state.current || !state.current.trackId || !state.current.playing) return;
+    var duration = (Number(state.current.durationMs) || 0) / 1000;
+    if (duration <= 0) return;
+    var elapsed = Math.min(duration, (Number(state.current.offsetSec) || 0) + (Date.now() - (state.current.startedAt || Date.now())) / 1000);
+    var bar = $('[data-live-progress]');
+    if (bar) bar.style.width = Math.min(100, elapsed / duration * 100) + '%';
+    var label = $('[data-live-cur]');
+    if (label) label.textContent = fmtDur(elapsed);
+  }
+
+  /* ---------- 播放列表动作 ---------- */
+
+  async function createPlaylist() {
+    var name = (($('#pn') || {}).value || '').trim();
+    if (!name) { $('#pe').textContent = tr('playlists.m023'); return; }
+    try {
+      var res = await api('/api/admin/playlists', { method: 'POST', body: { name: name } });
+      await refreshPlaylists();
+      ui.playlistId = res.playlist ? res.playlist.id : (state.playlists[0] && state.playlists[0].id);
+      closeModal();
+      toast(tr('playlists.m024'));
+      render();
+    } catch (e) { $('#pe').textContent = e.message; }
+  }
+
+  async function renamePlaylist() {
+    var pl = playlistById(ui.playlistId);
+    var name = (($('#pr') || {}).value || '').trim();
+    if (!pl || !name) return;
+    try {
+      await api('/api/admin/playlists/' + pl.id, { method: 'PATCH', body: { name: name } });
+      await refreshPlaylists();
+      closeModal();
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function deletePlaylist() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    confirmBox(tr('playlists.m029'), tr('playlists.m030'), tr('playlists.m031'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/playlists/' + pl.id, { method: 'DELETE' }).then(refreshPlaylists).then(function () {
+        if (ui.playlistId === pl.id) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
+        toast(tr('playlists.m032'));
+        render();
+      }).catch(function (e) { toast(e.message); });
+    });
+  }
+
+  async function plAddOk() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    var ids = [];
+    $$('#veil-root [data-pick-track]').forEach(function (cb) {
+      if (cb.checked) ids.push(cb.getAttribute('data-pick-track'));
+    });
+    if (!ids.length) { closeModal(); return; }
+    try {
+      var res = await api('/api/admin/playlists/' + pl.id + '/items', { method: 'POST', body: { trackIds: ids } });
+      await refreshPlaylists();
+      closeModal();
+      toast(tr('playlists.m038') + ' ' + (res.added || 0) + ' ' + tr('playlists.m039'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function plToQueue() {
+    if (!ui.playlistId) { toast(tr('playlists.m040')); return; }
+    queueAddPlaylist(ui.playlistId);
+  }
+
+  async function savePlMore(idx) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl || !pl.items[idx]) return;
+    var it = pl.items[idx];
+    if (!it.id) { toast(tr('settings.m195')); return; }
+    try {
+      await api('/api/admin/playlists/' + pl.id + '/items/' + it.id, {
+        method: 'PATCH',
+        body: {
+          aliasTitle: ($('#pm-alias-title').value || '').trim(),
+          aliasArtist: ($('#pm-alias-artist').value || '').trim(),
+          aliasAlbum: ($('#pm-alias-album').value || '').trim(),
+          showTitle: $('#pm-show-title').checked,
+          showArtist: $('#pm-show-artist').checked,
+          showAlbum: $('#pm-show-album').checked
+        }
+      });
+      await refreshPlaylists();
+      closeModal();
+      toast(tr('playlists.m058'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function removePlItem(idx) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl || !pl.items[idx]) return;
+    var it = pl.items[idx];
+    try {
+      await api('/api/admin/playlists/' + pl.id + '/items/' + it.id, { method: 'DELETE' });
+      pl.items.splice(idx, 1);
+      closeModal();
+      toast(tr('playlists.m059'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function plMove(idx, delta) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    var to = idx + delta;
+    if (to < 0 || to >= pl.items.length) return;
+    var item = pl.items.splice(idx, 1)[0];
+    pl.items.splice(to, 0, item);
+    try {
+      await api('/api/admin/playlists/' + pl.id + '/items', { method: 'PATCH', body: { itemIds: pl.items.map(function (it) { return it.id; }) } });
+      render();
+    } catch (e) { toast(e.message); await refreshPlaylists(); render(); }
+  }
+
+  function bindPlaylistDrag() {
+    var host = $('.pl-items');
+    if (!host || !window.Sortable) return;
+    Sortable.create(host, {
+      animation: 150,
+      draggable: '.pl-row',
+      filter: 'button',
+      onEnd: function (evt) {
+        var pl = playlistById(ui.playlistId);
+        if (!pl || evt.oldIndex === evt.newIndex) return;
+        var item = pl.items.splice(evt.oldIndex, 1)[0];
+        if (!item) return;
+        pl.items.splice(evt.newIndex, 0, item);
+        api('/api/admin/playlists/' + pl.id + '/items', {
+          method: 'PATCH', body: { itemIds: pl.items.map(function (it) { return it.id; }) }
+        }).then(function () { render(); }).catch(function (e) { toast(e.message); refreshPlaylists().then(render); });
+      }
+    });
+  }
+
+  async function pickPlaylistOk() {
+    var ids = ui.pickerTracks || [];
+    var added = 0, skipped = 0;
+    try {
+      var checked = $$('#veil-root [data-pick-pl]').filter(function (cb) { return cb.checked; });
+      for (var i = 0; i < checked.length; i++) {
+        var pid = checked[i].getAttribute('data-pick-pl');
+        var res = await api('/api/admin/playlists/' + pid + '/items', { method: 'POST', body: { trackIds: ids } });
+        added += res.added || 0;
+        skipped += res.skipped || 0;
+      }
+      await refreshPlaylists();
+    } catch (e) { toast(e.message); }
+    ui.pickerTracks = null;
+    closeModal();
+    toast(tr('library.m055') + ' ' + added + ' ' + tr('library.m056') + (skipped ? '，' + tr('library.m057') + ' ' + skipped + ' ' + tr('library.m058') : ''));
+    render();
+  }
+
+  /* ---------- 资料库动作 ---------- */
+
+  async function createDir() {
+    var name = (($('#dn') || {}).value || '').trim();
+    var parentPath = ($('#dp') || {}).value || '';
+    if (!name) { $('#de').textContent = tr('library.m067'); return; }
+    if (/[\/\\]/.test(name)) { $('#de').textContent = tr('library.m068'); return; }
+    var parent = parentPath ? state.dirs.find(function (d) { return d.id === parentPath; }) : null;
+    try {
+      var res = await api('/api/admin/dirs', { method: 'POST', body: { name: name, parentId: parent ? parent.dirId : null } });
+      state.dirs = adaptDirs((await api('/api/admin/dirs')).dirs || []);
+      if (parentPath) ui.openDirs[parentPath] = true;
+      ui.libraryDir = res.dir ? res.dir.path : name;
+      closeModal();
+      toast(tr('library.m070') + ' ' + ui.libraryDir);
+      render();
+    } catch (e) { $('#de').textContent = e.message; }
+  }
+
+  async function saveLibMeta(id) {
+    var t = trackById(id);
+    if (!t) return;
+    var title = ($('#lm-title').value || '').trim();
+    if (!title) { toast(tr('library.m081')); return; }
+    try {
+      await api('/api/admin/tracks/' + id, {
+        method: 'PATCH',
+        body: { title: title, artist: ($('#lm-artist').value || '').trim(), album: ($('#lm-album').value || '').trim() }
+      });
+      await refreshTracks();
+      closeModal();
+      toast(tr('library.m082'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function retranscodeTrack(id) {
+    try {
+      await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: {} });
+      await refreshJobs();
+      toast(tr('events.m021'));
+      closeModal();
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function deleteTrack() {
+    var t = trackById(ui.refsTrack);
+    if (!t) return;
+    var refs = findRefs(t.id);
+    if (refs.queue || refs.current || refs.playlists.length) return;
+    api('/api/admin/tracks/' + t.id, { method: 'DELETE' }).then(function () {
+      state.tracks = state.tracks.filter(function (x) { return x.id !== t.id; });
+      delete ui.selected[t.id];
+      ui.refsTrack = null;
+      closeModal();
+      toast(tr('library.m048') + t.title + '」');
+      render();
+    }).catch(function (e) { toast(e.message); });
+  }
+
+  async function removeRef(kind, pid) {
+    var id = ui.refsTrack;
+    if (!id) return;
+    try {
+      if (kind === 'current') {
+        await api('/api/admin/queue/stop', { method: 'POST', body: {} });
+      }
+      if (kind === 'current' || kind === 'queue') {
+        var live = await api('/api/admin/queue');
+        var items = (live.queue || []).filter(function (e) { return e.trackId !== id; });
+        await api('/api/admin/queue', { method: 'PATCH', body: { items: items.map(function (e) { return { trackId: e.trackId }; }) } });
+        await refreshStatus();
+      } else {
+        var pl = playlistById(Number(pid)) || playlistById(pid);
+        if (pl) {
+          var hits = pl.items.filter(function (it) { return it.trackId === id; });
+          for (var i = 0; i < hits.length; i++) {
+            await api('/api/admin/playlists/' + pl.id + '/items/' + hits[i].id, { method: 'DELETE' });
+          }
+          await refreshPlaylists();
+        }
+      }
+      renderRefsModal();
+      toast(tr('library.m047'));
+    } catch (e) { toast(e.message); }
+  }
+
+  /* ---------- 导入动作 ---------- */
+
+  async function importStart() {
+    try {
+      var res = await api('/api/admin/import/scan', { method: 'POST', body: {} });
+      await refreshJobs();
+      toast(tr('import.m028') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function importRetry(idx) {
+    var f = state.incoming[idx];
+    if (!f || !f.jobId) return;
+    try {
+      await api('/api/admin/import/' + f.jobId + '/retry', { method: 'POST', body: {} });
+      await refreshJobs();
+      toast(tr('import.m033'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function importUpload() {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'audio/*';
+    input.multiple = true;
+    input.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      if (!files.length) return;
+      var form = new FormData();
+      files.forEach(function (file) { form.append('file', file, file.name); });
+      api('/api/admin/upload', { method: 'POST', body: form }).then(function (res) {
+        toast(tr('import.m034') + ' ' + ((res.uploaded || []).length) + ' ' + tr('import.m035'));
+        return refreshJobs();
+      }).then(function () { render(); }).catch(function (e) { toast(e.message); });
+    });
+    input.click();
+  }
+
+  /* ---------- 账号与监听 ---------- */
+
+  function sortedListeners() {
+    return (state.adminListeners || []).slice().sort(function (a, b) {
+      return (Number(a.joinedAt) || 0) - (Number(b.joinedAt) || 0);
+    });
+  }
+
+  function listenerRow(l, index) {
+    return '<div class="listener"><span class="rank">' + (index + 1) + '</span><span class="who"><b>' + esc(l.device) + '</b><span>' + esc(l.ip) + ' / ' + esc(l.mode) + ' / ' + tr('settings.m183') + ' ' + fmtClock(l.joinedAt) + '</span></span><button class="btn btn-sm btn-ghost" data-action="listener-kick" data-id="' + esc(l.id || '') + '">' + tr('settings.m143') + '</button></div>';
+  }
+
+  function accountSection() {
+    var listeners = sortedListeners();
+    var visible = listeners.slice(0, 5);
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('user') + tr('settings.m136') + '</h3>' +
+      '<div class="set-inline"><div class="field"><label for="s-user">' + tr('settings.m137') + '</label><input class="input" id="s-user" value="' + esc(state.admin.username) + '"></div><div class="field"><label for="s-curpass">' + tr('settings.m192') + '</label><input class="input" id="s-curpass" type="password" autocomplete="current-password"></div><div class="field"><label for="s-pass">' + tr('settings.m138') + '</label><input class="input" id="s-pass" type="password" autocomplete="new-password" placeholder="' + tr('settings.m139') + '"></div></div>' +
+      '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + state.listenersCount + '</span></h3>' +
+      visible.map(listenerRow).join('') +
+      (state.listenersCount > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
+      '<p class="desc">' + tr('settings.m182') + '</p>' +
+      '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
+      '</div></div>';
+  }
+
+  async function saveAdminAccount() {
+    var username = (($('#s-user') || {}).value || '').trim();
+    var current = (($('#s-curpass') || {}).value || '');
+    var next = (($('#s-pass') || {}).value || '');
+    if (!current) { toast(tr('settings.m193')); return; }
+    try {
+      await api('/api/admin/account', { method: 'POST', body: { currentPassword: current, username: username, password: next } });
+      state.admin.username = username;
+      toast(tr('events.m032'));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function kickListener(id) {
+    if (!id) return;
+    try {
+      await api('/api/admin/listeners/' + id + '/disconnect', { method: 'POST', body: {} });
+      await refreshListeners();
+      render();
+      toast(tr('events.m023'));
+    } catch (e) { toast(e.message); }
+  }
+
+  /* ---------- 存储与素材 ---------- */
+
+  async function saveStorage() {
+    var isNew = !ui.storageEditId;
+    var id = (($('#st-id') || {}).value || '').trim();
+    var name = (($('#st-name') || {}).value || '').trim().slice(0, 40);
+    var type = ($('#st-type') || {}).value || 's3';
+    var err = $('#storage-error');
+    if (isNew) {
+      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
+        if (err) err.textContent = 'id ' + tr('settings.m128');
+        return;
+      }
+      if (storageByIdIn(state.settings.storages, id)) {
+        if (err) err.textContent = 'id ' + tr('settings.m129');
+        return;
+      }
+    } else {
+      id = ui.storageEditId;
+    }
+    var st = isNew ? storageDefaults(id, name, type, false) : storageById(id);
+    st.name = name;
+    st.type = type;
+    st.endpoint = (($('#st-endpoint') || {}).value || '').trim();
+    st.bucket = (($('#st-bucket') || {}).value || '').trim();
+    st.region = (($('#st-region') || {}).value || '').trim();
+    st.accessKey = (($('#st-ak') || {}).value || '').trim();
+    st.secretKey = ($('#st-sk') || {}).value || '';
+    st.url = (($('#st-url') || {}).value || '').trim();
+    st.username = (($('#st-user') || {}).value || '').trim();
+    st.password = ($('#st-pass') || {}).value || '';
+    if (isNew) state.settings.storages.push(st);
+    var ok = await persistSettingsNow();
+    if (!ok) { if (err) err.textContent = tr('settings.m196'); return; }
+    closeModal();
+    render();
+    toast(isNew ? tr('settings.m130') : tr('settings.m131'));
+  }
+
+  function deleteStorage(id) {
+    var s = storageById(id);
+    if (!s || s.builtin || s.type === 'local') return;
+    confirmBox(tr('settings.m132'), tr('settings.m133'), tr('settings.m134'), true, function (ok) {
+      if (!ok) return;
+      state.settings.storages = state.settings.storages.filter(function (x) { return x.id !== id; });
+      if (state.settings.keepOriginalStorage === id) state.settings.keepOriginalStorage = 'local';
+      persistSettingsNow().then(function (saved) {
+        if (saved) {
+          render();
+          toast(tr('settings.m135'));
+        }
+      });
+    });
+  }
+
+  async function testStorage(id) {
+    try {
+      await api('/api/admin/storages/' + id + '/test', { method: 'POST', body: {} });
+      toast(tr('events.m004'));
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function syncStorage(id) {
+    try {
+      var res = await api('/api/admin/storages/' + id + '/sync', { method: 'POST', body: {} });
+      var text = tr('events.m005') + ' ' + (res.synced || 0) + ' ' + tr('events.m006');
+      if (res.failed) text += '，' + (res.failed || 0) + ' ' + tr('events.m037');
+      toast(text);
+      await refreshTracks();
+      render();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  async function uploadAsset(kind, file) {
+    var form = new FormData();
+    form.append('file', file, file.name);
+    return api('/api/admin/assets/' + kind, { method: 'POST', body: form });
+  }
+
+  async function applyFontSettings() {
+    var f = state.settings.appearance.font;
+    if (f.source === 'system') {
+      await persistSettingsNow();
+      render();
+      toast(tr('fontbg.m001'));
+      return;
+    }
+    if (f.source === 'local') {
+      var family = (($('#font-family-local') || {}).value || f.family || '').trim() || 'CustomFont';
+      var url = f.url || '';
+      if (ui.fontFile) {
+        try {
+          var uploaded = await uploadAsset('font', ui.fontFile);
+          url = uploaded.url;
+          f.fileName = ui.fontFile.name;
+          ui.fontFile = null;
+        } catch (e) { toast(e.message); return; }
+      }
+      if (!url && !f.dataUrl) { toast(tr('fontbg.m002')); return; }
+      f.url = url;
+      f.family = family;
+    } else {
+      var urlInput = $('#font-url');
+      var famInput = $('#font-family-url');
+      var fontURL = (urlInput ? urlInput.value : f.url || '').trim();
+      var fontFam = (famInput ? famInput.value : f.family || '').trim();
+      if (!fontURL) { toast(tr('fontbg.m004') + ' URL'); return; }
+      if (f.source === 'mirror') {
+        try {
+          var mirrored = await api('/api/admin/assets/font-url', { method: 'POST', body: { url: fontURL } });
+          f.url = mirrored.url;
+          f.source = 'url';
+        } catch (e) { toast(e.message); return; }
+      } else {
+        f.url = fontURL;
+      }
+      f.family = fontFam || DEFAULT_FONT_FAMILY;
+    }
+    var saved = await persistSettingsNow();
+    if (!saved) return;
+    render();
+    toast(tr('fontbg.m005'));
+  }
+
+  async function applyBg() {
+    if (!ui.bgTarget) return;
+    var scheme = ui.bgTarget.scheme;
+    var slot = ui.bgTarget.slot;
+    var value = '';
+    if (ui.bgMode === 'local') {
+      if (!ui.bgFile) { toast(tr('fontbg.m006')); return; }
+      try {
+        var uploaded = await uploadAsset('bg-' + scheme, ui.bgFile);
+        value = uploaded.url;
+        ui.bgFile = null;
+        ui.bgDraft = value;
+      } catch (e) { toast(e.message); return; }
+    } else {
+      var input = $('#bg-url');
+      value = (input ? input.value : '').trim();
+      if (!value) { toast(tr('fontbg.m007') + ' URL'); return; }
+    }
+    state.settings.appearance[scheme][slot] = value;
+    var saved = await persistSettingsNow();
+    if (!saved) return;
+    closeModal();
+    render();
+    toast(tr('fontbg.m010'));
+  }
+
   /* ---------- 启动 ---------- */
 
   normalizeAdminPath();
   applyAppearance();
-  try {
-    var qp = new URLSearchParams(location.search);
-    var demo = qp.get('demo');
-    if (demo === 'admin') {
-      state.admin.setup = true;
-      state.loggedIn = true;
-      save();
-    }
-    if ((demo === 'playing' || demo === 'cache') && state.queue.length) {
-      var first = state.queue.shift();
-      state.current = { playing: true, startedAt: Date.now(), trackId: first.trackId, title: first.title || '', artist: first.artist || '', album: first.album || '', offsetSec: 0 };
-      state.streamStartedAt = Date.now();
-      state.cacheReadyAt = Date.now();
-      if (demo === 'cache') state.playMode = 'cache';
-      save();
-    }
-    if (demo === 'listeners') {
-      var joinNow = Date.now();
-      LISTENERS.push(
-        { device: 'Edge / Windows', ip: '192.168.1.42', mode: tr('misc.m013'), joinedAt: joinNow - 28 * 60000 },
-        { device: 'Chrome / Android', ip: '192.168.1.57', mode: tr('misc.m015'), joinedAt: joinNow - 35 * 60000 },
-        { device: 'Safari / iPad', ip: '192.168.1.63', mode: tr('misc.m017'), joinedAt: joinNow - 52 * 60000 }
-      );
-    }
-  } catch (e) { /* 忽略 */ }
-  save();
-
-  if (!location.hash) {
-    try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
-  }
-  if (state.playMode === 'cache' && !cacheIsReady()) state.playMode = 'live';
   bindPlayIdle();
-  render();
-  ui.tickTimer = setInterval(tick, 1000);
+
+  async function boot() {
+    if (!location.hash) {
+      try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
+    }
+    try {
+      var data = await api('/api/bootstrap');
+      state.admin.setup = !!data.setup;
+      state.loggedIn = !!data.authenticated;
+      state.admin.username = data.username || '';
+      adaptSettings(data.settings || {});
+      applyAppearance();
+      var r = routeName();
+      if (!data.setup && r.indexOf('admin') === 0) {
+        navigate('#/admin/setup');
+        return;
+      }
+      if (data.setup && r === 'admin/setup') {
+        navigate('#/admin/queue');
+        return;
+      }
+      if (r.indexOf('admin') === 0 && !data.authenticated) {
+        navigate('#/admin/login');
+        return;
+      }
+      if (r.indexOf('admin') === 0 && data.authenticated && typeof refreshAdmin === 'function') {
+        await refreshAdmin();
+      }
+      if (r === 'play') await pingPlay();
+      render();
+    } catch (e) {
+      $('#app').innerHTML = '<div class="auth"><div class="auth-card card"><h1>无法连接服务</h1><p class="sub">' + esc(e.message || '') + '</p><p class="hint">请确认服务已启动，然后刷新页面。</p></div></div>';
+    }
+  }
+
+  function startPoller() {
+    var playCounter = 0;
+    setInterval(function () {
+      if (document.hidden) return;
+      var r = routeName();
+      if (r === 'play') {
+        playCounter += 1;
+        if (playCounter % 4 === 0) pingPlay();
+      } else if (r.indexOf('admin') === 0 && state.loggedIn && typeof pollAdmin === 'function') {
+        pollAdmin();
+      }
+    }, 1000);
+  }
+
+  boot();
+  startPoller();
 })();

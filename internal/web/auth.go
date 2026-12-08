@@ -149,10 +149,14 @@ func probeTool(ctx context.Context, path string) map[string]any {
 		out["error"] = "无法识别版本。"
 		return out
 	}
-	out["ok"] = true
 	out["version"] = version
 	out["major"] = major
 	out["minor"] = minor
+	if major < 7 {
+		out["error"] = "版本低于 7.0。"
+		return out
+	}
+	out["ok"] = true
 	return out
 }
 
