@@ -1,4 +1,12 @@
-internal/
+/internal/*
+!/internal/auth/
+!/internal/catalog/
+!/internal/config/
+!/internal/remote/
+!/internal/store/
+!/internal/timeline/
+!/internal/transcode/
+!/internal/web/
 draft/
 data/
 *.db

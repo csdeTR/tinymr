@@ -1,0 +1,3058 @@
+(function () {
+  'use strict';
+
+  var tr = window.t;
+  var STORE_KEY = 'tinymr-proto-v1';
+  var SPEED = 30;
+  var IDLE_MS = 15000;
+  var APP_VERSION = '0.1.0';
+  var DEFAULT_BRAND = 'Tiny Music Radio';
+  var DEFAULT_LANG = 'zh-CN';
+  var DEFAULT_FONT_URL = 'https://dist.csdetr.dpdns.org/MiSansVF.ttf';
+  var DEFAULT_FONT_FAMILY = 'MiSans VF';
+  var SYSTEM_FONT_STACK = 'ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif';
+  var REPO_URL = 'https://github.com/csdeTR/tinymr';
+
+  var DEFAULT_ABOUT = [
+    '# Tiny Music Radio',
+    '',
+    tr('misc.m001'),
+    '',
+    '## ' + tr('misc.m002'),
+    '- ' + tr('misc.m003'),
+    '- ' + tr('misc.m004'),
+    '- ' + tr('misc.m005'),
+    '',
+    '## ' + tr('misc.m006'),
+    '- ' + tr('misc.m007') + ' 8 ' + tr('misc.m008'),
+    '- ' + tr('misc.m009'),
+    '',
+    tr('misc.m010')
+  ].join('\n');
+
+  /* ---------- 工具 ---------- */
+
+  function $(sel, root) { return (root || document).querySelector(sel); }
+  function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
+
+  function esc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+
+  function cssUrl(u) {
+    return 'url("' + String(u).replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
+  }
+
+  function fmtDur(sec) {
+    sec = Math.max(0, Math.round(sec));
+    var m = Math.floor(sec / 60), s = sec % 60;
+    return m + ':' + (s < 10 ? '0' : '') + s;
+  }
+  function fmtSize(mb) { return mb >= 1024 ? (mb / 1024).toFixed(1) + ' GB' : mb.toFixed(1) + ' MB'; }
+  function fmtAgo(ms) {
+    var d = Math.max(0, Date.now() - ms);
+    var min = Math.floor(d / 60000);
+    if (min < 1) return tr('tools.m001');
+    if (min < 60) return min + ' ' + tr('tools.m002');
+    var h = Math.floor(min / 60);
+    if (h < 24) return h + ' ' + tr('tools.m003');
+    return Math.floor(h / 24) + ' ' + tr('tools.m004');
+  }
+  function fmtClock(ms) {
+    var d = new Date(ms);
+    return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+  }
+  function uid() {
+    return ('xxxxxx').replace(/x/g, function () { return Math.floor(Math.random() * 16).toString(16); });
+  }
+
+  var ICONS = {
+    play: '<path d="M8 5v14l11-7z" fill="currentColor" stroke="none"/>',
+    pause: '<path d="M8 5v14M16 5v14"/>',
+    stop: '<rect x="7" y="7" width="10" height="10" rx="2" fill="currentColor" stroke="none"/>',
+    history: '<path d="M3 12a9 9 0 1 0 3-6.7"/><path d="M3 4v5h5"/><path d="M12 7v5l3 2"/>',
+    settings: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+    help: '<circle cx="12" cy="12" r="9"/><path d="M9.6 9.2a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1.1 1-1.1 1.8v.2"/><path d="M12 17h.01"/>',
+    user: '<circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/>',
+    globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
+    folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
+    list: '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>',
+    layers: '<path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/>',
+    upload: '<path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/>',
+    logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
+    plus: '<path d="M12 5v14M5 12h14"/>',
+    trash: '<path d="M4 7h16"/><path d="M10 11v6M14 11v6"/><path d="M6 7l1 13h10l1-13"/><path d="M9 7V4h6v3"/>',
+    shuffle: '<path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="m15 15 6 6"/><path d="m4 4 5 5"/>',
+    chevron: '<path d="m9 6 6 6-6 6"/>',
+    search: '<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+    key: '<circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l2 2"/>',
+    server: '<rect x="3" y="4" width="18" height="7" rx="2"/><rect x="3" y="13" width="18" height="7" rx="2"/><path d="M7 7.5h.01M7 16.5h.01"/>',
+    refresh: '<path d="M21 12a9 9 0 1 1-3-6.7"/><path d="M21 4v5h-5"/>',
+    x: '<path d="M6 6l12 12M18 6 6 18"/>',
+    music: '<path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/>',
+    external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M20 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/>',
+    edit: '<path d="M4 20h4l10-10-4-4L4 16z"/><path d="m14 6 4 4"/>',
+    menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
+    more: '<circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
+    up: '<path d="M12 19V5"/><path d="m6 11 6-6 6 6"/>',
+    down: '<path d="M12 5v14"/><path d="m18 13-6 6-6-6"/>',
+    image: '<rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="2"/><path d="m4 18 5-5 4 4 3-3 4 4"/>',
+    type: '<path d="M4 6h16M12 6v13M8 19h8"/>',
+    monitor: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M9 20h6M12 16v4"/>',
+    radio: '<circle cx="12" cy="12" r="2"/><path d="M7.8 7.8a6 6 0 0 0 0 8.4M16.2 7.8a6 6 0 0 1 0 8.4"/><path d="M4.9 4.9a10 10 0 0 0 0 14.2M19.1 4.9a10 10 0 0 1 0 14.2"/>'
+  };
+
+  function icon(name, cls) {
+    return '<svg' + (cls ? ' class="' + cls + '"' : '') + ' viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' + (ICONS[name] || '') + '</svg>';
+  }
+
+  /* ---------- 演示数据 ---------- */
+
+  function seed() {
+    var now = Date.now();
+    var D = function (min) { return now - min * 60000; };
+    var raw = [
+      ['夜航西飞', '林间电台', '夜行', 'default', 248, 128, 3.9, D(320)],
+      ['雨停之后', '慢速列车', '单曲', 'default', 202, 128, 3.2, D(280)],
+      ['城市边缘', '低空飞行', '城市边缘', 'default', 286, 192, 6.8, D(240)],
+      ['蓝色房间', '玻璃海', '蓝色房间', 'A', 231, 128, 3.7, D(210)],
+      ['北纬三十度', '纸飞机', '远方', 'A', 264, 128, 4.2, D(190)],
+      ['黄昏唱片', '木地板', '黄昏唱片', 'A/2024', 219, 96, 2.6, D(170)],
+      ['静默信号', '白噪', '静默信号', 'A/2024', 305, 128, 4.9, D(150)],
+      ['晨雾中的桥', '远处', '晨雾', 'B', 277, 128, 4.4, D(130)],
+      ['慢速列车', '林间电台', '夜行', 'B', 243, 128, 3.9, D(110)],
+      ['风的形状', '苏打水', '单曲', 'B', 198, 128, 3.2, D(95)],
+      ['午夜便利店', '低空飞行', '城市边缘', 'C', 254, 128, 4.1, D(80)],
+      ['旧磁带', '纸飞机', '远方', 'C', 226, 192, 5.4, D(65)],
+      ['潮汐表', '玻璃海', '蓝色房间', 'C', 288, 128, 4.6, D(50)],
+      ['无名之夜', '白噪', '静默信号', 'C', 211, 128, 3.4, D(35)]
+    ];
+    var tracks = raw.map(function (t, i) {
+      return { id: 't' + (i + 1), title: t[0], artist: t[1], album: t[2], dir: t[3], duration: t[4], bitrate: t[5], size: t[6], addedAt: t[7] };
+    });
+
+    function item(trackId, aliasTitle) {
+      return { trackId: trackId, aliasTitle: aliasTitle || '', aliasArtist: '', aliasAlbum: '', showTitle: true, showArtist: true, showAlbum: false };
+    }
+
+    return {
+      version: 1,
+      brand: DEFAULT_BRAND,
+      admin: { setup: false, username: 'admin', password: 'tinyradio' },
+      loggedIn: false,
+      playMode: 'live',
+      playUnlocked: false,
+      settings: {
+        bitrate: 128,
+        cacheSeconds: 180,
+        cacheMode: 'deferred',
+        playPasswordOn: false,
+        playPassword: 'listen',
+        autoShuffle: true,
+        keepOriginal: false,
+        keepOriginalStorage: 'local',
+        displayOrder: 'stacked',
+        language: DEFAULT_LANG,
+        motion: true,
+        showAdmin: true,
+        idleWakePx: 500,
+        sidebarWidth: 224,
+        dock: {
+          alwaysActive: false,
+          active: { bgAlpha: 0.72, alpha: 1, scale: 1 },
+          hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 }
+        },
+        aboutMarkdown: DEFAULT_ABOUT,
+        storages: [
+          { id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }
+        ],
+        appearance: {
+          mode: 'dark',
+          font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' },
+          dark: { accent: '#ffb46b', playBg: '', adminBg: '' },
+          light: { accent: '#b25a1f', playBg: '', adminBg: '' }
+        }
+      },
+      onboarding: {
+        step: 0,
+        env: {
+          checked: false,
+          checking: false,
+          ffmpeg: { path: '/usr/bin/ffmpeg', version: '7.1.5', ok: true },
+          ffprobe: { path: '/usr/bin/ffprobe', version: '7.1.5', ok: true }
+        }
+      },
+      dirs: [
+        { id: 'default', name: 'default', parent: null },
+        { id: 'A', name: 'A', parent: null },
+        { id: 'A/2024', name: '2024', parent: 'A' },
+        { id: 'B', name: 'B', parent: null },
+        { id: 'C', name: 'C', parent: null }
+      ],
+      tracks: tracks,
+      playlists: [
+        { id: 'p1', name: '清晨慢速', items: [item('t1', '开场'), item('t8'), item('t2'), item('t10'), item('t13')] },
+        { id: 'p2', name: '深夜电台', items: [item('t3'), item('t11', '两点后'), item('t6'), item('t14')] },
+        { id: 'p3', name: '待整理', items: [] }
+      ],
+      queue: ['t5', 't9', 't1', 't12', 't3', 't8'].map(function (id) { return { trackId: id, title: '', artist: '', album: '' }; }),
+      current: { playing: false, startedAt: 0, trackId: null, title: '', artist: '', album: '', offsetSec: 0 },
+      streamStartedAt: 0,
+      cacheReadyAt: 0,
+      playCount: 0,
+      history: [
+        { trackId: 't7', at: D(38) }, { trackId: 't4', at: D(31) }, { trackId: 't13', at: D(24) },
+        { trackId: 't2', at: D(18) }, { trackId: 't10', at: D(12) }, { trackId: 't6', at: D(6) }
+      ],
+      incoming: [
+        { name: '新的早晨.flac', size: 42.6, status: 'pending', progress: 0, error: '' },
+        { name: 'field-recording-03.wav', size: 118.2, status: 'pending', progress: 0, error: '' },
+        { name: 'broken-tape.mp3', size: 8.4, status: 'failed', progress: 0, error: '无法解析音频流，文件可能损坏' }
+      ]
+    };
+  }
+
+  function merge(base, extra) {
+    var out = {};
+    Object.keys(base).forEach(function (k) { out[k] = base[k]; });
+    if (extra) Object.keys(extra).forEach(function (k) { out[k] = extra[k]; });
+    return out;
+  }
+
+  function clampNum(value, min, max, fallback) {
+    var n = Number(value);
+    if (!isFinite(n)) n = fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
+  function storageDefaults(id, name, type, builtin) {
+    return {
+      id: id,
+      name: name || '',
+      type: type || 's3',
+      builtin: !!builtin,
+      endpoint: '',
+      bucket: '',
+      region: '',
+      accessKey: '',
+      secretKey: '',
+      url: '',
+      username: '',
+      password: ''
+    };
+  }
+
+  function storageByIdIn(list, id) {
+    for (var i = 0; i < (list || []).length; i++) if (list[i].id === id) return list[i];
+    return null;
+  }
+
+  function normalizeStorages(list, remote) {
+    var out = [];
+    if (Array.isArray(list)) {
+      out = list.filter(function (s) { return s && typeof s.id === 'string'; }).map(function (s) {
+        var base = storageDefaults(s.id, s.name, s.type, s.builtin);
+        Object.keys(base).forEach(function (k) { if (s[k] != null) base[k] = s[k]; });
+        return base;
+      });
+    } else if (remote && remote.type && remote.type !== 'none') {
+      var type = remote.type === 'r2' || remote.type === 's3' || remote.type === 'webdav' ? remote.type : 's3';
+      var legacy = storageDefaults('legacy_' + type, type.toUpperCase(), type, false);
+      legacy.endpoint = remote.endpoint || '';
+      legacy.bucket = remote.bucket || '';
+      legacy.region = remote.region || '';
+      legacy.accessKey = remote.accessKey || '';
+      legacy.secretKey = remote.secretKey || '';
+      legacy.url = remote.endpoint || '';
+      out.push(legacy);
+    }
+    if (!storageByIdIn(out, 'local')) out.unshift(storageDefaults('local', '', 'local', true));
+    return out;
+  }
+
+  function loadState() {
+    try {
+      var raw = localStorage.getItem(STORE_KEY);
+      if (!raw) return null;
+      var s = JSON.parse(raw);
+      if (!s || s.version !== 1) return null;
+      var base = seed();
+      var settings = merge(base.settings, s.settings);
+      var savedDock = (s.settings && s.settings.dock) || {};
+      settings.dock = {
+        alwaysActive: savedDock.alwaysActive === true,
+        active: merge(base.settings.dock.active, savedDock.active),
+        hidden: merge(base.settings.dock.hidden, savedDock.hidden)
+      };
+      if (!savedDock.active) {
+        if (savedDock.bgAlpha != null) settings.dock.active.bgAlpha = savedDock.bgAlpha;
+        if (savedDock.overallAlpha != null) settings.dock.active.alpha = savedDock.overallAlpha;
+      }
+      settings.dock.active.bgAlpha = clampNum(settings.dock.active.bgAlpha, 0.1, 0.95, 0.72);
+      settings.dock.active.alpha = clampNum(settings.dock.active.alpha, 0.1, 1, 1);
+      settings.dock.active.scale = clampNum(settings.dock.active.scale, 0.7, 1.1, 1);
+      settings.dock.hidden.bgAlpha = clampNum(settings.dock.hidden.bgAlpha, 0.1, 0.95, 0.34);
+      settings.dock.hidden.alpha = clampNum(settings.dock.hidden.alpha, 0.1, 1, 0.55);
+      settings.dock.hidden.scale = clampNum(settings.dock.hidden.scale, 0.6, 1, 0.88);
+      settings.dock.hidden.offsetY = clampNum(settings.dock.hidden.offsetY, 8, 24, 12);
+      delete settings.dock.bgAlpha;
+      delete settings.dock.overallAlpha;
+      settings.showAdmin = settings.showAdmin !== false;
+      settings.idleWakePx = clampNum(settings.idleWakePx, 100, 2000, 500);
+      if (typeof settings.aboutMarkdown === 'string' && settings.aboutMarkdown.indexOf('底部图标依次是播放历史、播放设置、页面信息、管理入口。') >= 0) {
+        settings.aboutMarkdown = DEFAULT_ABOUT;
+      }
+      settings.appearance = merge(base.settings.appearance, s.settings && s.settings.appearance);
+      settings.appearance.font = merge(base.settings.appearance.font, s.settings && s.settings.appearance && s.settings.appearance.font);
+      settings.appearance.dark = merge(base.settings.appearance.dark, s.settings && s.settings.appearance && s.settings.appearance.dark);
+      settings.appearance.light = merge(base.settings.appearance.light, s.settings && s.settings.appearance && s.settings.appearance.light);
+      settings.storages = normalizeStorages(s.settings && s.settings.storages, s.settings && s.settings.remote);
+      settings.keepOriginalStorage = settings.keepOriginalStorage || 'local';
+      if (!storageByIdIn(settings.storages, settings.keepOriginalStorage)) settings.keepOriginalStorage = 'local';
+      if (['stacked', 'artist-title', 'title-artist', 'title-only'].indexOf(settings.displayOrder) < 0) settings.displayOrder = 'stacked';
+      if (!window.TMR_I18N.packs[settings.language]) settings.language = DEFAULT_LANG;
+      if (settings.cacheMode !== 'immediate') settings.cacheMode = 'deferred';
+      settings.motion = settings.motion !== false;
+      s.settings = settings;
+      s.onboarding = merge(base.onboarding, s.onboarding);
+      s.onboarding.env = merge(base.onboarding.env, s.onboarding && s.onboarding.env);
+      s.onboarding.env.ffmpeg = merge(base.onboarding.env.ffmpeg, s.onboarding && s.onboarding.env && s.onboarding.env.ffmpeg);
+      s.onboarding.env.ffprobe = merge(base.onboarding.env.ffprobe, s.onboarding && s.onboarding.env && s.onboarding.env.ffprobe);
+      if (!s.brand) s.brand = DEFAULT_BRAND;
+      if (!s.playMode) s.playMode = 'live';
+      s.streamStartedAt = s.streamStartedAt || 0;
+      s.cacheReadyAt = s.cacheReadyAt || 0;
+
+      var oldQueue = Array.isArray(s.queue) ? s.queue : [];
+      var cur = s.current || {};
+      if (cur.trackId && oldQueue.length) {
+        var first = typeof oldQueue[0] === 'string' ? oldQueue[0] : oldQueue[0].trackId;
+        if (first === cur.trackId) oldQueue.shift();
+      }
+      if (!cur.trackId && cur.playing && oldQueue.length) {
+        var head = oldQueue.shift();
+        cur.trackId = typeof head === 'string' ? head : head.trackId;
+      }
+      s.queue = oldQueue.map(function (e) {
+        if (typeof e === 'string') return { trackId: e, title: '', artist: '', album: '' };
+        return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '' };
+      }).filter(function (e) { return e.trackId; });
+      s.current = { playing: !!cur.playing, startedAt: cur.startedAt || 0, trackId: cur.trackId || null, title: '', artist: '', album: '', offsetSec: Number(cur.offsetSec) || 0 };
+      if (s.current.playing && !s.streamStartedAt) s.streamStartedAt = s.current.startedAt || Date.now();
+      if (!s.cacheReadyAt) s.cacheReadyAt = Date.now();
+
+      (s.playlists || []).forEach(function (p) {
+        p.items = (p.items || []).map(function (it) {
+          return {
+            trackId: it.trackId,
+            aliasTitle: it.aliasTitle != null ? it.aliasTitle : (it.alias || ''),
+            aliasArtist: it.aliasArtist || '',
+            aliasAlbum: it.aliasAlbum || '',
+            showTitle: it.showTitle !== false,
+            showArtist: it.showArtist !== false,
+            showAlbum: it.showAlbum === true
+          };
+        });
+      });
+      (s.tracks || []).forEach(function (t) { if (!t.album) t.album = tr('misc.m011'); });
+      return s;
+    } catch (e) { return null; }
+  }
+
+  var state = loadState() || seed();
+  function save() {
+    try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* 忽略容量问题 */ }
+  }
+
+  function trackById(id) {
+    for (var i = 0; i < state.tracks.length; i++) if (state.tracks[i].id === id) return state.tracks[i];
+    return null;
+  }
+  function playlistById(id) {
+    for (var i = 0; i < state.playlists.length; i++) if (state.playlists[i].id === id) return state.playlists[i];
+    return null;
+  }
+  function settingsPathSet(key, val) {
+    var parts = key.split('.');
+    var obj = state.settings;
+    for (var i = 0; i < parts.length - 1; i++) {
+      if (!obj[parts[i]]) obj[parts[i]] = {};
+      obj = obj[parts[i]];
+    }
+    obj[parts[parts.length - 1]] = val;
+  }
+
+  function storageById(id) {
+    return storageByIdIn(state.settings.storages, id) || state.settings.storages[0];
+  }
+  function storageLabel(s) {
+    if (!s) return 'local';
+    if (s.type === 'local') return tr('misc.m012');
+    return s.name || s.id || 'local';
+  }
+  function storageOptions() {
+    return state.settings.storages.map(function (s) {
+      return { id: s.id, label: s.type === 'local' ? tr('misc.m012') : storageLabel(s) + ' (' + s.id + ')' };
+    });
+  }
+
+  function relLuminance(hex) {
+    var m = String(hex || '').replace('#', '');
+    if (m.length === 3) m = m.replace(/(.)/g, '$1$1');
+    if (!/^[0-9a-f]{6}$/i.test(m)) return 0.5;
+    function ch(v) {
+      v = parseInt(v, 16) / 255;
+      return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4);
+    }
+    return 0.2126 * ch(m.slice(0, 2)) + 0.7152 * ch(m.slice(2, 4)) + 0.0722 * ch(m.slice(4, 6));
+  }
+  function readableInk(hex) {
+    return relLuminance(hex) > 0.28 ? '#201408' : '#ffffff';
+  }
+
+  function cacheTotalSec() { return Math.max(60, Number(state.settings.cacheSeconds) || 180); }
+  function cacheRemainingSec() {
+    if (state.settings.cacheMode === 'immediate') return 0;
+    if (!state.cacheReadyAt) return cacheTotalSec();
+    return Math.max(0, Math.ceil((state.cacheReadyAt - Date.now()) / 1000 * SPEED));
+  }
+  function cacheIsReady() {
+    if (state.settings.cacheMode === 'immediate') return true;
+    return !!state.cacheReadyAt && Date.now() >= state.cacheReadyAt;
+  }
+  function fmtDur2(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
+  function prefetchBoundary() {
+    if (!state.current.trackId || state.playMode !== 'cache' || !cacheIsReady()) return null;
+    var current = entryMeta(state.current);
+    if (!current || !current.track) return null;
+    var items = [{ meta: current, queueNo: 0 }];
+    (state.queue || []).forEach(function (entry, i) {
+      var meta = entryMeta(entry);
+      if (meta && meta.track) items.push({ meta: meta, queueNo: i + 1 });
+    });
+    var remain = elapsedSec() + cacheTotalSec();
+    var idx = 0;
+    var offset = elapsedSec();
+    var wraps = 0;
+    var guard = 0;
+    while (guard < 500) {
+      guard += 1;
+      var duration = Math.max(1, Number(items[idx].meta.track.duration) || 1);
+      var left = duration - offset;
+      if (remain <= left) {
+        return { queueNo: items[idx].queueNo, offset: Math.min(duration, offset + remain), wraps: wraps, inCurrent: idx === 0 };
+      }
+      remain -= left;
+      idx += 1;
+      offset = 0;
+      if (idx >= items.length) {
+        idx = 0;
+        wraps += 1;
+      }
+    }
+    return null;
+  }
+  function queueCacheText() {
+    var boundary = prefetchBoundary();
+    if (!boundary) return cacheHint();
+    var text = boundary.inCurrent
+      ? tr('queue.m046', { time: fmtDur2(boundary.offset) })
+      : tr('queue.m047', { n: boundary.queueNo, time: fmtDur2(boundary.offset) });
+    if (boundary.wraps > 0) text += tr('queue.m048');
+    return text;
+  }
+  function entryMeta(e) {
+    if (!e || !e.trackId) return null;
+    var t = trackById(e.trackId);
+    if (!t) return null;
+    return { title: e.title || t.title, artist: e.artist || t.artist, album: e.album || t.album, track: t };
+  }
+  function currentMeta() { return entryMeta(state.current); }
+
+  var LISTENERS = [
+    { device: 'Chrome / macOS', ip: '192.168.1.24', mode: tr('misc.m013'), joinedAt: Date.now() - 12 * 60000 },
+    { device: 'Safari / iPhone', ip: '192.168.1.31', mode: tr('misc.m015'), joinedAt: Date.now() - 6 * 60000 },
+    { device: 'Firefox / Linux', ip: '192.168.1.8', mode: tr('misc.m017'), joinedAt: Date.now() - 2 * 60000 }
+  ];
+
+  var ui = {
+    selected: {},
+    libraryDir: 'default',
+    search: '',
+    openDirs: { A: true },
+    playlistId: state.playlists[0] ? state.playlists[0].id : null,
+    settingsTab: 'appearance',
+    dragQueueIdx: null,
+    dragPlIdx: null,
+    confirmCb: null,
+    refsTrack: null,
+    pickerTracks: null,
+    bgTarget: null,
+    bgMode: 'local',
+    bgDelivery: 'direct',
+    bgDraft: '',
+    fontDraft: '',
+    fontStatus: '',
+    fontToken: 0,
+    dockActive: false,
+    dockEditState: 'active',
+    idleHidden: false,
+    idleTimer: null,
+    wakeTravel: 0,
+    lastPointerX: null,
+    lastPointerY: null,
+    suppressClick: false,
+    suppressTimer: null,
+    modalToken: 0,
+    envChecking: false,
+    storageEditId: null,
+    storageDraft: null,
+    importTimer: null,
+    tickTimer: null
+  };
+
+  /* ---------- 提示与弹层 ---------- */
+
+  var toastTimer = null;
+  function toast(msg) {
+    var el = $('#toast');
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2400);
+  }
+
+  function openModal(inner, wide) {
+    ui.modalToken += 1;
+    $('#veil-root').innerHTML = '<div class="veil" data-veil><div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' + inner + '</div></div>';
+    var first = $('#veil-root .modal input, #veil-root .modal button, #veil-root .modal select');
+    if (first) setTimeout(function () { first.focus(); }, 30);
+  }
+  function closeModal() {
+    var cb = ui.confirmCb;
+    ui.confirmCb = null;
+    var veil = $('#veil-root .veil');
+    if (!veil) { if (cb) cb(false); return; }
+    if (state.settings.motion === false) {
+      $('#veil-root').innerHTML = '';
+      if (cb) cb(false);
+      return;
+    }
+    var token = ++ui.modalToken;
+    veil.classList.add('leaving');
+    setTimeout(function () {
+      if (ui.modalToken !== token) return;
+      $('#veil-root').innerHTML = '';
+    }, 180);
+    if (cb) cb(false);
+  }
+  function modalHead(title, sub) {
+    return '<div class="modal-head"><div><h3>' + esc(title) + '</h3>' + (sub ? '<p>' + sub + '</p>' : '') + '</div><button class="btn btn-icon" data-action="modal-close" aria-label="' + tr('modal.m001') + '">' + icon('x') + '</button></div>';
+  }
+  function confirmBox(title, desc, label, danger, cb) {
+    ui.confirmCb = null;
+    openModal(
+      modalHead(title, desc) +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" data-action="confirm-ok">' + esc(label) + '</button></div>'
+    );
+    ui.confirmCb = cb;
+  }
+
+  /* ---------- 外观与字体 ---------- */
+
+  function currentScheme() {
+    var m = state.settings.appearance.mode;
+    if (m === 'system') {
+      try { return window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'; } catch (e) { return 'dark'; }
+    }
+    return m === 'light' ? 'light' : 'dark';
+  }
+
+  function applyDockVars() {
+    var d = state.settings.dock;
+    var root = document.documentElement.style;
+    root.setProperty('--dock-active-bg', 'rgba(10,12,18,' + d.active.bgAlpha + ')');
+    root.setProperty('--dock-active-alpha', String(d.active.alpha));
+    root.setProperty('--dock-active-scale', String(d.active.scale));
+    root.setProperty('--dock-hidden-bg', 'rgba(10,12,18,' + d.hidden.bgAlpha + ')');
+    root.setProperty('--dock-hidden-alpha', String(d.hidden.alpha));
+    root.setProperty('--dock-hidden-scale', String(d.hidden.scale));
+    root.setProperty('--dock-hidden-offset', d.hidden.offsetY + 'px');
+  }
+
+  function fontFormat(url) {
+    if (/\.woff2($|\?)/i.test(url)) return ' format("woff2")';
+    if (/\.woff($|\?)/i.test(url)) return ' format("woff")';
+    if (/\.otf($|\?)/i.test(url)) return ' format("opentype")';
+    if (/\.ttf($|\?)/i.test(url)) return ' format("truetype")';
+    return '';
+  }
+
+  function applyFont() {
+    var f = state.settings.appearance.font;
+    var style = $('#app-font');
+    if (!style) {
+      style = document.createElement('style');
+      style.id = 'app-font';
+      document.head.appendChild(style);
+    }
+    var family = (f.family || '').trim();
+    var link = $('#app-font-link');
+
+    if (f.source === 'system') {
+      if (link) link.remove();
+      style.textContent = '';
+      document.documentElement.style.setProperty('--font-family', SYSTEM_FONT_STACK);
+      ui.fontStatus = '';
+      updateFontStatus();
+      return;
+    }
+
+    if (f.source === 'local' && f.dataUrl) {
+      if (link) link.remove();
+      style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + f.dataUrl + '");font-display:swap;}';
+    } else if ((f.source === 'url' || f.source === 'mirror') && f.url) {
+      if (/\.css($|\?)/i.test(f.url)) {
+        style.textContent = '';
+        if (!link) {
+          link = document.createElement('link');
+          link.id = 'app-font-link';
+          link.rel = 'stylesheet';
+          document.head.appendChild(link);
+        }
+        link.href = f.url;
+      } else {
+        if (link) link.remove();
+        style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + f.url.replace(/"/g, '%22') + '")' + fontFormat(f.url) + ';font-display:swap;}';
+      }
+    } else {
+      if (link) link.remove();
+      style.textContent = '';
+    }
+
+    var stack = family ? '"' + family.replace(/"/g, '') + '", ' : '';
+    document.documentElement.style.setProperty('--font-family', stack + 'ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif');
+
+    if (!family) { ui.fontStatus = ''; updateFontStatus(); return; }
+    var token = ++ui.fontToken;
+    ui.fontStatus = 'loading';
+    updateFontStatus();
+    if (document.fonts && document.fonts.load) {
+      document.fonts.load('16px "' + family.replace(/"/g, '') + '"').then(function () {
+        if (token !== ui.fontToken) return;
+        ui.fontStatus = 'ok';
+        updateFontStatus();
+      }).catch(function () {
+        if (token !== ui.fontToken) return;
+        ui.fontStatus = 'fail';
+        document.documentElement.style.setProperty('--font-family', 'ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif');
+        updateFontStatus();
+      });
+    }
+  }
+
+  function updateFontStatus() {
+    var el = $('#font-status');
+    if (!el) return;
+    var map = {
+      ok: [tr('appearance.m001'), 'ok'],
+      fail: [tr('appearance.m002'), 'fail'],
+      loading: [tr('appearance.m003') + ' 20MB', ''],
+      '': [tr('appearance.m004'), '']
+    };
+    var v = map[ui.fontStatus] || map[''];
+    el.className = 'font-status ' + v[1];
+    el.textContent = v[0];
+  }
+
+  function applyAppearance() {
+    var scheme = currentScheme();
+    document.documentElement.dataset.theme = scheme;
+    document.documentElement.dataset.motion = state.settings.motion === false ? 'off' : 'on';
+    var lang = state.settings.language || DEFAULT_LANG;
+    if (window.TMR_I18N) window.TMR_I18N.setLang(lang);
+    var a = state.settings.appearance[scheme] || state.settings.appearance.dark;
+    var accent = a.accent || '#ffb46b';
+    document.documentElement.style.setProperty('--accent', accent);
+    document.documentElement.style.setProperty('--accent-text', readableInk(accent));
+    document.documentElement.style.setProperty('--play-bg', a.playBg ? cssUrl(a.playBg) : 'url("assets/bg.webp")');
+    document.documentElement.style.setProperty('--admin-bg', a.adminBg ? cssUrl(a.adminBg) : 'none');
+    applyDockVars();
+    applyFont();
+    document.title = state.brand || DEFAULT_BRAND;
+  }
+
+  /* ---------- 播放状态 ---------- */
+
+  function currentTrack() { return state.current.trackId ? trackById(state.current.trackId) : null; }
+  function currentDuration() { var t = currentTrack(); return t ? t.duration : 0; }
+  function elapsedSec() {
+    if (!state.current.trackId) return 0;
+    var base = Number(state.current.offsetSec) || 0;
+    if (state.current.playing && state.current.startedAt) {
+      base += (Date.now() - state.current.startedAt) / 1000 * SPEED;
+    }
+    return Math.min(currentDuration(), Math.max(0, base));
+  }
+  function setElapsed(sec) {
+    state.current.offsetSec = Math.max(0, Math.min(currentDuration(), sec));
+    state.current.startedAt = Date.now();
+  }
+
+  function emptyCurrent() {
+    return { playing: false, startedAt: 0, trackId: null, title: '', artist: '', album: '', offsetSec: 0 };
+  }
+
+  function advance() {
+    var cur = state.current;
+    if (cur.trackId) {
+      state.queue.push({ trackId: cur.trackId, title: cur.title || '', artist: cur.artist || '', album: cur.album || '' });
+      state.history.unshift({ trackId: cur.trackId, at: Date.now() });
+      if (state.history.length > 200) state.history.length = 200;
+      state.playCount += 1;
+    }
+    if (state.settings.autoShuffle && state.queue.length > 1 && state.playCount >= state.queue.length) {
+      shuffleArray(state.queue);
+      state.playCount = 0;
+    }
+    var next = state.queue.shift();
+    if (next) {
+      state.current = { playing: true, startedAt: Date.now(), trackId: next.trackId, title: next.title || '', artist: next.artist || '', album: next.album || '', offsetSec: 0 };
+    } else {
+      state.current = emptyCurrent();
+    }
+    save();
+  }
+
+  function shuffleArray(arr) {
+    for (var i = arr.length - 1; i > 0; i--) {
+      var j = Math.floor(Math.random() * (i + 1));
+      var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
+    }
+  }
+
+  function beginPlay() {
+    if (state.current.trackId) {
+      if (!state.current.playing) resumePlayback();
+      return;
+    }
+    var next = state.queue.shift();
+    if (!next) { toast(tr('playback.m001')); return; }
+    state.current = { playing: true, startedAt: Date.now(), trackId: next.trackId, title: next.title || '', artist: next.artist || '', album: next.album || '', offsetSec: 0 };
+    state.playCount = 0;
+    state.streamStartedAt = Date.now();
+    if (state.settings.cacheMode === 'immediate') {
+      state.cacheReadyAt = Date.now();
+      state.playMode = 'cache';
+      fastForwardMedia(cacheTotalSec());
+      toast(tr('playback.m002') + ' ' + cacheTotalSec() + ' ' + tr('playback.m003'));
+    } else {
+      state.cacheReadyAt = Date.now() + cacheTotalSec() / SPEED * 1000;
+      state.playMode = 'live';
+    }
+    save();
+    render();
+  }
+
+  function pausePlayback() {
+    if (!state.current.trackId || !state.current.playing) return;
+    state.current.offsetSec = elapsedSec();
+    state.current.startedAt = 0;
+    state.current.playing = false;
+    save();
+    render();
+  }
+
+  function resumePlayback() {
+    if (!state.current.trackId) { beginPlay(); return; }
+    if (state.current.playing) return;
+    if (elapsedSec() >= currentDuration()) {
+      advance();
+      render();
+      return;
+    }
+    state.current.playing = true;
+    state.current.startedAt = Date.now();
+    save();
+    render();
+  }
+
+  function fastForwardMedia(sec) {
+    var remain = Math.max(0, Number(sec) || 0);
+    var guard = 0;
+    while (remain > 0.001 && guard++ < 1000) {
+      if (!state.current.trackId) {
+        var head = state.queue.shift();
+        if (!head) { state.current = emptyCurrent(); break; }
+        state.current = { playing: true, startedAt: Date.now(), trackId: head.trackId, title: head.title || '', artist: head.artist || '', album: head.album || '', offsetSec: 0 };
+        continue;
+      }
+      var left = currentDuration() - elapsedSec();
+      if (remain < left) {
+        setElapsed(elapsedSec() + remain);
+        remain = 0;
+        break;
+      }
+      remain -= left;
+      var cur = state.current;
+      state.queue.push({ trackId: cur.trackId, title: cur.title || '', artist: cur.artist || '', album: cur.album || '' });
+      var next = state.queue.shift();
+      if (!next) { state.current = emptyCurrent(); break; }
+      state.current = { playing: true, startedAt: Date.now(), trackId: next.trackId, title: next.title || '', artist: next.artist || '', album: next.album || '', offsetSec: 0 };
+    }
+    state.playCount = 0;
+    save();
+  }
+
+  function queuePlayToggle() {
+    if (state.current.playing) pausePlayback();
+    else if (state.current.trackId) resumePlayback();
+    else beginPlay();
+  }
+
+  function queueStop() {
+    confirmBox(tr('playback.m004'), tr('playback.m005'), tr('playback.m006'), true, function (ok) {
+      if (!ok) return;
+      if (state.current.trackId) {
+        state.queue.push({ trackId: state.current.trackId, title: state.current.title || '', artist: state.current.artist || '', album: state.current.album || '' });
+      }
+      state.current = emptyCurrent();
+      state.playCount = 0;
+      state.streamStartedAt = 0;
+      state.cacheReadyAt = 0;
+      state.playMode = 'live';
+      save();
+      toast(tr('playback.m007'));
+      render();
+    });
+  }
+
+  function queueAdd(entries) {
+    if (!entries.length) return;
+    state.queue = state.queue.concat(entries.map(function (e) {
+      return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '' };
+    }));
+    state.playCount = 0;
+    save();
+  }
+
+  function queueRemoveAt(idx) {
+    state.queue.splice(idx, 1);
+    state.playCount = 0;
+    save();
+    render();
+  }
+
+  function queueMove(idx, delta) {
+    var to = idx + delta;
+    if (to < 0 || to >= state.queue.length) return;
+    var item = state.queue.splice(idx, 1)[0];
+    state.queue.splice(to, 0, item);
+    state.playCount = 0;
+    save();
+    render();
+  }
+
+  /* ---------- 路由 ---------- */
+
+  function routeName() {
+    var h = (location.hash || '#/play').replace(/^#\/?/, '');
+    return h || 'play';
+  }
+  function navigate(hash) {
+    if (location.hash === hash) renderNav();
+    else location.hash = hash;
+  }
+  function renderNav() {
+    if (state.settings.motion !== false && typeof document.startViewTransition === 'function') {
+      try {
+        document.startViewTransition(function () { render(); });
+        return;
+      } catch (e) { /* 回退普通渲染 */ }
+    }
+    render();
+  }
+  function render() {
+    var r = routeName();
+    if (r === 'play' || r === '') { renderPlay(); return; }
+    if (r === 'admin/setup') { renderSetup(); return; }
+    if (r === 'admin/login') { renderLogin(); return; }
+    if (r.indexOf('admin') === 0) {
+      if (!state.admin.setup) { navigate('#/admin/setup'); return; }
+      if (!state.loggedIn) { navigate('#/admin/login'); return; }
+      renderAdmin(r.replace(/^admin\/?/, '') || 'queue');
+      return;
+    }
+    renderPlay();
+  }
+
+  /* ---------- 播放页 ---------- */
+
+  function nowDisplay() {
+    var m = currentMeta();
+    if (!m) return { title: tr('play.m001'), artist: '' };
+    return { title: m.title, artist: m.artist };
+  }
+
+  function renderTopText() {
+    var order = state.settings.displayOrder;
+    if (!state.current.trackId) {
+      return '<span class="np-title">' + tr('play.m002') + '</span><span class="np-sub">' + tr('play.m003') + '</span>';
+    }
+    var m = nowDisplay();
+    if (order === 'title-only') {
+      return '<span class="np-line">' + esc(m.title) + '</span>';
+    }
+    if (order === 'artist-title') {
+      return '<span class="np-line">' + esc((m.artist ? m.artist + ' - ' : '') + m.title) + '</span>';
+    }
+    if (order === 'title-artist') {
+      return '<span class="np-line">' + esc(m.title + (m.artist ? ' - ' + m.artist : '')) + '</span>';
+    }
+    return '<span class="np-title">' + esc(m.title) + '</span><span class="np-sub">' + esc(m.artist) + '</span>';
+  }
+
+  function renderPlay() {
+    var playing = !!(state.current.playing && state.current.trackId);
+    var dock = state.settings.dock;
+    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="#/admin" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
+    $('#app').innerHTML =
+      '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
+      '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
+      '<header class="play-top">' + renderTopText() + '</header>' +
+      '<button class="online-globe" data-action="globe-info" aria-label="' + tr('play.m004') + '">' + icon('globe') + '<b>' + LISTENERS.length + '</b></button>' +
+      '<main class="play-center">' +
+      '<button class="play-btn' + (playing ? ' stop' : '') + '" data-action="toggle-play" aria-label="' + (playing ? tr('play.m005') : tr('play.m006')) + '">' + icon(playing ? 'pause' : 'play') + '</button>' +
+      '</main>' +
+      '<div class="dock-wrap' + (dock.alwaysActive ? ' always' : '') + '" data-dock>' +
+      '<nav class="play-dock" aria-label="' + tr('play.m007') + '">' +
+      '<button class="dock-btn" data-action="open-history" aria-label="' + tr('play.m008') + '" title="' + tr('play.m009') + '">' + icon('history') + '</button>' +
+      '<button class="dock-btn" data-action="open-listen-settings" aria-label="' + tr('play.m010') + '" title="' + tr('play.m011') + '">' + icon('settings') + '</button>' +
+      '<button class="dock-btn" data-action="open-about" aria-label="' + tr('play.m012') + '" title="' + tr('play.m013') + '">' + icon('help') + '</button>' +
+      adminDock +
+      '</nav></div>' +
+      '</div>';
+    bindDock();
+  }
+
+  function bindDock() {
+    var wrap = $('[data-dock]');
+    if (!wrap) return;
+    var activate = function () {
+      ui.dockActive = true;
+      wrap.classList.add('active');
+    };
+    wrap.addEventListener('pointerenter', activate);
+    wrap.addEventListener('pointerleave', function () {
+      if (state.settings.dock.alwaysActive) return;
+      ui.dockActive = false;
+      wrap.classList.remove('active');
+    });
+    wrap.addEventListener('touchstart', function () { activate(); }, { passive: true });
+    var play = $('[data-play]');
+    if (play) {
+      play.addEventListener('click', function (e) {
+        if (e.target.closest('[data-dock]') || state.settings.dock.alwaysActive) return;
+        ui.dockActive = false;
+        wrap.classList.remove('active');
+      });
+    }
+  }
+
+  function idleThreshold() {
+    return clampNum(state.settings.idleWakePx, 100, 2000, 500);
+  }
+
+  function resetWakeTravel() {
+    ui.wakeTravel = 0;
+    ui.lastPointerX = null;
+    ui.lastPointerY = null;
+  }
+
+  function armIdleTimer() {
+    clearTimeout(ui.idleTimer);
+    if (routeName() !== 'play') return;
+    ui.idleTimer = setTimeout(function () {
+      if (routeName() !== 'play') return;
+      ui.idleHidden = true;
+      resetWakeTravel();
+      var p = $('.play');
+      if (p) p.classList.add('idle');
+    }, IDLE_MS);
+  }
+
+  function wakePlay() {
+    ui.idleHidden = false;
+    var play = $('.play');
+    if (play) play.classList.remove('idle');
+    resetWakeTravel();
+    armIdleTimer();
+  }
+
+  function suppressNextClick() {
+    ui.suppressClick = true;
+    clearTimeout(ui.suppressTimer);
+    ui.suppressTimer = setTimeout(function () { ui.suppressClick = false; }, 900);
+  }
+
+  function onIdlePointerDown() {
+    if (ui.idleHidden) suppressNextClick();
+    wakePlay();
+  }
+
+  function onIdlePointerMove(e) {
+    if (routeName() !== 'play') return;
+    if (!ui.idleHidden) {
+      resetWakeTravel();
+      armIdleTimer();
+      return;
+    }
+    if (ui.lastPointerX == null || ui.lastPointerY == null) {
+      ui.lastPointerX = e.clientX;
+      ui.lastPointerY = e.clientY;
+      return;
+    }
+    var dx = e.clientX - ui.lastPointerX;
+    var dy = e.clientY - ui.lastPointerY;
+    ui.lastPointerX = e.clientX;
+    ui.lastPointerY = e.clientY;
+    ui.wakeTravel += Math.sqrt(dx * dx + dy * dy);
+    if (ui.wakeTravel >= idleThreshold()) wakePlay();
+  }
+
+  function onIdleKeyDown(e) {
+    if (ui.idleHidden) {
+      var target = e.target;
+      if (target && target.closest && target.closest('button,a,input,select,textarea,[data-action]')) {
+        e.preventDefault();
+        if (target.blur) target.blur();
+      }
+    }
+    wakePlay();
+  }
+
+  function bindPlayIdle() {
+    document.addEventListener('pointerdown', onIdlePointerDown, { passive: true });
+    document.addEventListener('pointermove', onIdlePointerMove, { passive: true });
+    document.addEventListener('keydown', onIdleKeyDown, { passive: false });
+    document.addEventListener('touchstart', onIdlePointerDown, { passive: true });
+    document.addEventListener('click', function (e) {
+      if (!ui.suppressClick) return;
+      ui.suppressClick = false;
+      clearTimeout(ui.suppressTimer);
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+    wakePlay();
+  }
+
+  function globeInfo() {
+    var names = LISTENERS.map(function (l) { return l.device; }).join('，');
+    toast(tr('play.m016') + ' ' + LISTENERS.length + ' ' + tr('play.m017') + names + '。');
+  }
+
+  function togglePlay() {
+    if (state.current.playing) pausePlayback();
+    else playStart();
+  }
+
+  function playStart() {
+    if (state.settings.playPasswordOn && !state.playUnlocked) {
+      openModal(
+        modalHead(tr('play.m018'), tr('play.m019')) +
+        '<div class="modal-body">' +
+        '<div class="field"><label for="pp">' + tr('play.m020') + '</label><input class="input" id="pp" type="password" placeholder="' + tr('play.m021') + '"></div>' +
+        '<p class="hint" id="pp-err" style="color:var(--danger);min-height:16px"></p>' +
+        '</div>' +
+        '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m022') + '</button><button class="btn btn-primary" data-action="play-unlock">' + tr('play.m023') + '</button></div>'
+      );
+      return;
+    }
+    beginPlay();
+  }
+
+  function unlockPlay() {
+    var input = $('#pp');
+    if (!input) return;
+    if (input.value !== state.settings.playPassword) {
+      $('#pp-err').textContent = tr('play.m024');
+      return;
+    }
+    state.playUnlocked = true;
+    save();
+    closeModal();
+    beginPlay();
+  }
+
+  function openHistory() {
+    var rows = state.history.slice(0, 20).map(function (h, i) {
+      var t = trackById(h.trackId);
+      if (!t) return '';
+      return '<div class="history-row"><span class="idx">' + (i + 1) + '</span><span class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + '</span></span><span class="at">' + fmtClock(h.at) + '</span></div>';
+    }).join('');
+    openModal(
+      modalHead(tr('play.m025'), tr('play.m026') + ' 200 ' + tr('play.m027')) +
+      '<div class="modal-body"><div class="history-list">' + (rows || '<div class="empty">' + tr('play.m028') + '</div>') + '</div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m029') + '</button></div>'
+    );
+  }
+
+  function cacheHint() {
+    var total = cacheTotalSec();
+    if (!state.streamStartedAt) return tr('play.cachePrepare', { sec: total });
+    if (cacheIsReady()) return state.settings.cacheMode === 'immediate' ? tr('play.m030') : tr('play.m031');
+    return tr('play.m032') + ' ' + cacheRemainingSec() + ' ' + tr('play.m033') + ' ' + total + ' ' + tr('play.m034');
+  }
+
+  function openListenSettings() {
+    var mode = state.playMode || 'live';
+    var ready = cacheIsReady();
+    openModal(
+      modalHead(tr('play.m035'), tr('play.m036') + ' 8 ' + tr('play.m037')) +
+      '<div class="modal-body">' +
+      '<div class="field"><label>' + tr('play.m038') + '</label><div class="seg">' +
+      '<button class="seg-btn' + (mode === 'live' ? ' active' : '') + '" data-action="listen-mode" data-mode="live">' + tr('play.m039') + '</button>' +
+      '<button id="cache-mode-btn" class="seg-btn' + (mode === 'cache' ? ' active' : '') + '" data-action="listen-mode" data-mode="cache"' + (ready ? '' : ' disabled') + '>' + tr('play.m040') + '</button>' +
+      '</div><p class="hint" id="cache-status">' + esc(cacheHint()) + '</p></div>' +
+      '<div class="field"><label>' + tr('play.m041') + '</label><p class="hint">' + state.settings.cacheSeconds + ' ' + tr('play.m042') + '</p></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m043') + '</button></div>'
+    );
+  }
+
+  function setListenMode(mode) {
+    if (mode === 'cache' && !cacheIsReady()) {
+      toast(tr('play.m044'));
+      return;
+    }
+    state.playMode = mode === 'cache' ? 'cache' : 'live';
+    save();
+    closeModal();
+    render();
+    toast(state.playMode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
+  }
+
+  function inlineMd(s) {
+    s = esc(s);
+    s = s.replace(/`([^`]+)`/g, '<code>$1</code>');
+    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    s = s.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+    s = s.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener">$1</a>');
+    return s;
+  }
+
+  function renderMarkdown(md) {
+    var lines = String(md || '').split(/\r?\n/);
+    var out = [];
+    var list = null;
+    function closeList() { if (list) { out.push('</' + list + '>'); list = null; } }
+    lines.forEach(function (line) {
+      var t = line.trim();
+      if (!t) { closeList(); return; }
+      var m;
+      if ((m = t.match(/^(#{1,3})\s+(.*)$/))) {
+        closeList();
+        var lv = m[1].length;
+        out.push('<h' + lv + '>' + inlineMd(m[2]) + '</h' + lv + '>');
+        return;
+      }
+      if ((m = t.match(/^[-*]\s+(.*)$/))) {
+        if (list !== 'ul') { closeList(); out.push('<ul>'); list = 'ul'; }
+        out.push('<li>' + inlineMd(m[1]) + '</li>');
+        return;
+      }
+      if ((m = t.match(/^\d+\.\s+(.*)$/))) {
+        if (list !== 'ol') { closeList(); out.push('<ol>'); list = 'ol'; }
+        out.push('<li>' + inlineMd(m[1]) + '</li>');
+        return;
+      }
+      if ((m = t.match(/^>\s+(.*)$/))) {
+        closeList();
+        out.push('<blockquote>' + inlineMd(m[1]) + '</blockquote>');
+        return;
+      }
+      closeList();
+      out.push('<p>' + inlineMd(t) + '</p>');
+    });
+    closeList();
+    return out.join('');
+  }
+
+  function openAbout() {
+    openModal(
+      modalHead(tr('play.m048')) +
+      '<div class="modal-body"><div class="md">' + renderMarkdown(state.settings.aboutMarkdown) + '</div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m049') + '</button></div>',
+      true
+    );
+  }
+
+  /* ---------- 认证 ---------- */
+
+  function authShell(title, sub, body, foot, opts) {
+    opts = opts || {};
+    return '<div class="auth"><div class="auth-card card">' +
+      (opts.hideBrand ? '' : '<div class="auth-brand">' + esc(state.brand) + '</div>') +
+      '<h1>' + title + '</h1><p class="sub">' + sub + '</p>' +
+      body + foot +
+      '<div class="demo-note">' + tr('auth.m001') + '</div>' +
+      '</div></div>';
+  }
+
+  function setupSteps(step) {
+    return '<div class="wizard-steps">' +
+      ['1', '2', '3'].map(function (n, i) {
+        return '<span class="wizard-step' + (i === step ? ' active' : '') + (i < step ? ' done' : '') + '">' + n + '</span>';
+      }).join('<i></i>') +
+      '</div>';
+  }
+
+  function startSetupEnvCheck(fp, pp) {
+    var ob = state.onboarding;
+    if (fp == null) fp = (($('#env-ffmpeg') || {}).value) || ((ob.env.ffmpeg && ob.env.ffmpeg.path) || '/usr/bin/ffmpeg');
+    if (pp == null) pp = (($('#env-ffprobe') || {}).value) || ((ob.env.ffprobe && ob.env.ffprobe.path) || '/usr/bin/ffprobe');
+    ob.env.checking = true;
+    ui.envChecking = true;
+    renderSetup();
+    setTimeout(function () {
+      simulateEnvCheck(fp, pp);
+      ob.env.checking = false;
+      ui.envChecking = false;
+      save();
+      if (routeName() === 'admin/setup') renderSetup();
+    }, 800);
+  }
+
+  function simulateEnvCheck(ffmpegPath, ffprobePath) {
+    var env = state.onboarding.env;
+    function probe(path, name) {
+      path = String(path || '').trim();
+      var valid = /^\//.test(path) && path.indexOf(name) >= 0 && path.indexOf('missing') < 0;
+      var version = '7.1.5';
+      var vm = path.match(/(\d+)\.(\d+)/);
+      if (vm) {
+        version = vm[1] + '.' + vm[2] + '.0';
+        valid = valid && Number(vm[1]) >= 7;
+      }
+      return { path: path, version: valid ? version : '', ok: valid };
+    }
+    env.ffmpeg = probe(ffmpegPath, 'ffmpeg');
+    env.ffprobe = probe(ffprobePath, 'ffprobe');
+    env.checked = true;
+    save();
+  }
+
+  function renderSetup() {
+    var ob = state.onboarding || { step: 0, env: {} };
+    var step = Math.max(0, Math.min(2, Number(ob.step) || 0));
+    var body = '', foot = '', sub = '';
+    if (step === 0) {
+      sub = tr('auth.m002') + ' 1 ' + tr('auth.m003') + ' 3 ' + tr('auth.m004');
+      body =
+        setupSteps(step) +
+        '<div class="field"><label>' + tr('auth.m005') + '</label><div class="lang-grid">' +
+        '<button class="lang-card active" data-action="setup-lang" data-lang="zh-CN"><b>' + tr('auth.m006') + '</b><span>' + tr('auth.m007') + '</span></button>' +
+        '<button class="lang-card" disabled><b>English</b><span>' + tr('auth.m008') + '</span></button>' +
+        '</div></div>';
+      foot = '<div class="auth-foot"><a href="#/play">' + tr('auth.m009') + '</a></div>';
+    } else if (step === 1) {
+      var env = ob.env || {};
+      var checking = ob.env.checking || ui.envChecking;
+      sub = tr('auth.m010') + ' 2 ' + tr('auth.m011') + ' 3 ' + tr('auth.m012') + ' ffmpeg 7.0。';
+      var ff = env.ffmpeg || {};
+      var fp = env.ffprobe || {};
+      body =
+        setupSteps(step) +
+        '<div class="env-list">' +
+        '<div class="env-item' + (checking ? '' : (ff.ok ? ' ok' : ' fail')) + '"><b>ffmpeg</b><span>' + (checking ? tr('auth.m013') + '...' : (ff.ok ? esc(ff.version) : tr('auth.m014') + ' 7.0')) + '</span></div>' +
+        '<div class="env-item' + (checking ? '' : (fp.ok ? ' ok' : ' fail')) + '"><b>ffprobe</b><span>' + (checking ? tr('auth.m015') + '...' : (fp.ok ? esc(fp.version) : tr('auth.m016') + ' 7.0')) + '</span></div>' +
+        '</div>' +
+        '<div class="field"><label for="env-ffmpeg">ffmpeg ' + tr('auth.m017') + '</label><input class="input" id="env-ffmpeg" value="' + esc((env.ffmpeg && env.ffmpeg.path) || '/usr/bin/ffmpeg') + '"></div>' +
+        '<div class="field"><label for="env-ffprobe">ffprobe ' + tr('auth.m018') + '</label><input class="input" id="env-ffprobe" value="' + esc((env.ffprobe && env.ffprobe.path) || '/usr/bin/ffprobe') + '"></div>' +
+        '<p class="hint">' + tr('auth.m019') + ' Go ' + tr('auth.m020') + '</p>' +
+        '<p class="hint" id="env-error" style="color:var(--danger);min-height:16px"></p>';
+      foot =
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
+        '<div class="auth-foot"><a href="#/play">' + tr('auth.m024') + '</a></div>';
+    } else {
+      sub = tr('auth.m025') + ' 3 ' + tr('auth.m026') + ' 3 ' + tr('auth.m027');
+      body =
+        setupSteps(step) +
+        '<div class="field"><label for="sb">' + tr('auth.m028') + '</label><input class="input" id="sb" value="' + esc(state.brand) + '"></div>' +
+        '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="admin"></div>' +
+        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" placeholder="' + tr('auth.m031') + ' 6 ' + tr('auth.m032') + '"></div>' +
+        '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password"></div>' +
+        '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
+        '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
+      foot =
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m037') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m038') + '</button><button class="btn" data-action="demo-admin">' + tr('auth.m039') + '</button></div>' +
+        '<div class="auth-foot"><a href="#/play">' + tr('auth.m040') + '</a></div>';
+    }
+    $('#app').innerHTML = authShell(tr('auth.m041'), sub, body, foot, { hideBrand: true });
+    if (step === 1 && !ob.env.checking && !ob.env.checked) {
+      setTimeout(function () {
+        if (routeName() === 'admin/setup' && !state.onboarding.env.checking && !state.onboarding.env.checked) startSetupEnvCheck();
+      }, 60);
+    }
+  }
+
+  function setupSubmit() {
+    var brand = (($('#sb') || {}).value || '').trim() || DEFAULT_BRAND;
+    var u = (($('#su') || {}).value || '').trim();
+    var p = ($('#sp') || {}).value || '';
+    var p2 = ($('#sp2') || {}).value || '';
+    var about = (($('#sabout') || {}).value || '').trim();
+    var err = $('#se');
+    if (!u) { err.textContent = tr('auth.m042'); return; }
+    if (p.length < 6) { err.textContent = tr('auth.m043') + ' 6 ' + tr('auth.m044'); return; }
+    if (p !== p2) { err.textContent = tr('auth.m045'); return; }
+    state.brand = brand;
+    if (about) state.settings.aboutMarkdown = about;
+    state.admin = { setup: true, username: u, password: p };
+    state.loggedIn = true;
+    state.onboarding.step = 3;
+    save();
+    applyAppearance();
+    toast(tr('auth.m046'));
+    navigate('#/admin/queue');
+  }
+
+  function demoAdmin() {
+    state.admin = { setup: true, username: 'admin', password: 'tinyradio' };
+    state.loggedIn = true;
+    state.onboarding.step = 3;
+    save();
+    toast(tr('auth.m047') + ' admin / tinyradio');
+    navigate('#/admin/queue');
+  }
+
+  function renderLogin() {
+    $('#app').innerHTML = authShell(tr('auth.m048'), tr('auth.m049'),
+      '<div class="field"><label for="lu">' + tr('auth.m050') + '</label><input class="input" id="lu" value="admin"></div>' +
+      '<div class="field"><label for="lp">' + tr('auth.m051') + '</label><input class="input" id="lp" type="password"></div>' +
+      '<p class="hint" id="le" style="color:var(--danger);min-height:16px"></p>',
+      '<button class="btn btn-primary" data-action="login-submit">' + tr('auth.m052') + '</button>' +
+      '<div class="auth-foot"><a href="#/admin/setup">' + tr('auth.m053') + '</a><a href="#/play">' + tr('auth.m054') + '</a></div>' +
+      '<div class="demo-note" style="border-top:0;padding-top:0">' + tr('auth.m055') + ' <code>admin</code> / <code>tinyradio</code>。</div>');
+  }
+
+  function loginSubmit() {
+    var u = ($('#lu') || {}).value || '';
+    var p = ($('#lp') || {}).value || '';
+    if (u !== state.admin.username || p !== state.admin.password) {
+      $('#le').textContent = tr('auth.m056');
+      return;
+    }
+    state.loggedIn = true;
+    save();
+    navigate('#/admin/queue');
+  }
+
+  /* ---------- 管理端骨架 ---------- */
+
+  function navItem(id, label, iconName, active) {
+    return '<a class="nav-item' + (active ? ' active' : '') + '" href="#/admin/' + id + '">' + icon(iconName) + '<span>' + label + '</span></a>';
+  }
+
+  function adminShell(sub, content) {
+    var width = state.settings.sidebarWidth || 224;
+    $('#app').innerHTML =
+      '<div class="admin" style="--sidebar-w:' + width + 'px">' +
+      '<aside class="side" id="side">' +
+      '<a class="side-brand" href="#/play"><b>' + esc(state.brand) + '</b><em>' + tr('admin.m001') + '</em></a>' +
+      navItem('queue', tr('admin.m002'), 'layers', sub === 'queue') +
+      navItem('playlists', tr('admin.m003'), 'list', sub === 'playlists') +
+      navItem('library', tr('admin.m004'), 'folder', sub === 'library') +
+      navItem('import', tr('admin.m005'), 'upload', sub === 'import') +
+      navItem('settings', tr('admin.m006'), 'settings', sub === 'settings') +
+      '<div class="side-foot">' + tr('admin.m007') + '<br>' + tr('admin.m008') + '</div>' +
+      '<div class="side-resizer" data-resizer></div>' +
+      '</aside>' +
+      '<div class="drawer-veil" id="drawer-veil" data-action="close-drawer"></div>' +
+      '<header class="topbar">' +
+      '<button class="btn-icon menu-btn" data-action="toggle-drawer" aria-label="' + tr('admin.m009') + '">' + icon('menu') + '</button>' +
+      '<span class="brand-label">' + esc(state.brand) + '</span>' +
+      '<div class="topbar-right">' +
+      '<span class="online">' + LISTENERS.length + ' ' + tr('admin.m010') + '</span>' +
+      '<a class="btn btn-ghost btn-sm" href="#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
+      '<button class="btn btn-ghost btn-sm" data-action="logout">' + icon('logout') + '<span class="lbl">' + tr('admin.m012') + '</span></button>' +
+      '</div></header>' +
+      '<main class="main"><div class="main-inner">' + content + '</div></main>' +
+      '</div>';
+    bindSidebar();
+  }
+
+  function bindSidebar() {
+    var resizer = $('[data-resizer]');
+    if (!resizer) return;
+    resizer.addEventListener('mousedown', function (e) {
+      e.preventDefault();
+      var startX = e.clientX;
+      var startW = state.settings.sidebarWidth || 224;
+      var admin = $('.admin');
+      function move(ev) {
+        var w = Math.max(180, Math.min(320, startW + ev.clientX - startX));
+        state.settings.sidebarWidth = w;
+        admin.style.setProperty('--sidebar-w', w + 'px');
+      }
+      function up() {
+        document.removeEventListener('mousemove', move);
+        document.removeEventListener('mouseup', up);
+        save();
+      }
+      document.addEventListener('mousemove', move);
+      document.addEventListener('mouseup', up);
+    });
+  }
+
+  function toggleDrawer(open) {
+    var side = $('#side');
+    var veil = $('#drawer-veil');
+    if (!side || !veil) return;
+    var on = open === true ? true : !side.classList.contains('open');
+    side.classList.toggle('open', on);
+    veil.classList.toggle('open', on);
+  }
+
+  function renderAdmin(sub) {
+    if (sub === 'queue') return renderQueue();
+    if (sub === 'playlists') return renderPlaylists();
+    if (sub === 'library') return renderLibrary();
+    if (sub === 'import') return renderImport();
+    if (sub === 'settings') return renderSettings();
+    return renderQueue();
+  }
+
+  /* ---------- 队列 ---------- */
+
+  function renderQueue() {
+    var cur = currentMeta();
+    var playing = !!(cur && state.current.playing);
+    var pct = 0, elapsed = 0;
+    if (cur) {
+      elapsed = elapsedSec();
+      pct = Math.min(100, elapsed / currentDuration() * 100);
+    }
+    var rows = state.queue.map(function (e, idx) {
+      var m = entryMeta(e);
+      if (!m) return '';
+      return '<div class="queue-row" draggable="true" data-idx="' + idx + '">' +
+        '<span class="pos">' + (idx + 1) + '</span>' +
+        '<div class="info"><b>' + esc(m.title) + '</b><span>' + esc(m.artist) + (m.album ? '，' + esc(m.album) : '') + '</span></div>' +
+        '<span class="num dur">' + fmtDur(m.track.duration) + '</span>' +
+        '<div class="ops">' +
+        '<button class="btn-icon" data-action="queue-up" data-idx="' + idx + '" title="' + tr('queue.m001') + '">' + icon('up') + '</button>' +
+        '<button class="btn-icon" data-action="queue-down" data-idx="' + idx + '" title="' + tr('queue.m002') + '">' + icon('down') + '</button>' +
+        '<button class="btn-icon" data-action="queue-remove" data-idx="' + idx + '" title="' + tr('queue.m003') + '">' + icon('trash') + '</button>' +
+        '</div></div>';
+    }).join('');
+
+    var content =
+      '<div class="page-head">' +
+      '<div><h1>' + tr('queue.m004') + '</h1><div class="sub">' + tr('queue.m005') + '</div></div>' +
+      '<div class="actions">' +
+      '<button class="btn btn-sm" data-action="queue-add">' + icon('plus') + tr('queue.m006') + '</button>' +
+      '<button class="btn btn-sm" data-action="queue-shuffle">' + icon('shuffle') + tr('queue.m007') + '</button>' +
+      '<button class="btn btn-sm btn-danger" data-action="queue-clear">' + icon('trash') + tr('queue.m008') + '</button>' +
+      '</div></div>' +
+      '<div class="stat-row">' +
+      '<div class="stat"><div class="k">' + tr('queue.m009') + '</div><div class="v">' + state.queue.length + ' ' + tr('queue.m010') + '</div></div>' +
+      '<div class="stat"><div class="k">' + tr('queue.m011') + '</div><div class="v">' + state.playCount + '</div></div>' +
+      '<div class="stat"><div class="k">' + tr('queue.m012') + '</div><div class="v" style="font-size:15px">' + (state.settings.autoShuffle ? tr('queue.m013') : tr('queue.m014')) + '</div></div>' +
+      '<div class="stat"><div class="k">' + tr('queue.m015') + '</div><div class="v">' + LISTENERS.length + ' ' + tr('queue.m016') + '</div></div>' +
+      '</div>' +
+      '<div class="card now-card" style="margin-bottom:14px">' +
+      (cur ?
+        '<div class="now-top"><div class="cover">' + icon('music') + '</div><div class="meta"><b>' + esc(cur.title) + '</b><span>' + esc(cur.artist) + (cur.album ? '，' + esc(cur.album) : '') + '</span></div><div class="grow"></div>' +
+        (playing ? '<span class="badge badge-ok">' + tr('queue.m017') + '</span>' : '<span class="badge badge-dim">' + tr('queue.m018') + '</span>') +
+        '<button class="btn btn-sm btn-primary" data-action="queue-play-toggle">' + icon(playing ? 'pause' : 'play') + (playing ? tr('queue.m019') : tr('queue.m020')) + '</button>' +
+        '<button class="btn btn-sm btn-danger" data-action="queue-stop">' + icon('stop') + tr('queue.m021') + '</button></div>' +
+        '<div><div class="progress"><i data-live-progress style="width:' + pct + '%"></i></div><div class="progress-meta"><span data-live-cur>' + fmtDur(elapsed) + '</span><span>' + fmtDur(currentDuration()) + '</span></div></div>' +
+        '<p class="hint" style="color:var(--dim);font-size:12px">' + tr('queue.m022') + ' 30 ' + tr('queue.m023') + ' <span data-cache-live>' + esc(queueCacheText()) + '</span></p>'
+        : '<div class="empty" style="padding:18px"><strong>' + tr('queue.m024') + '</strong>' + tr('queue.m025') + '<div style="margin-top:12px"><button class="btn btn-primary" data-action="queue-play-toggle">' + icon('play') + tr('queue.m026') + '</button></div><p class="hint" data-cache-live>' + esc(queueCacheText()) + '</p></div>') +
+      '</div>' +
+      '<div class="card" style="overflow:hidden">' +
+      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('queue.m027') + '</div><button class="btn btn-sm btn-ghost" data-action="queue-add">' + icon('list') + tr('queue.m028') + '</button></div>' +
+      (rows || '<div class="empty">' + tr('queue.m029') + '</div>') +
+      '</div>';
+    adminShell('queue', content);
+    bindQueueDrag();
+  }
+
+  function bindQueueDrag() {
+    $$('.queue-row').forEach(function (row) {
+      row.addEventListener('dragstart', function (e) {
+        if (e.target.closest('button')) { e.preventDefault(); return; }
+        ui.dragQueueIdx = Number(row.getAttribute('data-idx'));
+        row.classList.add('dragging');
+      });
+      row.addEventListener('dragend', function () {
+        row.classList.remove('dragging');
+        $$('.queue-row').forEach(function (r) { r.classList.remove('drag-over'); });
+      });
+      row.addEventListener('dragover', function (e) { e.preventDefault(); row.classList.add('drag-over'); });
+      row.addEventListener('dragleave', function () { row.classList.remove('drag-over'); });
+      row.addEventListener('drop', function (e) {
+        e.preventDefault();
+        var to = Number(row.getAttribute('data-idx'));
+        var from = ui.dragQueueIdx;
+        ui.dragQueueIdx = null;
+        if (from == null || isNaN(from) || from === to) { render(); return; }
+        var item = state.queue.splice(from, 1)[0];
+        state.queue.splice(to, 0, item);
+        state.playCount = 0;
+        save();
+        render();
+      });
+    });
+  }
+
+  function queueAddPlaylist(pid) {
+    var pl = playlistById(pid);
+    if (!pl || !pl.items.length) { toast(tr('queue.m030')); return; }
+    queueAdd(pl.items.map(function (it) {
+      return { trackId: it.trackId, title: it.aliasTitle || '', artist: it.aliasArtist || '', album: it.aliasAlbum || '' };
+    }));
+    closeModal();
+    toast(tr('queue.m031') + ' ' + pl.items.length + ' ' + tr('queue.m032'));
+    render();
+  }
+
+  function openQueueAdd() {
+    var rows = state.playlists.map(function (p) {
+      return '<div class="picker-row"><span class="t-title grow"><b>' + esc(p.name) + '</b><span>' + p.items.length + ' ' + tr('queue.m033') + '</span></span><button class="btn btn-sm" data-action="queue-add-pl" data-id="' + p.id + '">' + tr('queue.m034') + '</button></div>';
+    }).join('');
+    openModal(
+      modalHead(tr('queue.m035'), tr('queue.m036')) +
+      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('queue.m037') + '</div>') + '</div></div>' +
+      '<div class="modal-foot"><a class="btn" href="#/admin/library" data-action="modal-close">' + tr('queue.m038') + '</a><button class="btn" data-action="modal-close">' + tr('queue.m039') + '</button></div>'
+    );
+  }
+
+  function queueShuffle() {
+    if (state.queue.length < 2) { toast(tr('queue.m040')); return; }
+    shuffleArray(state.queue);
+    state.playCount = 0;
+    save();
+    toast(tr('queue.m041'));
+    render();
+  }
+
+  function queueClear() {
+    confirmBox(tr('queue.m042'), tr('queue.m043'), tr('queue.m044'), true, function (ok) {
+      if (!ok) return;
+      state.queue = [];
+      state.playCount = 0;
+      save();
+      toast(tr('queue.m045'));
+      render();
+    });
+  }
+
+  /* ---------- 播放列表 ---------- */
+
+  function renderPlaylists() {
+    var pl = playlistById(ui.playlistId) || state.playlists[0];
+    if (pl) ui.playlistId = pl.id;
+    var list = state.playlists.map(function (p) {
+      return '<button class="pl-item' + (p.id === ui.playlistId ? ' active' : '') + '" data-action="pl-select" data-id="' + p.id + '">' + icon('list') + '<span class="name">' + esc(p.name) + '</span><span class="count">' + p.items.length + '</span></button>';
+    }).join('');
+
+    var items = pl ? pl.items.map(function (it, idx) {
+      var t = trackById(it.trackId);
+      if (!t) return '';
+      var lines = [];
+      if (it.showTitle) lines.push('<b>' + esc(it.aliasTitle || t.title) + '</b>');
+      if (it.showArtist) lines.push('<span class="line">' + esc(it.aliasArtist || t.artist) + '</span>');
+      if (it.showAlbum) lines.push('<span class="line">' + esc(it.aliasAlbum || t.album) + '</span>');
+      if (!lines.length) lines.push('<b>' + esc(t.title) + '</b>');
+      return '<div class="pl-row" draggable="true" data-idx="' + idx + '">' +
+        '<span class="grip" title="' + tr('playlists.m001') + '">' + (idx + 1) + '</span>' +
+        '<div class="info">' + lines.join('') + '</div>' +
+        '<div class="ops">' +
+        '<button class="btn-icon" data-action="pl-up" data-idx="' + idx + '" title="' + tr('playlists.m002') + '">' + icon('up') + '</button>' +
+        '<button class="btn-icon" data-action="pl-down" data-idx="' + idx + '" title="' + tr('playlists.m003') + '">' + icon('down') + '</button>' +
+        '<button class="btn-icon" data-action="pl-more" data-idx="' + idx + '" title="' + tr('playlists.m004') + '">' + icon('more') + '</button>' +
+        '</div></div>';
+    }).join('') : '';
+
+    var content =
+      '<div class="page-head">' +
+      '<div><h1>' + tr('playlists.m005') + '</h1><div class="sub">' + tr('playlists.m006') + '</div></div>' +
+      '<div class="actions"><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div>' +
+      '</div>' +
+      '<div class="split split-narrow">' +
+      '<aside class="card panel"><div class="section-title" style="margin-bottom:10px">' + tr('playlists.m008') + '</div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div></aside>' +
+      '<section class="card" style="overflow:hidden">' +
+      (pl ?
+        '<div class="panel-head pl-head"><div><h3 style="font-size:16px;font-weight:600">' + esc(pl.name) + '</h3><div class="dim" style="font-size:12px">' + pl.items.length + ' ' + tr('playlists.m010') + '</div></div>' +
+        '<div class="row">' +
+        '<button class="btn btn-sm" data-action="pl-to-queue">' + icon('layers') + tr('playlists.m011') + '</button>' +
+        '<button class="btn btn-sm" data-action="pl-add-items">' + icon('plus') + tr('playlists.m012') + '</button>' +
+        '<button class="btn-icon" data-action="pl-rename" title="' + tr('playlists.m013') + '">' + icon('edit') + '</button>' +
+        '<button class="btn-icon" data-action="pl-delete" title="' + tr('playlists.m014') + '">' + icon('trash') + '</button>' +
+        '</div></div>' +
+        '<div class="pl-items">' + (items || '<div class="empty"><strong>' + tr('playlists.m015') + '</strong>' + tr('playlists.m016') + '</div>') + '</div>'
+        : '<div class="empty"><strong>' + tr('playlists.m017') + '</strong>' + tr('playlists.m018') + '</div>') +
+      '</section></div>';
+    adminShell('playlists', content);
+    bindPlaylistDrag();
+  }
+
+  function bindPlaylistDrag() {
+    $$('.pl-row').forEach(function (row) {
+      row.addEventListener('dragstart', function (e) {
+        if (e.target.closest('button')) { e.preventDefault(); return; }
+        ui.dragPlIdx = Number(row.getAttribute('data-idx'));
+        row.classList.add('dragging');
+      });
+      row.addEventListener('dragend', function () {
+        row.classList.remove('dragging');
+        $$('.pl-row').forEach(function (r) { r.classList.remove('drag-over'); });
+      });
+      row.addEventListener('dragover', function (e) { e.preventDefault(); row.classList.add('drag-over'); });
+      row.addEventListener('dragleave', function () { row.classList.remove('drag-over'); });
+      row.addEventListener('drop', function (e) {
+        e.preventDefault();
+        var pl = playlistById(ui.playlistId);
+        var to = Number(row.getAttribute('data-idx'));
+        var from = ui.dragPlIdx;
+        ui.dragPlIdx = null;
+        if (!pl || from == null || isNaN(from) || from === to) { render(); return; }
+        var item = pl.items.splice(from, 1)[0];
+        pl.items.splice(to, 0, item);
+        save();
+        render();
+      });
+    });
+  }
+
+  function plSelect(id) { ui.playlistId = id; render(); }
+
+  function openNewPlaylist() {
+    openModal(
+      modalHead(tr('playlists.m019')) +
+      '<div class="modal-body"><div class="field"><label for="pn">' + tr('playlists.m020') + '</label><input class="input" id="pn"></div><p class="hint" id="pe" style="color:var(--danger);min-height:16px"></p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('playlists.m021') + '</button><button class="btn btn-primary" data-action="pl-new-ok">' + tr('playlists.m022') + '</button></div>'
+    );
+  }
+
+  function createPlaylist() {
+    var name = (($('#pn') || {}).value || '').trim();
+    if (!name) { $('#pe').textContent = tr('playlists.m023'); return; }
+    var id = 'p' + uid();
+    state.playlists.push({ id: id, name: name, items: [] });
+    ui.playlistId = id;
+    save();
+    closeModal();
+    toast(tr('playlists.m024'));
+    render();
+  }
+
+  function openPlRename() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    openModal(
+      modalHead(tr('playlists.m025')) +
+      '<div class="modal-body"><div class="field"><label for="pr">' + tr('playlists.m026') + '</label><input class="input" id="pr" value="' + esc(pl.name) + '"></div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('playlists.m027') + '</button><button class="btn btn-primary" data-action="pl-rename-ok">' + tr('playlists.m028') + '</button></div>'
+    );
+  }
+
+  function renamePlaylist() {
+    var pl = playlistById(ui.playlistId);
+    var name = (($('#pr') || {}).value || '').trim();
+    if (!pl || !name) return;
+    pl.name = name;
+    save();
+    closeModal();
+    render();
+  }
+
+  function deletePlaylist() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    confirmBox(tr('playlists.m029'), tr('playlists.m030'), tr('playlists.m031'), true, function (ok) {
+      if (!ok) return;
+      state.playlists = state.playlists.filter(function (p) { return p.id !== pl.id; });
+      ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
+      save();
+      toast(tr('playlists.m032'));
+      render();
+    });
+  }
+
+  function openPlAddItems() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    var existing = {};
+    pl.items.forEach(function (it) { existing[it.trackId] = true; });
+    var rows = state.tracks.filter(function (t) { return !existing[t.id]; }).map(function (t) {
+      return '<label class="picker-row"><input class="checkbox" type="checkbox" data-pick-track="' + t.id + '"><span class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + ' / ' + esc(t.dir) + '</span></span></label>';
+    }).join('');
+    openModal(
+      modalHead(tr('playlists.m033'), tr('playlists.m034')) +
+      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('playlists.m035') + '</div>') + '</div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('playlists.m036') + '</button><button class="btn btn-primary" data-action="pl-add-ok">' + tr('playlists.m037') + '</button></div>'
+    );
+  }
+
+  function plAddOk() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    var n = 0;
+    $$('#veil-root [data-pick-track]').forEach(function (cb) {
+      if (!cb.checked) return;
+      var id = cb.getAttribute('data-pick-track');
+      if (pl.items.some(function (it) { return it.trackId === id; })) return;
+      pl.items.push({ trackId: id, aliasTitle: '', aliasArtist: '', aliasAlbum: '', showTitle: true, showArtist: true, showAlbum: false });
+      n++;
+    });
+    save();
+    closeModal();
+    toast(tr('playlists.m038') + ' ' + n + ' ' + tr('playlists.m039'));
+    render();
+  }
+
+  function plToQueue() {
+    var pl = playlistById(ui.playlistId);
+    if (!pl || !pl.items.length) { toast(tr('playlists.m040')); return; }
+    queueAdd(pl.items.map(function (it) {
+      return { trackId: it.trackId, title: it.aliasTitle || '', artist: it.aliasArtist || '', album: it.aliasAlbum || '' };
+    }));
+    toast(tr('playlists.m041') + ' ' + pl.items.length + ' ' + tr('playlists.m042'));
+    render();
+  }
+
+  function openPlMore(idx) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl || !pl.items[idx]) return;
+    var it = pl.items[idx];
+    var t = trackById(it.trackId);
+    openModal(
+      modalHead(tr('playlists.m043'), (t ? esc(t.title) : '') + '，' + tr('playlists.m044')) +
+      '<div class="modal-body">' +
+      '<div class="set-field"><div class="info"><b>' + tr('playlists.m045') + '</b><span>' + tr('playlists.m046') + '</span></div><label class="switch"><input type="checkbox" id="pm-show-title"' + (it.showTitle ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="pm-alias-title">' + tr('playlists.m047') + '</label><input class="input" id="pm-alias-title" value="' + esc(it.aliasTitle) + '" placeholder="' + tr('playlists.m048') + '"></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('playlists.m049') + '</b><span>' + tr('playlists.m050') + '</span></div><label class="switch"><input type="checkbox" id="pm-show-artist"' + (it.showArtist ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="pm-alias-artist">' + tr('playlists.m051') + '</label><input class="input" id="pm-alias-artist" value="' + esc(it.aliasArtist) + '"></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('playlists.m052') + '</b><span>' + tr('playlists.m053') + '</span></div><label class="switch"><input type="checkbox" id="pm-show-album"' + (it.showAlbum ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="pm-alias-album">' + tr('playlists.m054') + '</label><input class="input" id="pm-alias-album" value="' + esc(it.aliasAlbum) + '"></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn btn-danger" data-action="pl-more-remove" data-idx="' + idx + '">' + icon('trash') + tr('playlists.m055') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('playlists.m056') + '</button><button class="btn btn-primary" data-action="pl-more-save" data-idx="' + idx + '">' + tr('playlists.m057') + '</button></div>',
+      true
+    );
+  }
+
+  function savePlMore(idx) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl || !pl.items[idx]) return;
+    var it = pl.items[idx];
+    it.showTitle = $('#pm-show-title').checked;
+    it.showArtist = $('#pm-show-artist').checked;
+    it.showAlbum = $('#pm-show-album').checked;
+    it.aliasTitle = ($('#pm-alias-title').value || '').trim();
+    it.aliasArtist = ($('#pm-alias-artist').value || '').trim();
+    it.aliasAlbum = ($('#pm-alias-album').value || '').trim();
+    save();
+    closeModal();
+    toast(tr('playlists.m058'));
+    render();
+  }
+
+  function removePlItem(idx) {
+    var pl = playlistById(ui.playlistId);
+    if (!pl) return;
+    pl.items.splice(idx, 1);
+    save();
+    closeModal();
+    toast(tr('playlists.m059'));
+    render();
+  }
+
+  /* ---------- 资料库 ---------- */
+
+  function dirChildren(parent) {
+    return state.dirs.filter(function (d) { return (d.parent || null) === (parent || null); });
+  }
+  function dirTrackCount(dir) {
+    return state.tracks.filter(function (t) { return t.dir === dir; }).length;
+  }
+
+  function treeHTML(parent, depth) {
+    return dirChildren(parent).map(function (d) {
+      var kids = dirChildren(d.id);
+      var count = dirTrackCount(d.id);
+      return '<div class="tree-row" style="padding-left:' + (depth * 12) + 'px">' +
+        (kids.length ? '<button class="tree-toggle' + (ui.openDirs[d.id] ? ' open' : '') + '" data-action="lib-toggle" data-dir="' + esc(d.id) + '" aria-label="' + tr('library.m001') + '">' + icon('chevron') + '</button>' : '<span class="tree-toggle"></span>') +
+        '<button class="tree-item' + (ui.libraryDir === d.id ? ' active' : '') + '" data-action="lib-select-dir" data-dir="' + esc(d.id) + '" style="flex:1">' + icon('folder') + '<span class="name">' + esc(d.name) + '</span><span class="count">' + count + '</span></button>' +
+        '</div>' +
+        (kids.length && ui.openDirs[d.id] ? treeHTML(d.id, depth + 1) : '');
+    }).join('');
+  }
+
+  function tracksHTML() {
+    var list = state.tracks.filter(function (t) { return t.dir === ui.libraryDir; });
+    var q = ui.search.trim().toLowerCase();
+    if (q) list = list.filter(function (t) { return (t.title + ' ' + t.artist + ' ' + t.album).toLowerCase().indexOf(q) >= 0; });
+    if (!list.length) return '<div class="empty"><strong>' + tr('library.m002') + '</strong>' + tr('library.m003') + '</div>';
+    return list.map(function (t) {
+      var sel = !!ui.selected[t.id];
+      return '<div class="tbl-row' + (sel ? ' selected' : '') + '" data-row="' + t.id + '">' +
+        '<label class="c-check"><input class="checkbox" type="checkbox" data-select-track="' + t.id + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('library.m004') + ' ' + esc(t.title) + '"></label>' +
+        '<div class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + '，' + esc(t.album) + '</span></div>' +
+        '<div class="num">' + t.bitrate + 'k</div>' +
+        '<div class="num">' + fmtDur(t.duration) + '</div>' +
+        '<div class="num">' + fmtAgo(t.addedAt) + '</div>' +
+        '<div class="ops">' +
+        '<button class="btn-icon" data-action="track-queue" data-id="' + t.id + '" title="' + tr('library.m005') + '">' + icon('layers') + '</button>' +
+        '<button class="btn-icon" data-action="lib-more" data-id="' + t.id + '" title="' + tr('library.m006') + '">' + icon('more') + '</button>' +
+        '</div>' +
+        '<div class="meta-mobile"><span>' + t.bitrate + 'k</span><span>' + fmtDur(t.duration) + '</span></div>' +
+        '</div>';
+    }).join('');
+  }
+
+  function renderLibrary() {
+    var selCount = Object.keys(ui.selected).length;
+    var content =
+      '<div class="page-head">' +
+      '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + state.tracks.length + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div></div>' +
+      '<div class="actions">' +
+      '<button class="btn btn-sm" data-action="new-dir">' + icon('plus') + tr('library.m010') + '</button>' +
+      '<a class="btn btn-sm" href="#/admin/import">' + icon('upload') + tr('library.m011') + '</a>' +
+      '</div></div>' +
+      '<div class="split">' +
+      '<aside class="card panel tree-panel"><div class="section-title" style="margin-bottom:10px">' + tr('library.m012') + '</div><div class="tree">' + treeHTML(null, 0) + '</div></aside>' +
+      '<section class="card" style="overflow:hidden">' +
+      '<div class="panel-head" style="gap:12px;flex-wrap:wrap">' +
+      '<div class="search grow" style="max-width:300px">' + icon('search') + '<input class="input" id="lib-search" placeholder="' + tr('library.m013') + '" value="' + esc(ui.search) + '"></div>' +
+      '<span class="dim" style="font-size:12.5px" id="lib-visible-count">' + dirTrackCount(ui.libraryDir) + ' ' + tr('library.m014') + '</span>' +
+      '</div>' +
+      '<div class="tbl">' +
+      '<div class="tbl-head"><label class="c-check"><input class="checkbox" type="checkbox" id="lib-all" aria-label="' + tr('library.m015') + '"></label><div>' + tr('library.m016') + '</div><div>' + tr('library.m017') + '</div><div>' + tr('library.m018') + '</div><div>' + tr('library.m019') + '</div><div style="text-align:right">' + tr('library.m020') + '</div></div>' +
+      '<div id="lib-rows">' + tracksHTML() + '</div>' +
+      '</div>' +
+      (selCount ? '<div class="batchbar"><b>' + tr('library.m021') + ' ' + selCount + ' ' + tr('library.m022') + '</b><span class="grow"></span><button class="btn btn-sm" data-action="batch-playlist">' + icon('plus') + tr('library.m023') + '</button><button class="btn btn-sm btn-primary" data-action="batch-queue">' + icon('layers') + tr('library.m024') + '</button><button class="btn btn-sm btn-ghost" data-action="batch-clear">' + tr('library.m025') + '</button></div>' : '') +
+      '</section></div>';
+    adminShell('library', content);
+    var all = $('#lib-all');
+    var rows = $$('#lib-rows [data-select-track]');
+    if (all && rows.length) all.checked = rows.every(function (cb) { return cb.checked; });
+  }
+
+  function refreshLibraryRows() {
+    var box = $('#lib-rows');
+    if (!box) { renderLibrary(); return; }
+    box.innerHTML = tracksHTML();
+    var count = $('#lib-visible-count');
+    if (count) count.textContent = $$('#lib-rows .tbl-row').length + ' ' + tr('library.m026');
+    var bar = document.querySelector('.batchbar');
+    var selCount = Object.keys(ui.selected).length;
+    if (selCount && !bar) {
+      box.parentElement.insertAdjacentHTML('afterend', '<div class="batchbar"><b>' + tr('library.m027') + ' ' + selCount + ' ' + tr('library.m028') + '</b><span class="grow"></span><button class="btn btn-sm" data-action="batch-playlist">' + icon('plus') + tr('library.m029') + '</button><button class="btn btn-sm btn-primary" data-action="batch-queue">' + icon('layers') + tr('library.m030') + '</button><button class="btn btn-sm btn-ghost" data-action="batch-clear">' + tr('library.m031') + '</button></div>');
+    } else if (!selCount && bar) {
+      bar.remove();
+    } else if (selCount && bar) {
+      bar.querySelector('b').textContent = tr('library.m032') + ' ' + selCount + ' ' + tr('library.m033');
+    }
+    var all = $('#lib-all');
+    var cbs = $$('#lib-rows [data-select-track]');
+    if (all) all.checked = cbs.length > 0 && cbs.every(function (cb) { return cb.checked; });
+  }
+
+  function findRefs(trackId) {
+    var refs = { queue: false, current: state.current.trackId === trackId, playlists: [] };
+    refs.queue = state.queue.some(function (e) { return e.trackId === trackId; });
+    state.playlists.forEach(function (p) {
+      if (p.items.some(function (it) { return it.trackId === trackId; })) refs.playlists.push({ id: p.id, name: p.name });
+    });
+    return refs;
+  }
+
+  function renderRefsModal() {
+    var t = trackById(ui.refsTrack);
+    if (!t) { closeModal(); return; }
+    var refs = findRefs(t.id);
+    var hasRefs = refs.queue || refs.current || refs.playlists.length > 0;
+    var body = '';
+    if (refs.current) body += '<div class="ref-item"><div class="grow"><b>' + tr('library.m034') + '</b><br><span>' + tr('library.m035') + '</span></div><button class="btn btn-sm" data-action="ref-remove" data-kind="current">' + tr('library.m036') + '</button></div>';
+    if (refs.queue) body += '<div class="ref-item"><div class="grow"><b>' + tr('library.m037') + '</b><br><span>' + tr('library.m038') + '</span></div><button class="btn btn-sm" data-action="ref-remove" data-kind="queue">' + tr('library.m039') + '</button></div>';
+    refs.playlists.forEach(function (p) {
+      body += '<div class="ref-item"><div class="grow"><b>' + esc(p.name) + '</b><br><span>' + tr('library.m040') + '</span></div><button class="btn btn-sm" data-action="ref-remove" data-kind="playlist" data-pid="' + p.id + '">' + tr('library.m041') + '</button></div>';
+    });
+    openModal(
+      modalHead(tr('library.m042'), tr('library.m043')) +
+      '<div class="modal-body">' +
+      '<div class="ref-item"><div class="grow"><b>' + esc(t.title) + '</b><br><span>' + esc(t.artist) + '，' + fmtDur(t.duration) + '</span></div></div>' +
+      (body || '<p class="hint">' + tr('library.m044') + '</p>') +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="delete-confirm"' + (hasRefs ? ' disabled' : '') + '>' + tr('library.m046') + '</button></div>'
+    );
+  }
+
+  function removeRef(kind, pid) {
+    var id = ui.refsTrack;
+    if (!id) return;
+    if (kind === 'current') {
+      state.current = emptyCurrent();
+      state.streamStartedAt = 0;
+      state.cacheReadyAt = 0;
+    } else if (kind === 'queue') {
+      state.queue = state.queue.filter(function (e) { return e.trackId !== id; });
+      state.playCount = 0;
+    } else {
+      var pl = playlistById(pid);
+      if (pl) pl.items = pl.items.filter(function (it) { return it.trackId !== id; });
+    }
+    save();
+    renderRefsModal();
+    toast(tr('library.m047'));
+  }
+
+  function deleteTrack() {
+    var t = trackById(ui.refsTrack);
+    if (!t) return;
+    var refs = findRefs(t.id);
+    if (refs.queue || refs.current || refs.playlists.length) return;
+    state.tracks = state.tracks.filter(function (x) { return x.id !== t.id; });
+    state.history = state.history.filter(function (h) { return h.trackId !== t.id; });
+    delete ui.selected[t.id];
+    ui.refsTrack = null;
+    save();
+    closeModal();
+    toast(tr('library.m048') + t.title + '」');
+    render();
+  }
+
+  function openPlaylistPicker(trackIds) {
+    if (!trackIds.length) return;
+    var rows = state.playlists.map(function (p) {
+      return '<label class="picker-row"><input class="checkbox" type="checkbox" data-pick-pl="' + p.id + '"><span class="t-title"><b>' + esc(p.name) + '</b><span>' + p.items.length + ' ' + tr('library.m049') + '</span></span></label>';
+    }).join('');
+    openModal(
+      modalHead(tr('library.m050'), tr('library.m051')) +
+      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('library.m052') + '</div>') + '</div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m053') + '</button><button class="btn btn-primary" data-action="pick-pl-ok">' + tr('library.m054') + '</button></div>'
+    );
+    ui.pickerTracks = trackIds;
+  }
+
+  function pickPlaylistOk() {
+    var ids = ui.pickerTracks || [];
+    var add = 0, skip = 0;
+    $$('#veil-root [data-pick-pl]').forEach(function (cb) {
+      if (!cb.checked) return;
+      var pl = playlistById(cb.getAttribute('data-pick-pl'));
+      if (!pl) return;
+      ids.forEach(function (tid) {
+        if (pl.items.some(function (it) { return it.trackId === tid; })) { skip++; return; }
+        pl.items.push({ trackId: tid, aliasTitle: '', aliasArtist: '', aliasAlbum: '', showTitle: true, showArtist: true, showAlbum: false });
+        add++;
+      });
+    });
+    ui.pickerTracks = null;
+    save();
+    closeModal();
+    toast(tr('library.m055') + ' ' + add + ' ' + tr('library.m056') + (skip ? '，' + tr('library.m057') + ' ' + skip + ' ' + tr('library.m058') : ''));
+    render();
+  }
+
+  function openNewDir() {
+    var parents = state.dirs.map(function (d) { return '<option value="' + esc(d.id) + '">' + esc(d.id) + '</option>'; }).join('');
+    openModal(
+      modalHead(tr('library.m059'), tr('library.m060')) +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="dn">' + tr('library.m061') + '</label><input class="input" id="dn" placeholder="' + tr('library.m062') + ' 2024"></div>' +
+      '<div class="field"><label for="dp">' + tr('library.m063') + '</label><select class="select" id="dp"><option value="">' + tr('library.m064') + '</option>' + parents + '</select></div>' +
+      '<p class="hint" id="de" style="color:var(--danger);min-height:16px"></p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button><button class="btn btn-primary" data-action="new-dir-ok">' + tr('library.m066') + '</button></div>'
+    );
+  }
+
+  function createDir() {
+    var name = (($('#dn') || {}).value || '').trim();
+    var parent = ($('#dp') || {}).value || '';
+    if (!name) { $('#de').textContent = tr('library.m067'); return; }
+    if (/[\/\\]/.test(name)) { $('#de').textContent = tr('library.m068'); return; }
+    var id = parent ? parent + '/' + name : name;
+    if (state.dirs.some(function (d) { return d.id === id; })) { $('#de').textContent = tr('library.m069'); return; }
+    state.dirs.push({ id: id, name: name, parent: parent || null });
+    if (parent) ui.openDirs[parent] = true;
+    ui.libraryDir = id;
+    save();
+    closeModal();
+    toast(tr('library.m070') + ' ' + id);
+    render();
+  }
+
+  function openLibMore(id) {
+    var t = trackById(id);
+    if (!t) return;
+    openModal(
+      modalHead(tr('library.m071'), esc(t.title)) +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="lm-title">' + tr('library.m072') + '</label><input class="input" id="lm-title" value="' + esc(t.title) + '"></div>' +
+      '<div class="field"><label for="lm-artist">' + tr('library.m073') + '</label><input class="input" id="lm-artist" value="' + esc(t.artist) + '"></div>' +
+      '<div class="field"><label for="lm-album">' + tr('library.m074') + '</label><input class="input" id="lm-album" value="' + esc(t.album) + '"></div>' +
+      '<p class="hint">' + tr('library.m075') + '</p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn btn-sm" data-action="lib-more-playlist" data-id="' + id + '">' + icon('plus') + tr('library.m076') + '</button><button class="btn btn-sm" data-action="lib-more-retrans" data-id="' + id + '">' + icon('refresh') + tr('library.m077') + '</button><button class="btn btn-sm btn-danger" data-action="lib-more-delete" data-id="' + id + '">' + icon('trash') + tr('library.m078') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('library.m079') + '</button><button class="btn btn-primary" data-action="lib-save-meta" data-id="' + id + '">' + tr('library.m080') + '</button></div>',
+      true
+    );
+  }
+
+  function saveLibMeta(id) {
+    var t = trackById(id);
+    if (!t) return;
+    var title = ($('#lm-title').value || '').trim();
+    if (!title) { toast(tr('library.m081')); return; }
+    t.title = title;
+    t.artist = ($('#lm-artist').value || '').trim();
+    t.album = ($('#lm-album').value || '').trim();
+    save();
+    closeModal();
+    toast(tr('library.m082'));
+    render();
+  }
+
+  /* ---------- 导入 ---------- */
+
+  function renderImport() {
+    var rows = state.incoming.map(function (f, i) {
+      var badge = f.status === 'done' ? '<span class="badge badge-ok">' + tr('import.m001') + '</span>' :
+        f.status === 'failed' ? '<span class="badge badge-danger">' + tr('import.m002') + '</span>' :
+        f.status === 'transcoding' ? '<span class="badge badge-warn">' + tr('import.m003') + '</span>' : '<span class="badge badge-dim">' + tr('import.m004') + '</span>';
+      var cell = f.status === 'transcoding'
+        ? '<div style="display:flex;flex-direction:column;gap:4px;min-width:80px"><div class="bar"><i style="width:' + f.progress + '%"></i></div><span class="dim" style="font-size:11px">' + tr('import.m005') + ' ' + f.progress + '%</span></div>'
+        : badge;
+      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + state.settings.bitrate + 'kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : tr('import.m008'));
+      var ops = f.status === 'failed' ? '<button class="btn btn-sm" data-action="import-retry" data-idx="' + i + '">' + tr('import.m009') + '</button>' : '';
+      return '<div class="import-row">' +
+        '<div class="fname"><b>' + esc(f.name) + '</b><span>' + note + '</span></div>' +
+        '<div class="fsize num">' + fmtSize(f.size) + '</div>' +
+        '<div class="fstatus">' + cell + '</div>' +
+        '<div class="fops">' + ops + '</div></div>';
+    }).join('');
+
+    var content =
+      '<div class="page-head">' +
+      '<div><h1>' + tr('import.m010') + '</h1><div class="sub">' + tr('import.m011') + '</div></div>' +
+      '<div class="actions">' +
+      '<button class="btn btn-sm" data-action="import-upload">' + icon('upload') + tr('import.m012') + '</button>' +
+      '<button class="btn btn-sm btn-primary" data-action="import-start">' + icon('play') + tr('import.m013') + '</button>' +
+      '</div></div>' +
+      '<div class="notice" style="margin-bottom:14px">' + icon('folder') +
+      '<div>' + tr('import.m014') + ' <span class="mono">data/incoming/</span>。' + tr('import.m015') + ' uuid、' + tr('import.m016') + ' ' + state.settings.bitrate + 'kbps AAC ' + tr('import.m017') + ' 4 ' + tr('import.m018') + ' fMP4 ' + tr('import.m019') + '</div></div>' +
+      '<div class="card" style="overflow:hidden">' +
+      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m020') + '</div><span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m021') + '</span></div>' +
+      '<div id="import-list">' + (rows || '<div class="empty">' + tr('import.m022') + '</div>') + '</div>' +
+      '</div>' +
+      '<p class="hint" style="margin-top:12px">' + tr('import.m023') + (state.settings.keepOriginal ? tr('import.m024') + ' ' + esc(storageLabel(storageById(state.settings.keepOriginalStorage))) : tr('import.m025')) + '。</p>';
+    adminShell('import', content);
+  }
+
+  function importStart() {
+    if (ui.importTimer) { toast(tr('import.m026')); return; }
+    var pending = state.incoming.filter(function (f) { return f.status === 'pending'; });
+    if (!pending.length) { toast(tr('import.m027')); return; }
+    toast(tr('import.m028') + ' ' + pending.length + ' ' + tr('import.m029'));
+    ui.importTimer = setInterval(function () {
+      var f = state.incoming.filter(function (x) { return x.status === 'pending' || x.status === 'transcoding'; })[0];
+      if (!f) {
+        clearInterval(ui.importTimer);
+        ui.importTimer = null;
+        save(); render();
+        toast(tr('import.m030'));
+        return;
+      }
+      if (f.status === 'pending') { f.status = 'transcoding'; f.progress = 0; }
+      f.progress = Math.min(100, (f.progress || 0) + 8);
+      if (f.progress >= 100) {
+        f.status = 'done';
+        if (!/broken/i.test(f.name)) {
+          state.tracks.push({
+            id: 't' + uid(),
+            title: f.name.replace(/\.[^.]+$/, ''),
+            artist: tr('import.m031'),
+            album: tr('import.m032'),
+            dir: ui.libraryDir || 'default',
+            duration: 180 + Math.floor(Math.random() * 120),
+            bitrate: state.settings.bitrate,
+            size: f.size,
+            addedAt: Date.now()
+          });
+        }
+      }
+      save();
+      if (routeName() === 'admin/import') renderImport();
+    }, 220);
+  }
+
+  function importRetry(idx) {
+    var f = state.incoming[idx];
+    if (!f) return;
+    f.status = 'pending'; f.progress = 0; f.error = '';
+    save();
+    toast(tr('import.m033'));
+    render();
+  }
+
+  function importUpload() {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'audio/*';
+    input.multiple = true;
+    input.addEventListener('change', function () {
+      var files = Array.prototype.slice.call(input.files || []);
+      if (!files.length) return;
+      files.forEach(function (file) {
+        state.incoming.push({ name: file.name, size: file.size / 1048576, status: 'pending', progress: 0, error: '' });
+      });
+      save();
+      toast(tr('import.m034') + ' ' + files.length + ' ' + tr('import.m035'));
+      render();
+    });
+    input.click();
+  }
+
+  /* ---------- 设置 ---------- */
+
+  function settingsTabBar() {
+    var tabs = [
+      ['appearance', tr('settings.m001')],
+      ['play', tr('settings.m002')],
+      ['transcode', tr('settings.m003')],
+      ['storage', tr('settings.m004')],
+      ['account', tr('settings.m005')],
+      ['about', tr('settings.m006')]
+    ];
+    return '<div class="settings-tabs">' + tabs.map(function (t) {
+      return '<button class="settings-tab' + (ui.settingsTab === t[0] ? ' active' : '') + '" data-action="set-settings-tab" data-tab="' + t[0] + '">' + t[1] + '</button>';
+    }).join('') + '</div>';
+  }
+
+  function bgRow(scheme, slot, label) {
+    var a = state.settings.appearance[scheme];
+    var v = a[slot] || '';
+    return '<div class="bg-row">' +
+      '<div class="bg-thumb" style="background-image:' + (v ? cssUrl(v) : (slot === 'playBg' ? 'url("assets/bg.webp")' : 'none')) + '"></div>' +
+      '<div class="info"><b>' + label + '</b><span>' + (v ? tr('settings.m007') : tr('settings.m008')) + '</span></div>' +
+      '<div class="set-actions"><button class="btn btn-sm" data-action="bg-open" data-scheme="' + scheme + '" data-slot="' + slot + '">' + tr('settings.m009') + '</button><button class="btn btn-sm btn-ghost" data-action="bg-reset" data-scheme="' + scheme + '" data-slot="' + slot + '">' + tr('settings.m010') + '</button></div>' +
+      '</div>';
+  }
+
+  function schemePanel(scheme, label) {
+    var a = state.settings.appearance[scheme];
+    return '<div class="scheme-panel">' +
+      '<h4>' + label + '</h4>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m011') + '</b><span>' + tr('settings.m012') + '</span></div><div class="color-row"><input type="color" value="' + esc(a.accent) + '" data-setting="appearance.' + scheme + '.accent"><span class="dim" style="font-size:12px">' + esc(a.accent) + '</span></div></div>' +
+      bgRow(scheme, 'playBg', tr('settings.m013')) +
+      bgRow(scheme, 'adminBg', tr('settings.m014')) +
+      '</div>';
+  }
+
+  function dockPreviewHTML() {
+    var d = state.settings.dock;
+    var buttons = '<span class="dock-btn">' + icon('history') + '</span><span class="dock-btn">' + icon('settings') + '</span><span class="dock-btn">' + icon('help') + '</span>' + (state.settings.showAdmin ? '<span class="dock-btn">' + icon('user') + '</span>' : '');
+    function scene(name, label) {
+      var v = d[name];
+      var offset = name === 'hidden' ? d.hidden.offsetY : 0;
+      return '<div class="dp-scene dp-scene-' + name + (ui.dockEditState === name ? ' selected' : '') + '" data-dp-scene="' + name + '" style="--dp-bg:rgba(10,12,18,' + v.bgAlpha + ');--dp-alpha:' + v.alpha + ';--dp-scale:' + v.scale + ';--dp-offset:' + offset + 'px">' +
+        '<span class="dp-tag">' + label + '</span>' +
+        '<div class="dp-label">' + esc(state.brand) + '</div>' +
+        '<div class="dp-play">' + icon('play') + '</div>' +
+        '<div class="dp-dock"><div class="play-dock">' +
+        buttons +
+        '</div></div></div>';
+    }
+    return '<div class="dock-preview" data-dock-preview>' +
+      scene('active', tr('settings.m184')) +
+      scene('hidden', tr('settings.m185')) +
+      '</div>';
+  }
+
+  function syncDockPreview() {
+    var d = state.settings.dock;
+    $$('[data-dp-scene]').forEach(function (el) {
+      var v = d[el.getAttribute('data-dp-scene')];
+      if (!v) return;
+      el.style.setProperty('--dp-bg', 'rgba(10,12,18,' + v.bgAlpha + ')');
+      el.style.setProperty('--dp-alpha', String(v.alpha));
+      el.style.setProperty('--dp-scale', String(v.scale));
+      el.style.setProperty('--dp-offset', (el.getAttribute('data-dp-scene') === 'hidden' ? v.offsetY : 0) + 'px');
+    });
+  }
+
+  function dockStateFieldsInner(name) {
+    var active = name === 'active';
+    var v = state.settings.dock[name];
+    var prefix = 's-dock-' + name + '-';
+    var bgLabel = active ? tr('settings.m060') : tr('settings.m171');
+    var alphaLabel = active ? tr('settings.m061') : tr('settings.m172');
+    var scaleLabel = active ? tr('settings.m170') : tr('settings.m173');
+    return '<div class="field"><label for="' + prefix + 'bg">' + bgLabel + '</label><div class="range-row"><input id="' + prefix + 'bg" type="range" min="0.1" max="0.95" step="0.01" value="' + v.bgAlpha + '" data-setting="dock.' + name + '.bgAlpha"><span class="range-val" id="' + prefix + 'bg-val">' + Math.round(v.bgAlpha * 100) + '%</span></div></div>' +
+      '<div class="field"><label for="' + prefix + 'alpha">' + alphaLabel + '</label><div class="range-row"><input id="' + prefix + 'alpha" type="range" min="0.1" max="1" step="0.01" value="' + v.alpha + '" data-setting="dock.' + name + '.alpha"><span class="range-val" id="' + prefix + 'alpha-val">' + Math.round(v.alpha * 100) + '%</span></div></div>' +
+      '<div class="field"><label for="' + prefix + 'scale">' + scaleLabel + '</label><div class="range-row"><input id="' + prefix + 'scale" type="range" min="' + (active ? '0.7' : '0.6') + '" max="' + (active ? '1.1' : '1') + '" step="0.01" value="' + v.scale + '" data-setting="dock.' + name + '.scale"><span class="range-val" id="' + prefix + 'scale-val">' + Math.round(v.scale * 100) + '%</span></div>' + (active ? '' : '<p class="hint">' + tr('settings.m174') + '</p>') + '</div>';
+  }
+
+  function dockStateFieldsHTML(name) {
+    return '<div id="dock-state-fields">' + dockStateFieldsInner(name) + '</div>';
+  }
+
+  function appearanceSection() {
+    var ap = state.settings.appearance;
+    var f = ap.font;
+    var src = f.source;
+    var fontControls = '';
+    if (src === 'system') {
+      fontControls = '<p class="hint">' + tr('settings.m015') + '</p>';
+    } else if (src === 'local') {
+      fontControls =
+        '<div class="set-inline">' +
+        '<div class="field"><label for="font-file">' + tr('settings.m016') + '</label><input class="input" id="font-file" type="file" accept=".woff2,.woff,.ttf,.otf"></div>' +
+        '<div class="field"><label for="font-family-local">' + tr('settings.m017') + '</label><input class="input" id="font-family-local" value="' + esc(f.family) + '"></div>' +
+        '</div>' +
+        '<p class="hint">' + (f.fileName ? tr('settings.m018') + esc(f.fileName) : tr('settings.m019') + ' woff2、woff、ttf、otf，' + tr('settings.m020') + ' 5MB' + tr('settings.m021')) + '</p>';
+    } else {
+      fontControls =
+        '<div class="set-inline">' +
+        '<div class="field"><label for="font-url">' + tr('settings.m022') + ' URL</label><input class="input" id="font-url" value="' + esc(f.url) + '" placeholder="CSS ' + tr('settings.m023') + '"></div>' +
+        '<div class="field"><label for="font-family-url">' + tr('settings.m024') + '</label><input class="input" id="font-family-url" value="' + esc(f.family) + '"></div>' +
+        '</div>' +
+        '<div class="seg">' +
+        '<button class="seg-btn' + (src === 'url' ? ' active' : '') + '" data-action="font-delivery" data-mode="url">' + tr('settings.m025') + ' URL</button>' +
+        '<button class="seg-btn' + (src === 'mirror' ? ' active' : '') + '" data-action="font-delivery" data-mode="mirror">' + tr('settings.m026') + '</button>' +
+        '</div>' +
+        '<p class="hint">' + tr('settings.m027') + ' Go ' + tr('settings.m028') + '</p>';
+    }
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('type') + tr('settings.m029') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m030') + '</b><span>' + tr('settings.m031') + '</span></div><input class="input" style="max-width:300px" value="' + esc(state.brand) + '" data-brand></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('help') + tr('settings.m032') + '</h3>' +
+      '<div class="field"><label for="s-about">' + tr('settings.m033') + '</label><textarea class="input" id="s-about" rows="8" data-setting="aboutMarkdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('settings.m034') + ' Markdown，' + tr('settings.m035') + '</span></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m036') + '</h3>' +
+      '<div class="seg">' +
+      '<button class="seg-btn' + (ap.mode === 'dark' ? ' active' : '') + '" data-action="appearance-mode" data-mode="dark">' + tr('settings.m037') + '</button>' +
+      '<button class="seg-btn' + (ap.mode === 'light' ? ' active' : '') + '" data-action="appearance-mode" data-mode="light">' + tr('settings.m038') + '</button>' +
+      '<button class="seg-btn' + (ap.mode === 'system' ? ' active' : '') + '" data-action="appearance-mode" data-mode="system">' + tr('settings.m039') + '</button>' +
+      '</div><p class="desc">' + tr('settings.m040') + '</p>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('globe') + tr('settings.m041') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m042') + '</b><span>' + tr('settings.m043') + '</span></div>' +
+      '<select class="select" style="max-width:240px" data-setting="language"><option value="zh-CN"' + (state.settings.language === 'zh-CN' ? ' selected' : '') + '>' + tr('settings.m044') + '</option><option value="en" disabled>English（' + tr('settings.m045') + '</option></select>' +
+      '</div></div>' +
+      '<div class="set-block"><h3>' + icon('image') + tr('settings.m046') + '</h3>' + schemePanel('dark', tr('settings.m047')) + '</div>' +
+      '<div class="set-block"><h3>' + icon('image') + tr('settings.m048') + '</h3>' + schemePanel('light', tr('settings.m049')) + '</div>' +
+      '<div class="set-block"><h3>' + icon('type') + tr('settings.m050') + '</h3>' +
+      '<div class="seg">' +
+      '<button class="seg-btn' + (src !== 'local' && src !== 'system' ? ' active' : '') + '" data-action="font-source" data-source="url">URL</button>' +
+      '<button class="seg-btn' + (src === 'local' ? ' active' : '') + '" data-action="font-source" data-source="local">' + tr('settings.m051') + '</button>' +
+      '<button class="seg-btn' + (src === 'system' ? ' active' : '') + '" data-action="font-source" data-source="system">' + tr('settings.m052') + '</button>' +
+      '</div>' +
+      fontControls +
+      '<div class="font-preview" style="font-family:var(--font-family)">' + esc(state.brand) + ' ' + tr('settings.m053') + ' Aa 0123</div>' +
+      '<div class="set-actions"><span id="font-status" class="font-status"></span><span class="grow"></span><button class="btn btn-sm" data-action="reset-font">' + tr('settings.m054') + '</button><button class="btn btn-sm btn-primary" data-action="apply-font">' + tr('settings.m055') + '</button></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('layers') + tr('settings.m056') + '</h3>' +
+      dockPreviewHTML() +
+      '<p class="hint">' + tr('settings.m057') + '</p>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m058') + '</b><span>' + tr('settings.m059') + '</span></div><label class="switch"><input type="checkbox" data-setting="dock.alwaysActive"' + (state.settings.dock.alwaysActive ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m178') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="seg dock-state-seg">' +
+      '<button class="seg-btn' + (ui.dockEditState === 'active' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="active">' + tr('settings.m184') + '</button>' +
+      '<button class="seg-btn' + (ui.dockEditState === 'hidden' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="hidden">' + tr('settings.m185') + '</button>' +
+      '</div>' +
+      '<p class="hint">' + tr('settings.m187') + '</p>' +
+      dockStateFieldsHTML(ui.dockEditState) +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m186') + '</h3>' +
+      '<div class="field"><label for="s-idle-wake">' + tr('settings.m175') + '</label><div class="range-row"><input id="s-idle-wake" type="range" min="100" max="2000" step="50" value="' + state.settings.idleWakePx + '" data-setting="idleWakePx"><span class="range-val" id="s-idle-wake-val">' + state.settings.idleWakePx + ' px</span></div><span class="hint">' + tr('settings.m176') + '</span></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m062') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m063') + '</b><span>' + tr('settings.m064') + '</span></div><label class="switch"><input type="checkbox" data-setting="motion"' + (state.settings.motion !== false ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '</div>' +
+      '</div>';
+  }
+
+  function playSection() {
+    var s = state.settings;
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('music') + tr('settings.m065') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m066') + '</b><span>' + tr('settings.m067') + '</span></div>' +
+      '<select class="select" style="max-width:240px" data-setting="displayOrder">' +
+      '<option value="stacked"' + (s.displayOrder === 'stacked' ? ' selected' : '') + '>' + tr('settings.m068') + '</option>' +
+      '<option value="artist-title"' + (s.displayOrder === 'artist-title' ? ' selected' : '') + '>' + tr('settings.m069') + ' - ' + tr('settings.m070') + '</option>' +
+      '<option value="title-artist"' + (s.displayOrder === 'title-artist' ? ' selected' : '') + '>' + tr('settings.m071') + ' - ' + tr('settings.m072') + '</option>' +
+      '<option value="title-only"' + (s.displayOrder === 'title-only' ? ' selected' : '') + '>' + tr('settings.m073') + '</option>' +
+      '</select></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('radio') + tr('settings.m074') + '</h3>' +
+      '<div class="field"><label for="s-cache">' + tr('settings.m075') + '</label><div class="range-row"><input id="s-cache" type="range" min="60" max="3600" step="60" value="' + s.cacheSeconds + '" data-setting="cacheSeconds"><span class="range-val" id="s-cache-val">' + s.cacheSeconds + ' ' + tr('settings.m076') + '</span></div><span class="hint">60 ' + tr('settings.m077') + ' 3600 ' + tr('settings.m078') + ' 180 ' + tr('settings.m079') + '</span></div>' +
+      '<div class="field"><label>' + tr('settings.m080') + '</label><div class="seg">' +
+      '<button class="seg-btn' + (s.cacheMode !== 'immediate' ? ' active' : '') + '" data-action="cache-mode-setting" data-mode="deferred">' + tr('settings.m081') + '</button>' +
+      '<button class="seg-btn' + (s.cacheMode === 'immediate' ? ' active' : '') + '" data-action="cache-mode-setting" data-mode="immediate">' + tr('settings.m082') + '</button>' +
+      '</div><p class="hint">' + tr('settings.m083') + '</p></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m084') + '</b><span>' + tr('settings.m085') + '</span></div><label class="switch"><input type="checkbox" data-setting="playPasswordOn"' + (s.playPasswordOn ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="s-playpw">' + tr('settings.m086') + '</label><input class="input" id="s-playpw" value="' + esc(s.playPassword) + '" data-setting="playPassword"></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m087') + '</b><span>' + tr('settings.m088') + '</span></div><label class="switch"><input type="checkbox" data-setting="autoShuffle"' + (s.autoShuffle ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '</div>' +
+      '</div>';
+  }
+
+  function transcodeSection() {
+    var s = state.settings;
+    var opts = storageOptions().map(function (o) {
+      return '<option value="' + o.id + '"' + (s.keepOriginalStorage === o.id ? ' selected' : '') + '>' + esc(o.label) + '</option>';
+    }).join('');
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('music') + tr('settings.m089') + '</h3>' +
+      '<div class="field"><label for="s-bitrate">' + tr('settings.m090') + '</label><select class="select" id="s-bitrate" data-setting="bitrate">' +
+      [64, 96, 128, 160, 192, 256].map(function (b) { return '<option value="' + b + '"' + (s.bitrate === b ? ' selected' : '') + '>' + b + ' kbps AAC</option>'; }).join('') +
+      '</select><span class="hint">' + tr('settings.m091') + '</span></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m092') + '</b><span>' + tr('settings.m093') + '</span></div><label class="switch"><input type="checkbox" data-setting="keepOriginal"' + (s.keepOriginal ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="s-keep-storage">' + tr('settings.m094') + '</label><select class="select" id="s-keep-storage" data-setting="keepOriginalStorage">' + opts + '</select><span class="hint">' + tr('settings.m095') + '</span></div>' +
+      '</div></div>';
+  }
+
+  function storageTypeLabel(type) {
+    if (type === 'local') return tr('settings.m096');
+    if (type === 'r2') return 'Cloudflare R2';
+    if (type === 'webdav') return 'WebDAV';
+    return 'S3 ' + tr('settings.m097');
+  }
+
+  function storageSection() {
+    var keep = storageById(state.settings.keepOriginalStorage);
+    var rows = state.settings.storages.map(function (s) {
+      var builtin = s.builtin || s.type === 'local';
+      return '<div class="storage-row">' +
+        '<div class="storage-ic">' + icon(builtin ? 'monitor' : 'server') + '</div>' +
+        '<div class="grow"><b>' + esc(builtin ? tr('settings.m098') : storageLabel(s)) + '</b><span>' + esc(s.id) + ' / ' + esc(storageTypeLabel(s.type)) + '</span></div>' +
+        (builtin ? '<span class="badge badge-dim">' + tr('settings.m099') + '</span>' :
+          '<div class="set-actions"><button class="btn btn-sm" data-action="storage-test" data-id="' + esc(s.id) + '">' + tr('settings.m100') + '</button><button class="btn btn-sm" data-action="storage-sync" data-id="' + esc(s.id) + '">' + tr('settings.m101') + '</button><button class="btn btn-sm btn-ghost" data-action="storage-edit" data-id="' + esc(s.id) + '">' + tr('settings.m102') + '</button><button class="btn btn-sm btn-danger" data-action="storage-delete" data-id="' + esc(s.id) + '">' + tr('settings.m103') + '</button></div>') +
+        '</div>';
+    }).join('');
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('server') + tr('settings.m104') + '</h3>' +
+      '<p class="desc">' + tr('settings.m105') + 'id ' + tr('settings.m106') + '</p>' +
+      '<div class="storage-list">' + rows + '</div>' +
+      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="storage-add">' + icon('plus') + tr('settings.m107') + '</button></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('folder') + tr('settings.m108') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m109') + '</b><span>' + tr('settings.m110') + '</span></div><select class="select" style="max-width:240px" data-setting="keepOriginalStorage">' +
+      storageOptions().map(function (o) { return '<option value="' + o.id + '"' + (state.settings.keepOriginalStorage === o.id ? ' selected' : '') + '>' + esc(o.label) + '</option>'; }).join('') +
+      '</select></div>' +
+      '<p class="hint">' + tr('settings.m111') + esc(storageLabel(keep)) + '。' + tr('settings.m112') + ' SQLite，' + tr('settings.m113') + '</p>' +
+      '</div></div>';
+  }
+
+  function openStorageModal(id) {
+    if (id) {
+      var found = storageById(id);
+      ui.storageEditId = found && !found.builtin ? found.id : null;
+      ui.storageDraft = found && !found.builtin ? merge(found, {}) : storageDefaults('', '', 's3', false);
+    } else {
+      ui.storageEditId = null;
+      ui.storageDraft = storageDefaults('', '', 's3', false);
+    }
+    renderStorageModal();
+  }
+
+  function renderStorageModal() {
+    var s = ui.storageDraft || storageDefaults('', '', 's3', false);
+    var isNew = !ui.storageEditId;
+    var type = s.type || 's3';
+    if (type === 'local') type = 's3';
+    var s3 = type !== 'webdav';
+    openModal(
+      modalHead(isNew ? tr('settings.m114') : tr('settings.m115'), isNew ? 'id ' + tr('settings.m116') : 'id ' + tr('settings.m117') + ' ' + ui.storageEditId + '。') +
+      '<div class="modal-body">' +
+      '<div class="set-inline">' +
+      '<div class="field"><label for="st-name">' + tr('settings.m118') + '</label><input class="input" id="st-name" value="' + esc(s.name) + '" placeholder="' + tr('settings.m119') + ' id"></div>' +
+      '<div class="field"><label for="st-id">id</label><input class="input" id="st-id" value="' + esc(isNew ? s.id : ui.storageEditId) + '" ' + (isNew ? '' : 'readonly') + ' placeholder="' + tr('settings.m120') + '"></div>' +
+      '</div>' +
+      '<div class="field"><label for="st-type">' + tr('settings.m121') + '</label><select class="select" id="st-type"><option value="r2"' + (type === 'r2' ? ' selected' : '') + '>Cloudflare R2</option><option value="s3"' + (type === 's3' ? ' selected' : '') + '>S3 ' + tr('settings.m122') + '</option><option value="webdav"' + (type === 'webdav' ? ' selected' : '') + '>WebDAV</option></select></div>' +
+      '<div class="storage-fields storage-fields-s3"' + (s3 ? '' : ' style="display:none"') + '>' +
+      '<div class="field"><label for="st-endpoint">Endpoint</label><input class="input" id="st-endpoint" value="' + esc(s.endpoint) + '"></div>' +
+      '<div class="set-inline"><div class="field"><label for="st-bucket">Bucket</label><input class="input" id="st-bucket" value="' + esc(s.bucket) + '"></div><div class="field"><label for="st-region">Region</label><input class="input" id="st-region" value="' + esc(s.region) + '" placeholder="R2 ' + tr('settings.m123') + ' auto"></div></div>' +
+      '<div class="set-inline"><div class="field"><label for="st-ak">Access Key</label><input class="input" id="st-ak" value="' + esc(s.accessKey) + '"></div><div class="field"><label for="st-sk">Secret Key</label><input class="input" id="st-sk" type="password" value="' + esc(s.secretKey) + '"></div></div>' +
+      '</div>' +
+      '<div class="storage-fields storage-fields-webdav"' + (s3 ? ' style="display:none"' : '') + '>' +
+      '<div class="field"><label for="st-url">WebDAV URL</label><input class="input" id="st-url" value="' + esc(s.url) + '"></div>' +
+      '<div class="set-inline"><div class="field"><label for="st-user">' + tr('settings.m124') + '</label><input class="input" id="st-user" value="' + esc(s.username) + '"></div><div class="field"><label for="st-pass">' + tr('settings.m125') + '</label><input class="input" id="st-pass" type="password" value="' + esc(s.password) + '"></div></div>' +
+      '</div>' +
+      '<p class="hint" id="storage-error" style="color:var(--danger);min-height:16px"></p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('settings.m126') + '</button><button class="btn btn-primary" data-action="storage-save">' + tr('settings.m127') + '</button></div>',
+      true
+    );
+  }
+
+  function saveStorage() {
+    var isNew = !ui.storageEditId;
+    var id = (($('#st-id') || {}).value || '').trim();
+    var name = (($('#st-name') || {}).value || '').trim().slice(0, 40);
+    var type = ($('#st-type') || {}).value || 's3';
+    var err = $('#storage-error');
+    if (isNew) {
+      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
+        if (err) err.textContent = 'id ' + tr('settings.m128');
+        return;
+      }
+      if (storageByIdIn(state.settings.storages, id)) {
+        if (err) err.textContent = 'id ' + tr('settings.m129');
+        return;
+      }
+    } else {
+      id = ui.storageEditId;
+    }
+    var s = isNew ? storageDefaults(id, name, type, false) : storageById(id);
+    s.name = name;
+    s.type = type;
+    s.endpoint = (($('#st-endpoint') || {}).value || '').trim();
+    s.bucket = (($('#st-bucket') || {}).value || '').trim();
+    s.region = (($('#st-region') || {}).value || '').trim();
+    s.accessKey = (($('#st-ak') || {}).value || '').trim();
+    s.secretKey = ($('#st-sk') || {}).value || '';
+    s.url = (($('#st-url') || {}).value || '').trim();
+    s.username = (($('#st-user') || {}).value || '').trim();
+    s.password = ($('#st-pass') || {}).value || '';
+    if (isNew) state.settings.storages.push(s);
+    save();
+    closeModal();
+    render();
+    toast(isNew ? tr('settings.m130') : tr('settings.m131'));
+  }
+
+  function deleteStorage(id) {
+    var s = storageById(id);
+    if (!s || s.builtin || s.type === 'local') return;
+    confirmBox(tr('settings.m132'), tr('settings.m133'), tr('settings.m134'), true, function (ok) {
+      if (!ok) return;
+      state.settings.storages = state.settings.storages.filter(function (x) { return x.id !== id; });
+      if (state.settings.keepOriginalStorage === id) state.settings.keepOriginalStorage = 'local';
+      save();
+      render();
+      toast(tr('settings.m135'));
+    });
+  }
+
+  function sortedListeners() {
+    return LISTENERS.slice().sort(function (a, b) {
+      return (Number(a.joinedAt) || 0) - (Number(b.joinedAt) || 0);
+    });
+  }
+
+  function listenerRow(l, index) {
+    return '<div class="listener"><span class="rank">' + (index + 1) + '</span><span class="who"><b>' + esc(l.device) + '</b><span>' + esc(l.ip) + ' / ' + esc(l.mode) + ' / ' + tr('settings.m183') + ' ' + fmtClock(l.joinedAt) + '</span></span><button class="btn btn-sm btn-ghost" data-action="listener-kick">' + tr('settings.m143') + '</button></div>';
+  }
+
+  function openListenersModal() {
+    var rows = sortedListeners().map(listenerRow).join('');
+    openModal(modalHead(tr('settings.m181'), tr('settings.m182')) +
+      '<div class="modal-body"><div class="listener-list">' + rows + '</div></div>');
+  }
+
+  function accountSection() {
+    var listeners = sortedListeners();
+    var visible = listeners.slice(0, 5);
+    return '<div class="card settings-section">' +
+      '<div class="set-block"><h3>' + icon('user') + tr('settings.m136') + '</h3>' +
+      '<div class="set-inline"><div class="field"><label for="s-user">' + tr('settings.m137') + '</label><input class="input" id="s-user" value="' + esc(state.admin.username) + '"></div><div class="field"><label for="s-pass">' + tr('settings.m138') + '</label><input class="input" id="s-pass" type="password" placeholder="' + tr('settings.m139') + '"></div></div>' +
+      '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + LISTENERS.length + '</span></h3>' +
+      visible.map(listenerRow).join('') +
+      (LISTENERS.length > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
+      '<p class="desc">' + tr('settings.m182') + '</p>' +
+      '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m146') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m147') + '</b><span>' + tr('settings.m148') + '</span></div><button class="btn btn-sm btn-danger" data-action="reset-demo">' + tr('settings.m149') + '</button></div>' +
+      '</div></div>';
+  }
+
+  function aboutSection() {
+    var refs = [
+      ['cheatsnake/airstation', 'https://github.com/cheatsnake/airstation', tr('settings.m150')],
+      ['hls.js', 'https://github.com/video-dev/hls.js', tr('settings.m151') + ' HLS ' + tr('settings.m152')],
+      ['SortableJS', 'https://github.com/SortableJS/Sortable', tr('settings.m153')],
+      ['ffmpeg', 'https://ffmpeg.org/', tr('settings.m154')],
+      ['modernc.org/sqlite', 'https://pkg.go.dev/modernc.org/sqlite', tr('settings.m155') + ' Go SQLite ' + tr('settings.m156')],
+      ['minio-go', 'https://github.com/minio/minio-go', 'S3 ' + tr('settings.m157')],
+      ['MiSans', 'https://hyperos.mi.com/font', tr('settings.m158')],
+      ['Go', 'https://go.dev/', tr('settings.m159')],
+      ['SQLite', 'https://sqlite.org/', tr('settings.m160')]
+    ];
+    return '<div class="card settings-section">' +
+      '<div class="set-block about-hero">' +
+      '<div class="about-brand"><span class="about-mark">' + icon('radio') + '</span><div><h2>' + esc(state.brand) + '</h2><p>' + tr('settings.m161') + ' ' + APP_VERSION + '。</p></div></div>' +
+      '<div class="set-actions"><a class="btn btn-sm btn-primary" href="' + REPO_URL + '" target="_blank" rel="noopener">' + icon('external') + tr('settings.m162') + '</a><button class="btn btn-sm" data-action="copy-repo">' + tr('settings.m163') + '</button><a class="btn btn-sm btn-ghost" href="' + REPO_URL + '/issues" target="_blank" rel="noopener">' + tr('settings.m164') + '</a></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('server') + tr('settings.m165') + '</h3>' +
+      '<div class="tech-chips"><span>Go</span><span>net/http</span><span>SQLite</span><span>ffmpeg 7.0+</span><span>hls.js</span><span>SortableJS</span></div>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('help') + tr('settings.m166') + '</h3>' +
+      '<div class="ref-list">' + refs.map(function (r) {
+        return '<a class="ref-link" href="' + r[1] + '" target="_blank" rel="noopener"><span class="grow"><b>' + esc(r[0]) + '</b><span>' + esc(r[2]) + '</span></span>' + icon('external') + '</a>';
+      }).join('') + '</div>' +
+      '<p class="hint">' + tr('settings.m167') + REPO_URL + '</p>' +
+      '</div></div>';
+  }
+
+  function renderSettings() {
+    var content = '<div class="page-head"><div><h1>' + tr('settings.m168') + '</h1><div class="sub">' + tr('settings.m169') + '</div></div></div>' +
+      settingsTabBar();
+    if (ui.settingsTab === 'play') content += playSection();
+    else if (ui.settingsTab === 'transcode') content += transcodeSection();
+    else if (ui.settingsTab === 'storage') content += storageSection();
+    else if (ui.settingsTab === 'account') content += accountSection();
+    else if (ui.settingsTab === 'about') content += aboutSection();
+    else content += appearanceSection();
+    adminShell('settings', content);
+    updateFontStatus();
+  }
+
+  /* ---------- 背景弹层 ---------- */
+
+  function openBgModal(scheme, slot) {
+    ui.bgTarget = { scheme: scheme, slot: slot };
+    ui.bgDraft = state.settings.appearance[scheme][slot] || '';
+    ui.bgMode = 'local';
+    ui.bgDelivery = 'direct';
+    renderBgModal();
+  }
+
+  function renderBgModal() {
+    var label = ui.bgTarget.slot === 'playBg' ? tr('bg.m001') : tr('bg.m002');
+    var current = state.settings.appearance[ui.bgTarget.scheme][ui.bgTarget.slot] || '';
+    var body = '<div class="modal-body">' +
+      '<div class="seg"><button class="seg-btn' + (ui.bgMode === 'local' ? ' active' : '') + '" data-action="bg-mode" data-mode="local">' + tr('bg.m003') + '</button><button class="seg-btn' + (ui.bgMode === 'url' ? ' active' : '') + '" data-action="bg-mode" data-mode="url">URL</button></div>';
+    if (ui.bgMode === 'local') {
+      body += '<div class="field"><label for="bg-file">' + tr('bg.m004') + '</label><input class="input" id="bg-file" type="file" accept="image/*"><span class="hint">' + tr('bg.m005') + ' 2MB ' + tr('bg.m006') + '</span></div>';
+    } else {
+      body += '<div class="field"><label for="bg-url">' + tr('bg.m007') + ' URL</label><input class="input" id="bg-url" value="' + (current.indexOf('data:') === 0 ? '' : esc(current)) + '"></div>' +
+        '<div class="seg"><button class="seg-btn' + (ui.bgMode === 'url' ? ' active' : '') + '" data-action="bg-delivery" data-mode="direct">' + tr('bg.m008') + ' URL</button><button class="seg-btn' + (ui.bgMode === 'url' && ui.bgDelivery === 'mirror' ? ' active' : '') + '" data-action="bg-delivery" data-mode="mirror">' + tr('bg.m009') + '</button></div>' +
+        '<p class="hint">' + tr('bg.m010') + '</p>';
+    }
+    body += '<div class="bg-row"><div class="bg-thumb" style="background-image:' + (ui.bgDraft ? cssUrl(ui.bgDraft) : 'none') + '"></div><div class="info"><b>' + tr('bg.m011') + '</b><span>' + (ui.bgDraft ? tr('bg.m012') : tr('bg.m013')) + '</span></div></div>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn btn-danger" data-action="bg-remove">' + tr('bg.m014') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('bg.m015') + '</button><button class="btn btn-primary" data-action="bg-apply">' + tr('bg.m016') + '</button></div>';
+    openModal(modalHead(tr('bg.m017') + label, tr('bg.m018')) + body, true);
+  }
+
+  /* ---------- 时钟 ---------- */
+
+  function updateCacheIndicators() {
+    var queueText = queueCacheText();
+    $$('[data-cache-live]').forEach(function (el) { el.textContent = queueText; });
+    var status = $('#cache-status');
+    if (status) status.textContent = cacheHint();
+    var btn = $('#cache-mode-btn');
+    if (btn) btn.disabled = !cacheIsReady();
+  }
+
+  function tick() {
+    updateCacheIndicators();
+    if (!state.current.playing) return;
+    var cur = currentTrack();
+    if (!cur) { state.current.playing = false; save(); return; }
+    var el = elapsedSec();
+    if (el >= cur.duration) {
+      advance();
+      if (routeName() === 'play') renderPlay();
+      else if (routeName() === 'admin/queue') renderQueue();
+      return;
+    }
+    var bar = $('[data-live-progress]');
+    if (bar) bar.style.width = (el / cur.duration * 100) + '%';
+    var label = $('[data-live-cur]');
+    if (label) label.textContent = fmtDur(el);
+  }
+
+  /* ---------- 事件 ---------- */
+
+  document.addEventListener('click', function (e) {
+    var veil = e.target.closest('[data-veil]');
+    if (veil && !e.target.closest('.modal')) { closeModal(); return; }
+    var el = e.target.closest('[data-action]');
+    if (!el) return;
+    var a = el.getAttribute('data-action');
+    var id = el.getAttribute('data-id');
+
+    if (a === 'modal-close') { closeModal(); return; }
+    if (a === 'confirm-ok') {
+      var cb = ui.confirmCb;
+      ui.confirmCb = null;
+      closeModal();
+      if (cb) cb(true);
+      return;
+    }
+    if (a === 'close-drawer') { toggleDrawer(false); return; }
+
+    switch (a) {
+      case 'toggle-play': togglePlay(); break;
+      case 'play-unlock': unlockPlay(); break;
+      case 'open-history': openHistory(); break;
+      case 'open-listen-settings': openListenSettings(); break;
+      case 'listen-mode': setListenMode(el.getAttribute('data-mode')); break;
+      case 'open-about': openAbout(); break;
+      case 'globe-info': globeInfo(); break;
+      case 'logout': state.loggedIn = false; save(); navigate('#/admin/login'); break;
+      case 'setup-submit': setupSubmit(); break;
+      case 'setup-lang':
+        state.settings.language = DEFAULT_LANG;
+        state.onboarding.step = 1;
+        save();
+        applyAppearance();
+        startSetupEnvCheck();
+        break;
+      case 'setup-next':
+        state.onboarding.step = 2;
+        save();
+        render();
+        break;
+      case 'setup-back':
+        state.onboarding.step = Math.max(0, (state.onboarding.step || 0) - 1);
+        save();
+        render();
+        break;
+      case 'setup-env-check':
+        startSetupEnvCheck();
+        break;
+      case 'login-submit': loginSubmit(); break;
+      case 'demo-admin': demoAdmin(); break;
+      case 'queue-play-toggle': queuePlayToggle(); break;
+      case 'cache-mode-setting':
+        state.settings.cacheMode = el.getAttribute('data-mode') === 'immediate' ? 'immediate' : 'deferred';
+        save();
+        render();
+        toast(state.settings.cacheMode === 'immediate' ? tr('events.m001') : tr('events.m002'));
+        break;
+      case 'copy-repo':
+        try {
+          navigator.clipboard.writeText(REPO_URL).then(function () { toast(tr('events.m003')); });
+        } catch (e) { toast(REPO_URL); }
+        break;
+      case 'storage-add': openStorageModal(null); break;
+      case 'storage-edit': openStorageModal(el.getAttribute('data-id')); break;
+      case 'storage-save': saveStorage(); break;
+      case 'storage-delete': deleteStorage(el.getAttribute('data-id')); break;
+      case 'storage-test': toast(tr('events.m004')); break;
+      case 'storage-sync': toast(tr('events.m005') + ' 3 ' + tr('events.m006')); break;
+      case 'toggle-drawer': toggleDrawer(); break;
+
+      case 'set-settings-tab':
+        ui.settingsTab = el.getAttribute('data-tab');
+        render();
+        break;
+      case 'dock-state-edit':
+        ui.dockEditState = el.getAttribute('data-mode') === 'hidden' ? 'hidden' : 'active';
+        $$('[data-action="dock-state-edit"]').forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-mode') === ui.dockEditState);
+        });
+        $$('[data-dp-scene]').forEach(function (scene) {
+          scene.classList.toggle('selected', scene.getAttribute('data-dp-scene') === ui.dockEditState);
+        });
+        var dockFields = $('#dock-state-fields');
+        if (dockFields) dockFields.innerHTML = dockStateFieldsInner(ui.dockEditState);
+        break;
+      case 'appearance-mode':
+        state.settings.appearance.mode = el.getAttribute('data-mode');
+        save(); applyAppearance(); render();
+        toast(state.settings.appearance.mode === 'system' ? tr('events.m007') : tr('events.m008') + (state.settings.appearance.mode === 'light' ? tr('events.m009') : tr('events.m010')));
+        break;
+      case 'font-source':
+        var fsrc = el.getAttribute('data-source');
+        state.settings.appearance.font.source = fsrc === 'local' ? 'local' : (fsrc === 'system' ? 'system' : 'url');
+        save(); applyAppearance(); render();
+        break;
+      case 'font-delivery':
+        state.settings.appearance.font.source = el.getAttribute('data-mode') === 'mirror' ? 'mirror' : 'url';
+        save(); render();
+        if (el.getAttribute('data-mode') === 'mirror') toast(tr('events.m011') + ' Go ' + tr('events.m012'));
+        break;
+      case 'apply-font':
+        applyFontSettings();
+        break;
+      case 'reset-font':
+        confirmBox(tr('events.m013'), tr('events.m014') + ' MiSans VF ' + tr('events.m015'), tr('events.m016'), false, function (ok) {
+          if (!ok) return;
+          state.settings.appearance.font = { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' };
+          save(); applyAppearance(); render();
+          toast(tr('events.m017'));
+        });
+        break;
+      case 'bg-open': openBgModal(el.getAttribute('data-scheme'), el.getAttribute('data-slot')); break;
+      case 'bg-reset':
+        state.settings.appearance[el.getAttribute('data-scheme')][el.getAttribute('data-slot')] = '';
+        save(); applyAppearance(); render();
+        toast(tr('events.m018'));
+        break;
+      case 'bg-mode': ui.bgMode = el.getAttribute('data-mode'); renderBgModal(); break;
+      case 'bg-delivery': ui.bgDelivery = el.getAttribute('data-mode'); renderBgModal(); break;
+      case 'bg-remove': ui.bgDraft = ''; renderBgModal(); break;
+      case 'bg-apply':
+        applyBg();
+        break;
+
+      case 'queue-stop': queueStop(); break;
+      case 'queue-add': openQueueAdd(); break;
+      case 'queue-add-pl': queueAddPlaylist(id); break;
+      case 'queue-shuffle': queueShuffle(); break;
+      case 'queue-clear': queueClear(); break;
+      case 'queue-up': queueMove(Number(el.getAttribute('data-idx')), -1); break;
+      case 'queue-down': queueMove(Number(el.getAttribute('data-idx')), 1); break;
+      case 'queue-remove': queueRemoveAt(Number(el.getAttribute('data-idx'))); break;
+
+      case 'lib-select-dir':
+        ui.libraryDir = el.getAttribute('data-dir');
+        ui.search = '';
+        ui.selected = {};
+        render();
+        break;
+      case 'lib-toggle':
+        var d = el.getAttribute('data-dir');
+        ui.openDirs[d] = !ui.openDirs[d];
+        render();
+        break;
+      case 'batch-queue':
+        queueAdd(Object.keys(ui.selected).map(function (tid) { return { trackId: tid }; }));
+        ui.selected = {};
+        toast(tr('events.m019'));
+        render();
+        break;
+      case 'batch-playlist':
+        openPlaylistPicker(Object.keys(ui.selected));
+        break;
+      case 'batch-clear': ui.selected = {}; render(); break;
+      case 'track-queue':
+        queueAdd([{ trackId: id }]);
+        toast(tr('events.m020'));
+        break;
+      case 'lib-more': openLibMore(id); break;
+      case 'lib-save-meta': saveLibMeta(id); break;
+      case 'lib-more-playlist':
+        closeModal(); openPlaylistPicker([id]);
+        break;
+      case 'lib-more-retrans':
+        state.settings.keepOriginal ? toast(tr('events.m021')) : toast(tr('events.m022'));
+        break;
+      case 'lib-more-delete':
+        closeModal(); ui.refsTrack = id; renderRefsModal();
+        break;
+      case 'ref-remove': removeRef(el.getAttribute('data-kind'), el.getAttribute('data-pid')); break;
+      case 'delete-confirm': deleteTrack(); break;
+      case 'new-dir': openNewDir(); break;
+      case 'new-dir-ok': createDir(); break;
+
+      case 'pl-select': plSelect(id); break;
+      case 'pl-new': openNewPlaylist(); break;
+      case 'pl-new-ok': createPlaylist(); break;
+      case 'pl-rename': openPlRename(); break;
+      case 'pl-rename-ok': renamePlaylist(); break;
+      case 'pl-delete': deletePlaylist(); break;
+      case 'pl-add-items': openPlAddItems(); break;
+      case 'pl-add-ok': plAddOk(); break;
+      case 'pl-to-queue': plToQueue(); break;
+      case 'pl-up':
+      case 'pl-down':
+        var plp = playlistById(ui.playlistId);
+        var pidx = Number(el.getAttribute('data-idx'));
+        if (!plp) break;
+        var pto = a === 'pl-up' ? pidx - 1 : pidx + 1;
+        if (pto < 0 || pto >= plp.items.length) break;
+        var pm = plp.items.splice(pidx, 1)[0];
+        plp.items.splice(pto, 0, pm);
+        save(); render(); break;
+      case 'pl-more': openPlMore(Number(el.getAttribute('data-idx'))); break;
+      case 'pl-more-save': savePlMore(Number(el.getAttribute('data-idx'))); break;
+      case 'pl-more-remove': removePlItem(Number(el.getAttribute('data-idx'))); break;
+
+      case 'import-start': importStart(); break;
+      case 'import-retry': importRetry(Number(el.getAttribute('data-idx'))); break;
+      case 'import-upload': importUpload(); break;
+
+      case 'listener-kick': toast(tr('events.m023')); break;
+      case 'listeners-more': openListenersModal(); break;
+      case 'admin-save': saveAdminAccount(); break;
+      case 'reset-demo': resetDemo(); break;
+      case 'pick-pl-ok': pickPlaylistOk(); break;
+    }
+  });
+
+  document.addEventListener('change', function (e) {
+    var t = e.target;
+
+    if (t.id === 'lib-all') {
+      var checked = t.checked;
+      $$('#lib-rows [data-select-track]').forEach(function (cb) {
+        cb.checked = checked;
+        var tid = cb.getAttribute('data-select-track');
+        if (checked) ui.selected[tid] = true; else delete ui.selected[tid];
+        var row = cb.closest('.tbl-row');
+        if (row) row.classList.toggle('selected', checked);
+      });
+      refreshLibraryRows();
+      return;
+    }
+    if (t.hasAttribute('data-select-track')) {
+      var sid = t.getAttribute('data-select-track');
+      if (t.checked) ui.selected[sid] = true; else delete ui.selected[sid];
+      var srow = t.closest('.tbl-row');
+      if (srow) srow.classList.toggle('selected', t.checked);
+      refreshLibraryRows();
+      return;
+    }
+    if (t.id === 'bg-file' && t.files && t.files[0]) {
+      var file = t.files[0];
+      if (file.size > 2.5 * 1048576) { toast(tr('events.m024') + ' 2.5MB，' + tr('events.m025')); return; }
+      var reader = new FileReader();
+      reader.onload = function () { ui.bgDraft = String(reader.result); renderBgModal(); };
+      reader.readAsDataURL(file);
+      return;
+    }
+    if (t.id === 'font-file' && t.files && t.files[0]) {
+      var ff = t.files[0];
+      if (ff.size > 5 * 1048576) { toast(tr('events.m026') + ' 5MB，' + tr('events.m027')); }
+      var fr = new FileReader();
+      fr.onload = function () { ui.fontDraft = String(fr.result); };
+      fr.readAsDataURL(ff);
+      return;
+    }
+    if (t.hasAttribute('data-brand')) {
+      var brand = t.value.trim() || DEFAULT_BRAND;
+      state.brand = brand;
+      save();
+      applyAppearance();
+      render();
+      return;
+    }
+    if (t.id === 'st-type') {
+      var isDav = t.value === 'webdav';
+      $$('.storage-fields-s3').forEach(function (el) { el.style.display = isDav ? 'none' : ''; });
+      $$('.storage-fields-webdav').forEach(function (el) { el.style.display = isDav ? '' : 'none'; });
+      return;
+    }
+    if (t.hasAttribute('data-setting')) {
+      var key = t.getAttribute('data-setting');
+      var val;
+      if (t.type === 'checkbox') val = t.checked;
+      else if (t.type === 'range' || t.type === 'number') val = Number(t.value);
+      else val = t.value;
+      settingsPathSet(key, val);
+      save();
+      if (key === 'language') {
+        applyAppearance();
+        render();
+        return;
+      }
+      if (key === 'motion' || key === 'aboutMarkdown' || key === 'displayOrder' || key === 'keepOriginalStorage') {
+        applyAppearance();
+        return;
+      }
+      if (key === 'showAdmin') { render(); return; }
+      if (key === 'idleWakePx') return;
+      if (key.indexOf('appearance.') === 0) {
+        applyAppearance();
+        if (key.indexOf('.accent') > 0) render();
+      }
+      else if (key.indexOf('dock.') === 0) {
+        applyDockVars();
+        syncDockPreview();
+      }
+      if (key === 'appearance.mode') { applyAppearance(); render(); }
+      return;
+    }
+  });
+
+  document.addEventListener('input', function (e) {
+    var t = e.target;
+    if (t.id === 'lib-search') {
+      ui.search = t.value;
+      var box = $('#lib-rows');
+      if (box) box.innerHTML = tracksHTML();
+      var count = $('#lib-visible-count');
+      if (count) count.textContent = $$('#lib-rows .tbl-row').length + ' ' + tr('events.m028');
+      return;
+    }
+    if (t.id === 's-cache') { var v1 = $('#s-cache-val'); if (v1) v1.textContent = t.value + ' ' + tr('events.m029'); }
+    if (t.id && t.id.indexOf('s-dock-') === 0) {
+      settingsPathSet(t.getAttribute('data-setting'), Number(t.value));
+      var v2 = $('#' + t.id + '-val');
+      if (v2) v2.textContent = Math.round(Number(t.value) * 100) + '%';
+      syncDockPreview();
+    }
+    if (t.id === 's-idle-wake') {
+      settingsPathSet('idleWakePx', Number(t.value));
+      var v3 = $('#s-idle-wake-val');
+      if (v3) v3.textContent = t.value + ' px';
+    }
+  });
+
+  document.addEventListener('keydown', function (e) {
+    if (e.key !== 'Escape') return;
+    if (ui.idleHidden) { wakePlay(); return; }
+    closeModal();
+  });
+
+  window.addEventListener('hashchange', function () {
+    closeModal();
+    wakePlay();
+    renderNav();
+  });
+  try {
+    var mq = window.matchMedia('(prefers-color-scheme: light)');
+    mq.addEventListener('change', function () {
+      if (state.settings.appearance.mode === 'system') { applyAppearance(); render(); }
+    });
+  } catch (e) { /* 旧浏览器忽略 */ }
+
+  function saveAdminAccount() {
+    var u = ($('#s-user') || {}).value;
+    var p = ($('#s-pass') || {}).value;
+    if (u && u.trim()) state.admin.username = u.trim();
+    if (p) {
+      if (p.length < 6) { toast(tr('events.m030') + ' 6 ' + tr('events.m031')); return; }
+      state.admin.password = p;
+    }
+    save();
+    toast(tr('events.m032'));
+    render();
+  }
+
+  function resetDemo() {
+    confirmBox(tr('events.m033'), tr('events.m034'), tr('events.m035'), true, function (ok) {
+      if (!ok) return;
+      try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+      state = seed();
+      ui.selected = {};
+      ui.libraryDir = 'default';
+      ui.search = '';
+      ui.playlistId = state.playlists[0].id;
+      ui.settingsTab = 'appearance';
+      ui.dockEditState = 'active';
+      clearTimeout(ui.idleTimer);
+      clearTimeout(ui.suppressTimer);
+      ui.idleHidden = false;
+      ui.suppressClick = false;
+      resetWakeTravel();
+      applyAppearance();
+      toast(tr('events.m036'));
+      navigate('#/play');
+    });
+  }
+
+  /* ---------- 字体与背景应用 ---------- */
+
+  function applyFontSettings() {
+    var f = state.settings.appearance.font;
+    if (f.source === 'system') {
+      save();
+      applyAppearance();
+      render();
+      toast(tr('fontbg.m001'));
+      return;
+    }
+    var isLocal = f.source === 'local';
+    if (isLocal) {
+      var familyInput = $('#font-family-local');
+      var family = (familyInput ? familyInput.value : f.family || '').trim() || 'CustomFont';
+      if (ui.fontDraft) f.dataUrl = ui.fontDraft;
+      if (!f.dataUrl) { toast(tr('fontbg.m002')); return; }
+      f.family = family;
+      f.fileName = tr('fontbg.m003');
+    } else {
+      var urlInput = $('#font-url');
+      var famInput = $('#font-family-url');
+      var url = (urlInput ? urlInput.value : f.url || '').trim();
+      var fam = (famInput ? famInput.value : f.family || '').trim();
+      if (!url) { toast(tr('fontbg.m004') + ' URL'); return; }
+      f.url = url;
+      f.family = fam || DEFAULT_FONT_FAMILY;
+    }
+    save();
+    applyAppearance();
+    render();
+    toast(tr('fontbg.m005'));
+  }
+
+  function applyBg() {
+    if (!ui.bgTarget) return;
+    var scheme = ui.bgTarget.scheme;
+    var slot = ui.bgTarget.slot;
+    if (ui.bgMode === 'local') {
+      if (!ui.bgDraft) { toast(tr('fontbg.m006')); return; }
+      state.settings.appearance[scheme][slot] = ui.bgDraft;
+    } else {
+      var input = $('#bg-url');
+      var url = (input ? input.value : '').trim();
+      if (!url) { toast(tr('fontbg.m007') + ' URL'); return; }
+      state.settings.appearance[scheme][slot] = url;
+      if (ui.bgDelivery === 'mirror') toast(tr('fontbg.m008') + ' Go ' + tr('fontbg.m009'));
+    }
+    save();
+    applyAppearance();
+    closeModal();
+    render();
+    toast(tr('fontbg.m010'));
+  }
+
+  function normalizeAdminPath() {
+    if (!/\/admin\/?$/.test(location.pathname)) return;
+    if (location.hash) return;
+    try { history.replaceState(null, '', location.pathname + '#/admin'); } catch (e) { location.hash = '#/admin'; }
+  }
+
+  /* ---------- 启动 ---------- */
+
+  normalizeAdminPath();
+  applyAppearance();
+  try {
+    var qp = new URLSearchParams(location.search);
+    var demo = qp.get('demo');
+    if (demo === 'admin') {
+      state.admin.setup = true;
+      state.loggedIn = true;
+      save();
+    }
+    if ((demo === 'playing' || demo === 'cache') && state.queue.length) {
+      var first = state.queue.shift();
+      state.current = { playing: true, startedAt: Date.now(), trackId: first.trackId, title: first.title || '', artist: first.artist || '', album: first.album || '', offsetSec: 0 };
+      state.streamStartedAt = Date.now();
+      state.cacheReadyAt = Date.now();
+      if (demo === 'cache') state.playMode = 'cache';
+      save();
+    }
+    if (demo === 'listeners') {
+      var joinNow = Date.now();
+      LISTENERS.push(
+        { device: 'Edge / Windows', ip: '192.168.1.42', mode: tr('misc.m013'), joinedAt: joinNow - 28 * 60000 },
+        { device: 'Chrome / Android', ip: '192.168.1.57', mode: tr('misc.m015'), joinedAt: joinNow - 35 * 60000 },
+        { device: 'Safari / iPad', ip: '192.168.1.63', mode: tr('misc.m017'), joinedAt: joinNow - 52 * 60000 }
+      );
+    }
+  } catch (e) { /* 忽略 */ }
+  save();
+
+  if (!location.hash) {
+    try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
+  }
+  if (state.playMode === 'cache' && !cacheIsReady()) state.playMode = 'live';
+  bindPlayIdle();
+  render();
+  ui.tickTimer = setInterval(tick, 1000);
+})();
