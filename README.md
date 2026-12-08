@@ -1,22 +1,43 @@
 # Tiny Music Radio
 
-自托管的持续音乐电台。服务端维护一条全局播放时间线，听众打开页面即可收听当前内容，不能拖动进度或切歌。目标是在 512MB 内存的机器上稳定运行。
+自托管的持续音乐电台。服务端维护一条全局播放时间线，听众打开页面即可收听当前内容，不能拖动进度或切歌。面向 512MB 内存的小主机，单个静态二进制，数据落 SQLite，转码交给系统 ffmpeg。
 
-当前状态：Go 服务端开发中。交互原型位于 `prototype/`，正式前端将放在 `web/`。
+当前状态：Go 服务端与生产前端已完成，交互原型保留在 `prototype/` 供视觉对照。
 
-## 运行
+## 功能
+
+- 首次访问进入三步初始化：语言、ffmpeg 与 ffprobe 检测、品牌与管理员账号。
+- 管理页：队列、播放列表、资料库、导入、设置、账号与在线听众。
+- 收听页：hls.js 播放 HLS fMP4 流，实时流与缓存流两种模式，空闲后控件弱化。
+- 导入：上传或放入收件目录，ffprobe 读取元数据，ffmpeg 统一转 48kHz 双声道 AAC，4 秒分片，失败可重试。
+- 播放列表支持显示字段、别名与拖拽排序；队列支持拖拽、打乱、停止后回队尾。
+- 可选收听密码；管理会话存 SQLite，在线听众按心跳存在内存。
+- 远端存储支持 S3 兼容（含 Cloudflare R2）与 WebDAV，可测试连接并同步保留的原件。
+
+## 环境要求
+
+- 构建：Go 1.27.4。`go.mod` 已声明 toolchain，首次构建会自动下载。
+- 运行：ffmpeg 与 ffprobe 7.0 或更高版本，位于 PATH 或在配置中填写绝对路径。
+- 数据库使用纯 Go 实现，无需 cgo；可静态编译。
+
+## 快速开始
 
 ```bash
 go run ./cmd/tinymr
 ```
 
-服务默认监听 `0.0.0.0:6044`，首次启动会在 `data/` 下生成配置、数据库与存储目录。浏览器访问 `http://127.0.0.1:6044/`，管理页为 `/admin`。
+默认监听 `0.0.0.0:6044`，首次启动在 `data/` 下生成配置、数据库与目录。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。
 
-首次开发构建会由 Go 工具链自动下载 1.27.4。ffmpeg 与 ffprobe 最低版本为 7.0。
+构建二进制：
+
+```bash
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
+./tinymr -config /path/to/config.json
+```
 
 ## 配置
 
-默认配置文件为 `data/config.json`，权限 0600。可用 `-config` 或 `TINYMR_CONFIG` 指定其他路径。
+配置文件默认 `data/config.json`，权限 0600，可用 `-config` 或 `TINYMR_CONFIG` 指定。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
@@ -28,7 +49,7 @@ go run ./cmd/tinymr
 | `trust_proxy` | `false` | 是否信任反向代理传入的客户端 IP |
 | `max_upload_mb` | `1024` | 单个音频上传上限 |
 
-可用环境变量覆盖：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`。
+环境变量：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`、`TINYMR_CONFIG`。
 
 ## 数据目录
 
@@ -36,26 +57,69 @@ go run ./cmd/tinymr
 data/
   incoming/     待转码收件目录
   library/      HLS 分片与曲目清单
-  originals/    保留原件
+  originals/    保留的原件
   assets/       上传的字体与背景
   tmp/          转码临时目录
   tinymr.db     SQLite 数据库
   config.json   配置
 ```
 
-以数据库为准，不支持手工改动库目录。服务仅提供 HTTP，公网部署需自行配置 TLS 反向代理。
+数据库是唯一数据源，不支持手工改动目录或数据库。设置中的远端密钥以明文存于 SQLite，数据库备份包含这些密钥。
 
-## 开发
+## 部署
+
+### systemd
+
+将二进制安装到 `/usr/local/bin/tinymr`，复制单元文件并启动：
+
+```bash
+sudo install -m 0755 tinymr /usr/local/bin/tinymr
+sudo install -m 0644 deploy/tinymr.service /etc/systemd/system/tinymr.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now tinymr
+```
+
+单元使用 `tinymr` 用户与 `/var/lib/tinymr` 状态目录，首次启动自动创建配置和数据库。如需修改路径或内存上限，编辑 `deploy/tinymr.service`。
+
+### Docker
+
+```bash
+docker build -t tinymr .
+docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
+```
+
+构建阶段默认使用 `proxy.golang.org`。网络不可达时通过构建参数改用可达代理：
+
+```bash
+docker build --build-arg GOPROXY=https://goproxy.cn,direct -t tinymr .
+```
+
+镜像基于 Alpine 3.23，包含 ffmpeg 8 与 ca-certificates，以非 root 用户运行。
+
+### 反向代理
+
+服务只提供 HTTP。公网部署必须在前置反向代理终止 TLS，并把 `/` 与 `/admin` 一并转发。默认 cookie 不设 `Secure`，以便本机 HTTP 调试；启用 HTTPS 后应在代理与浏览器侧确保只通过 HTTPS 访问。
+
+## 备份
+
+停止服务后复制整个数据目录即可，包含数据库、HLS 分片、原件与上传素材。SQLite 使用 WAL，运行中直接复制文件可能不一致。
+
+## 开发与测试
 
 ```bash
 go test ./...
 go vet ./...
 ```
 
-构建静态二进制：
+前端无构建步骤，`web/` 由 `go:embed` 打包。改完后端或前端后重新编译二进制即可。浏览器自动化与真实音频导入的临时数据使用独立目录与端口，不接触正式数据。
 
-```bash
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
-```
+## 文档
 
-详细设计见 `docs/design.md`。
+- 设计与接口：[docs/design.md](docs/design.md)
+- 交互原型说明：[prototype/README.md](prototype/README.md)
+
+## 第三方组件
+
+- hls.js 1.7.4，Apache-2.0，许可证见 `web/vendor/hls.LICENSE`。
+- SortableJS 1.15.7，MIT，许可证见 `web/vendor/Sortable.LICENSE`。
+- Go、SQLite（modernc.org/sqlite）、minio-go、ffmpeg、MiSans 字体，许可见各自项目主页。

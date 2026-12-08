@@ -1,0 +1,8 @@
+.git
+data
+draft
+prototype
+*.db
+*.db-*
+node_modules
+screenshots

@@ -1,0 +1,27 @@
+[Unit]
+Description=Tiny Music Radio
+Documentation=https://github.com/csdeTR/tinymr
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=tinymr
+Group=tinymr
+StateDirectory=tinymr
+Environment=TINYMR_CONFIG=/var/lib/tinymr/config.json
+Environment=TINYMR_DATA_DIR=/var/lib/tinymr/data
+Environment=TINYMR_FFMPEG=/usr/bin/ffmpeg
+Environment=TINYMR_FFPROBE=/usr/bin/ffprobe
+ExecStart=/usr/local/bin/tinymr
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/tinymr
+
+[Install]
+WantedBy=multi-user.target

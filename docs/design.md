@@ -215,7 +215,7 @@ pending -> probing -> transcoding -> ready
 
 | 模式 | 播放列表内容 | 前端配置 | 预期延迟 |
 |---|---|---|---|
-| 实时流 | 从当前分片起若干片，约 12 秒窗口 | maxBufferLength 约 6 秒 | 约 8 秒，不超过 15 秒 |
+| 实时流 | 从当前分片起至少 3 段 | maxBufferLength 30 秒 | 约 8 秒，不超过 15 秒 |
 | 缓存流 | 额外列出未来时长内已存在的分片 | maxBufferLength 等于设置值 | 预取时长内抗抖动 |
 
 缓存流时长取管理页设置，默认 180 秒，范围为 60 至 3600。播放页可自行切换，默认为实时流。
@@ -253,8 +253,13 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/tracks/{id}/retranscode | 单曲重转 |
 | POST | /api/admin/dirs/{id}/retranscode | 目录批量重转 |
 | POST | /api/admin/upload | 浏览器上传到收件目录 |
-| GET/POST | /api/admin/storages | 存储列表与新增 |
-| PATCH/DELETE | /api/admin/storages/{id} | 编辑或删除存储，id 不可改 |
+| GET/POST | /api/admin/storages | 存储列表与新增，密钥字段返回时脱敏 |
+| PATCH/DELETE | /api/admin/storages/{id} | 编辑或删除存储，id 不可改；删除被引用存储时回退本机 |
+| POST | /api/admin/storages/{id}/test | 测试远端连通性 |
+| POST | /api/admin/storages/{id}/sync | 同步保留原件到远端 |
+| GET | /api/admin/storages/{id}/list | 列出远端原件 |
+| POST | /api/admin/assets/{kind} | 上传字体或背景，kind 为 font、bg-dark、bg-light |
+| GET | /media/{kind}/{name} | 同源分发上传素材 |
 | GET/POST | /api/admin/playlists | 列表与新建 |
 | PATCH/DELETE | /api/admin/playlists/{id} | 重命名、删除 |
 | GET/POST | /api/admin/playlists/{id}/items | 条目与追加（支持按目录批量） |
@@ -262,13 +267,22 @@ pending -> probing -> transcoding -> ready
 | GET | /api/admin/queue | 当前队列与播放头 |
 | POST | /api/admin/queue/append | 追加音频或播放列表 |
 | POST | /api/admin/queue/shuffle | 打乱剩余队列 |
+| PATCH | /api/admin/queue | 整体重排或移除待播项 |
+| POST | /api/admin/queue/play | 开始或继续播放 |
+| POST | /api/admin/queue/pause | 暂停并保留曲目内进度 |
+| POST | /api/admin/queue/stop | 停止，当前曲目回到队尾 |
 | POST | /api/admin/queue/clear | 清空队列，需二次确认 |
+| GET | /api/admin/listeners | 在线听众列表 |
+| POST | /api/admin/listeners/{id}/disconnect | 断开会话并吊销收听令牌 |
+| POST | /api/admin/import/{id}/retry | 重试失败任务 |
+| DELETE | /api/admin/import/{id} | 删除任务记录 |
+| POST | /api/admin/account | 修改管理员用户名与密码，需当前密码 |
+| POST/DELETE | /api/admin/play-password | 设置或清除收听密码 |
 | GET | /api/admin/settings | 读取设置 |
 | PATCH | /api/admin/settings | 修改设置 |
-| POST | /api/admin/remote/test | 测试远端连通性 |
-| POST | /api/admin/remote/sync | 同步原件到远端 |
-| GET | /api/admin/remote/list | 列出远端原件 |
+| GET | /api/bootstrap | 初始化状态、会话与公开设置 |
 | GET | /api/now | 当前曲目（标题、艺人），供播放页 |
+| POST | /api/listen/ping | 注册或续期在线听众，返回当前曲目与缓存状态 |
 | GET | /api/history | 最近历史，供播放页 |
 | POST | /api/listen/auth | 播放页密码校验 |
 | GET | /api/stream/{mode}.m3u8 | 实时流或缓存流播放列表 |
@@ -276,7 +290,7 @@ pending -> probing -> transcoding -> ready
 
 ## 8 前端
 
-两个页面，同一套静态资源，无构建步骤。已提供纯静态交互原型，见 `prototype/` 目录，含桌面、手机与深浅主题截图。前端 CSS 不使用任何渐变色。
+两个页面，同一套静态资源，无前端构建步骤。生产前端位于 `web/` 并由 `go:embed` 打包进二进制；纯静态交互原型保留在 `prototype/` 供视觉对照。前端 CSS 不使用任何渐变色。
 
 ### 8.1 播放页
 
@@ -318,8 +332,8 @@ pending -> probing -> transcoding -> ready
 
 ## 9 认证
 
-- 管理员：首次访问引导设置。密码使用 Argon2id 哈希。登录写入 `sessions` 表，下发 HttpOnly、SameSite=Lax 的 cookie，长期有效，可按设备断开连接。
-- 播放页：可在管理页设置密码，验证通过后下发长期 cookie。未设置密码时不校验。
+- 管理员：首次访问引导设置。用户名 1 至 64 个字符，密码 8 至 256 个字符，使用 Argon2id 哈希。登录写入 `sessions` 表，下发 HttpOnly、SameSite=Lax 的 cookie，长期有效，可按设备断开连接。
+- 播放页：可在管理页设置密码，长度 4 至 256 个字符，验证通过后下发长期 cookie。未设置密码时不校验。
 - 服务仅使用 HTTP，cookie 不设置 Secure。公网部署需自行配置 TLS 反向代理。
 
 ## 10 远端存储
@@ -328,7 +342,12 @@ pending -> probing -> transcoding -> ready
 
 ```go
 type Remote interface {
-    Put(ctx context.Context, key string, r io.Reader, size int64) error
+    Test(ctx context.Context) error
+    Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error
+    Get(ctx context.Context, key string) (io.ReadCloser, int64, error)
+    Stat(ctx context.Context, key string) (Object, error)
+    List(ctx context.Context, prefix string) ([]Object, error)
+    Delete(ctx context.Context, key string) error
     Get(ctx context.Context, key string) (io.ReadCloser, error)
     Stat(ctx context.Context, key string) (int64, error)
     List(ctx context.Context, prefix string) ([]string, error)
@@ -336,13 +355,13 @@ type Remote interface {
 }
 ```
 
-- S3 兼容使用 minio-go，配置 region 填写 `auto` 即可适配 R2，另提供 R2 快捷选项预填端点模板。
+- S3 兼容使用 minio-go，配置 region 填写 `auto` 即可适配 R2。界面提供 R2 选项，保存时与 S3 共用 `s3` 类型，仅端点与区域不同。
 - WebDAV 使用标准库实现 PUT、GET、PROPFIND、DELETE。
 - 存储改为列表配置，始终包含不可删除的本机存储。每项包含 id、显示名称、类型与连接配置。
 - id 仅可使用小写英文字母与下划线，创建后不可修改；名称可留空，界面显示时回退至 id。
 - 保留原件、远端同步与后续备份均从已配置存储列表中选择。删除被引用的存储时回退至本机存储。
 - 密钥存于 SQLite。数据库备份将包含明文密钥，文档需注明。
-- 同步为手动触发，可单曲或批量。
+- 同步为手动触发，一次同步全部保留原件；远端列表通过 `GET /api/admin/storages/{id}/list` 读取。
 
 ## 11 构建与部署
 
@@ -359,7 +378,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 - Linux 为完整支持与测试目标。Windows 与 macOS 保证可编译、核心流程可用，文档注明未完整测试。
 - macOS 最低 13 Ventura，这是 Go 1.27 的要求。
 - 默认监听 `0.0.0.0:6044`。
-- `/admin` 与 `/admin/` 返回前端入口或 302 至带 `#/admin` 的地址，保证关闭底栏管理入口后仍可进入管理页。静态原型通过 `admin/index.html` 完成该跳转。
+- `/admin` 与 `/admin/` 直接返回前端入口，前端启动后按空 hash 进入 `#/admin`，保证关闭底栏管理入口后仍可进入管理页。
 - 附 systemd 单元示例与 Dockerfile 参考示例，Docker 示例镜像内安装 ffmpeg。
 - ffmpeg 最低 7.0，实际使用发行版自带版本，不锁定具体小版本。
 
@@ -373,12 +392,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 
 ## 12 已知风险
 
-1. 全局时间线 HLS 直播列表的滑动窗口与 live edge 加入需实测确认。
-2. 跨曲目采样率不一致需统一重采样或 `EXT-X-DISCONTINUITY`，待实测。
-3. 缓存流列出未来分片时，hls.js 是否按预期提前下载需实测。
-4. 远端存储的错误码映射与重试需在 R2、MinIO、WebDAV 三类环境实测。
+1. 实时清单以当前分片起至少 3 段为窗口，hls.js 1.7.4 在 Chrome 154 中可正常加入与跨曲续播；极端网络下 live edge 回追策略仍取决于客户端。
+2. 导入统一转为 48kHz 双声道，并在曲目边界写入 `EXT-X-DISCONTINUITY` 与独立 MAP；44.1kHz 与 48kHz 源混合队列已实测。
+3. 缓存流清单与切换已实测可用；hls.js 实际预取深度随 `maxBufferLength` 变化，未逐分片核对。
+4. 假 WebDAV 服务已覆盖 PUT、GET、HEAD、PROPFIND、DELETE；真实 R2、MinIO、WebDAV 的连接与错误码需用户环境验证。
 5. 数据库备份含明文远端密钥。
-6. Go 1.27 将 encoding/json 底层更换为 v2，错误文案与 v1 不同；前端若依赖错误字符串，需改为按状态码处理。
+6. 前端按状态码与错误 code 处理，不依赖 Go 错误字符串。
+7. 服务重启后 HLS 序号从数据库续接，跨重启仍打开的页面可能报错，需刷新页面。
 
 ## 13 实测数据来源
 
@@ -387,6 +407,9 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 | 项 | 数值 |
 |---|---|
 | Go 1.27 HTTP + SQLite 二进制 | 10,264,736 字节，RSS 14,572KB |
+| 完整服务二进制（未裁剪） | 21,447,503 字节 |
+| 完整服务二进制（`-s -w`） | 14,643,360 字节 |
+| 完整服务空闲 RSS | 约 25MB |
 | Go 1.27 SQLite + Argon2id 最小程序 | 8,183,968 字节，运行正常，SQLite 3.54.1 |
 | Go 1.27 minio-go 最小程序 | 6,607,008 字节，间接依赖 231 个模块 |
 | 空 HTTP 服务二进制（Go 1.25） | 5.3MB，RSS 1936KB |
