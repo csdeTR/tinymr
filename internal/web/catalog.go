@@ -25,6 +25,8 @@ func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
 		s.handleTracks(w, r, parts[1:])
 	case "playlists":
 		s.handlePlaylists(w, r, parts[1:])
+	case "queue":
+		s.handleQueue(w, r, parts[1:])
 	case "import":
 		s.handleImport(w, r, parts[1:])
 	case "upload":

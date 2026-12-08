@@ -17,31 +17,38 @@ import (
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/config"
 	"github.com/csdeTR/tinymr/internal/store"
+	"github.com/csdeTR/tinymr/internal/timeline"
 	"github.com/csdeTR/tinymr/internal/transcode"
 	webassets "github.com/csdeTR/tinymr/web"
 )
 
 type Server struct {
-	cfg          config.Config
-	store        *store.Store
-	catalog      *catalog.Catalog
-	transcode    *transcode.Service
-	loginLimiter *auth.Limiter
-	setupLimiter *auth.Limiter
-	envLimiter   *auth.Limiter
-	handler      http.Handler
+	cfg           config.Config
+	store         *store.Store
+	catalog       *catalog.Catalog
+	transcode     *transcode.Service
+	engine        *timeline.Engine
+	listeners     *listenerTokens
+	loginLimiter  *auth.Limiter
+	setupLimiter  *auth.Limiter
+	envLimiter    *auth.Limiter
+	listenLimiter *auth.Limiter
+	handler       http.Handler
 }
 
 func New(cfg config.Config, st *store.Store) *Server {
 	cat := catalog.New(st)
 	s := &Server{
-		cfg:          cfg,
-		store:        st,
-		catalog:      cat,
-		transcode:    transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
-		loginLimiter: auth.NewLimiter(5, 5),
-		setupLimiter: auth.NewLimiter(3, 3),
-		envLimiter:   auth.NewLimiter(10, 10),
+		cfg:           cfg,
+		store:         st,
+		catalog:       cat,
+		transcode:     transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
+		engine:        timeline.New(st.DB, cat),
+		listeners:     newListenerTokens(),
+		loginLimiter:  auth.NewLimiter(5, 5),
+		setupLimiter:  auth.NewLimiter(3, 3),
+		envLimiter:    auth.NewLimiter(10, 10),
+		listenLimiter: auth.NewLimiter(10, 10),
 	}
 	s.handler = s.securityHeaders(s.recoverer(http.HandlerFunc(s.route)))
 	return s
@@ -52,7 +59,10 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Start(ctx context.Context) error {
-	return s.transcode.Start(ctx)
+	if err := s.transcode.Start(ctx); err != nil {
+		return err
+	}
+	return s.engine.Start(ctx)
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
@@ -63,6 +73,16 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleBootstrap(w, r)
 	case r.URL.Path == "/api/setup/env":
 		s.handleSetupEnv(w, r)
+	case r.URL.Path == "/api/now":
+		s.handleNow(w, r)
+	case r.URL.Path == "/api/history":
+		s.handleHistory(w, r)
+	case r.URL.Path == "/api/listen/auth":
+		s.handleListenAuth(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/stream/"):
+		s.handleStream(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/segment/"):
+		s.handleSegment(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/admin"):
 		if !s.checkCSRF(w, r) {
 			return

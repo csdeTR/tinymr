@@ -1,0 +1,195 @@
+package timeline
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/settings"
+	"github.com/csdeTR/tinymr/internal/store"
+)
+
+func setupEngine(t *testing.T, cacheMode string, cacheSeconds int) (*Engine, *catalog.Catalog, *store.Store, *time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	for _, id := range []string{"a", "b", "c"} {
+		track := catalog.Track{
+			ID: id, DirID: dir.ID, Title: id, DurationMS: 12000, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: 3,
+			Segments: []catalog.Segment{
+				{Name: "seg_00000.m4s", DurationMS: 4000},
+				{Name: "seg_00001.m4s", DurationMS: 4000},
+				{Name: "seg_00002.m4s", DurationMS: 4000},
+			},
+			LibraryPath: "default/" + id, CreatedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(),
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := settings.Default()
+	cfg.CacheMode = cacheMode
+	cfg.CacheSeconds = cacheSeconds
+	cfg.AutoShuffle = false
+	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	e := New(st.DB, cat)
+	e.now = func() time.Time { return now }
+	return e, cat, st, &now
+}
+
+func TestPlaybackTransitionsPauseStop(t *testing.T) {
+	ctx := context.Background()
+	e, _, st, clock := setupEngine(t, "deferred", 60)
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "a" || len(status.Queue) != 1 || status.Queue[0].TrackID != "b" {
+		t.Fatalf("unexpected initial state: %+v", status)
+	}
+
+	*clock = clock.Add(13 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "b" || status.Current.PositionMS < 900 || status.Current.PositionMS > 1100 {
+		t.Fatalf("transition failed: %+v", status.Current)
+	}
+	if len(status.Queue) != 1 || status.Queue[0].TrackID != "a" {
+		t.Fatalf("queue after transition: %+v", status.Queue)
+	}
+	history, err := e.History(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 1 || history[0].TrackID != "a" {
+		t.Fatalf("history: %+v", history)
+	}
+
+	if err := e.Pause(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(30 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.PositionMS < 900 || status.Current.PositionMS > 1100 {
+		t.Fatalf("pause did not freeze position: %+v", status.Current)
+	}
+
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Stop(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "" {
+		t.Fatalf("stop left current track: %+v", status.Current)
+	}
+	if len(status.Queue) != 2 {
+		t.Fatalf("stop queue = %+v", status.Queue)
+	}
+
+	var playing int
+	var trackID *string
+	if err := st.DB.QueryRowContext(ctx, `SELECT playing, track_id FROM playhead WHERE id = 1`).Scan(&playing, &trackID); err != nil {
+		t.Fatal(err)
+	}
+	if playing != 0 || trackID != nil {
+		t.Fatalf("playhead not cleared: playing=%d track=%v", playing, trackID)
+	}
+}
+
+func TestCacheReadinessAndHLS(t *testing.T) {
+	ctx := context.Background()
+	e, _, _, clock := setupEngine(t, "deferred", 60)
+	if _, err := e.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.HLS(ctx, "cache"); !errors.Is(err, ErrCacheNotReady) {
+		t.Fatalf("cache HLS before ready: %v", err)
+	}
+	live, err := e.HLS(ctx, "live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(live, "#EXT-X-MAP") || !strings.Contains(live, "/api/segment/a/seg_00000.m4s") {
+		t.Fatalf("unexpected live manifest:\n%s", live)
+	}
+
+	*clock = clock.Add(61 * time.Second)
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !status.Cache.Ready || status.Cache.Prefetch == nil {
+		t.Fatalf("cache not ready: %+v", status.Cache)
+	}
+	cache, err := e.HLS(ctx, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cache, "#EXT-X-MAP") || strings.Contains(cache, "#EXT-X-ENDLIST") {
+		t.Fatalf("unexpected cache manifest:\n%s", cache)
+	}
+	if strings.Count(cache, "#EXTINF") <= strings.Count(live, "#EXTINF") {
+		t.Fatalf("cache manifest should be longer than live")
+	}
+}
+
+func TestImmediateCache(t *testing.T) {
+	ctx := context.Background()
+	e, _, _, _ := setupEngine(t, "immediate", 60)
+	if _, err := e.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID == "" || !status.Cache.Ready {
+		t.Fatalf("immediate cache not ready: %+v", status)
+	}
+	history, err := e.History(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 0 {
+		t.Fatalf("skipping tracks should not write history: %+v", history)
+	}
+}
