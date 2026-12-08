@@ -156,8 +156,14 @@
         displayOrder: 'stacked',
         language: DEFAULT_LANG,
         motion: true,
+        showAdmin: true,
+        idleWakePx: 500,
         sidebarWidth: 224,
-        dock: { alwaysActive: false, bgAlpha: 0.72, overallAlpha: 1 },
+        dock: {
+          alwaysActive: false,
+          active: { bgAlpha: 0.72, alpha: 1, scale: 1 },
+          hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 }
+        },
         aboutMarkdown: DEFAULT_ABOUT,
         storages: [
           { id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }
@@ -215,6 +221,12 @@
     return out;
   }
 
+  function clampNum(value, min, max, fallback) {
+    var n = Number(value);
+    if (!isFinite(n)) n = fallback;
+    return Math.min(max, Math.max(min, n));
+  }
+
   function storageDefaults(id, name, type, builtin) {
     return {
       id: id,
@@ -268,7 +280,30 @@
       if (!s || s.version !== 1) return null;
       var base = seed();
       var settings = merge(base.settings, s.settings);
-      settings.dock = merge(base.settings.dock, s.settings && s.settings.dock);
+      var savedDock = (s.settings && s.settings.dock) || {};
+      settings.dock = {
+        alwaysActive: savedDock.alwaysActive === true,
+        active: merge(base.settings.dock.active, savedDock.active),
+        hidden: merge(base.settings.dock.hidden, savedDock.hidden)
+      };
+      if (!savedDock.active) {
+        if (savedDock.bgAlpha != null) settings.dock.active.bgAlpha = savedDock.bgAlpha;
+        if (savedDock.overallAlpha != null) settings.dock.active.alpha = savedDock.overallAlpha;
+      }
+      settings.dock.active.bgAlpha = clampNum(settings.dock.active.bgAlpha, 0.1, 0.95, 0.72);
+      settings.dock.active.alpha = clampNum(settings.dock.active.alpha, 0.1, 1, 1);
+      settings.dock.active.scale = clampNum(settings.dock.active.scale, 0.7, 1.1, 1);
+      settings.dock.hidden.bgAlpha = clampNum(settings.dock.hidden.bgAlpha, 0.1, 0.95, 0.34);
+      settings.dock.hidden.alpha = clampNum(settings.dock.hidden.alpha, 0.1, 1, 0.55);
+      settings.dock.hidden.scale = clampNum(settings.dock.hidden.scale, 0.6, 1, 0.88);
+      settings.dock.hidden.offsetY = clampNum(settings.dock.hidden.offsetY, 8, 24, 12);
+      delete settings.dock.bgAlpha;
+      delete settings.dock.overallAlpha;
+      settings.showAdmin = settings.showAdmin !== false;
+      settings.idleWakePx = clampNum(settings.idleWakePx, 100, 2000, 500);
+      if (typeof settings.aboutMarkdown === 'string' && settings.aboutMarkdown.indexOf('底部图标依次是播放历史、播放设置、页面信息、管理入口。') >= 0) {
+        settings.aboutMarkdown = DEFAULT_ABOUT;
+      }
       settings.appearance = merge(base.settings.appearance, s.settings && s.settings.appearance);
       settings.appearance.font = merge(base.settings.appearance.font, s.settings && s.settings.appearance && s.settings.appearance.font);
       settings.appearance.dark = merge(base.settings.appearance.dark, s.settings && s.settings.appearance && s.settings.appearance.dark);
@@ -387,6 +422,52 @@
     if (state.settings.cacheMode === 'immediate') return true;
     return !!state.cacheReadyAt && Date.now() >= state.cacheReadyAt;
   }
+  function fmtDur2(sec) {
+    sec = Math.max(0, Math.round(Number(sec) || 0));
+    var m = Math.floor(sec / 60);
+    var s = sec % 60;
+    return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
+  function prefetchBoundary() {
+    if (!state.current.trackId || state.playMode !== 'cache' || !cacheIsReady()) return null;
+    var current = entryMeta(state.current);
+    if (!current || !current.track) return null;
+    var items = [{ meta: current, queueNo: 0 }];
+    (state.queue || []).forEach(function (entry, i) {
+      var meta = entryMeta(entry);
+      if (meta && meta.track) items.push({ meta: meta, queueNo: i + 1 });
+    });
+    var remain = elapsedSec() + cacheTotalSec();
+    var idx = 0;
+    var offset = elapsedSec();
+    var wraps = 0;
+    var guard = 0;
+    while (guard < 500) {
+      guard += 1;
+      var duration = Math.max(1, Number(items[idx].meta.track.duration) || 1);
+      var left = duration - offset;
+      if (remain <= left) {
+        return { queueNo: items[idx].queueNo, offset: Math.min(duration, offset + remain), wraps: wraps, inCurrent: idx === 0 };
+      }
+      remain -= left;
+      idx += 1;
+      offset = 0;
+      if (idx >= items.length) {
+        idx = 0;
+        wraps += 1;
+      }
+    }
+    return null;
+  }
+  function queueCacheText() {
+    var boundary = prefetchBoundary();
+    if (!boundary) return cacheHint();
+    var text = boundary.inCurrent
+      ? tr('queue.m046', { time: fmtDur2(boundary.offset) })
+      : tr('queue.m047', { n: boundary.queueNo, time: fmtDur2(boundary.offset) });
+    if (boundary.wraps > 0) text += tr('queue.m048');
+    return text;
+  }
   function entryMeta(e) {
     if (!e || !e.trackId) return null;
     var t = trackById(e.trackId);
@@ -396,9 +477,9 @@
   function currentMeta() { return entryMeta(state.current); }
 
   var LISTENERS = [
-    { device: 'Chrome / macOS', ip: '192.168.1.24', mode: tr('misc.m013'), since: '12 ' + tr('misc.m014') },
-    { device: 'Safari / iPhone', ip: '192.168.1.31', mode: tr('misc.m015'), since: '6 ' + tr('misc.m016') },
-    { device: 'Firefox / Linux', ip: '192.168.1.8', mode: tr('misc.m017'), since: '2 ' + tr('misc.m018') }
+    { device: 'Chrome / macOS', ip: '192.168.1.24', mode: tr('misc.m013'), joinedAt: Date.now() - 12 * 60000 },
+    { device: 'Safari / iPhone', ip: '192.168.1.31', mode: tr('misc.m015'), joinedAt: Date.now() - 6 * 60000 },
+    { device: 'Firefox / Linux', ip: '192.168.1.8', mode: tr('misc.m017'), joinedAt: Date.now() - 2 * 60000 }
   ];
 
   var ui = {
@@ -421,8 +502,14 @@
     fontStatus: '',
     fontToken: 0,
     dockActive: false,
+    dockEditState: 'active',
     idleHidden: false,
     idleTimer: null,
+    wakeTravel: 0,
+    lastPointerX: null,
+    lastPointerY: null,
+    suppressClick: false,
+    suppressTimer: null,
     modalToken: 0,
     envChecking: false,
     storageEditId: null,
@@ -491,8 +578,14 @@
 
   function applyDockVars() {
     var d = state.settings.dock;
-    document.documentElement.style.setProperty('--dock-bg-active', 'rgba(10,12,18,' + d.bgAlpha + ')');
-    document.documentElement.style.setProperty('--dock-alpha', String(d.overallAlpha));
+    var root = document.documentElement.style;
+    root.setProperty('--dock-active-bg', 'rgba(10,12,18,' + d.active.bgAlpha + ')');
+    root.setProperty('--dock-active-alpha', String(d.active.alpha));
+    root.setProperty('--dock-active-scale', String(d.active.scale));
+    root.setProperty('--dock-hidden-bg', 'rgba(10,12,18,' + d.hidden.bgAlpha + ')');
+    root.setProperty('--dock-hidden-alpha', String(d.hidden.alpha));
+    root.setProperty('--dock-hidden-scale', String(d.hidden.scale));
+    root.setProperty('--dock-hidden-offset', d.hidden.offsetY + 'px');
   }
 
   function fontFormat(url) {
@@ -830,6 +923,7 @@
   function renderPlay() {
     var playing = !!(state.current.playing && state.current.trackId);
     var dock = state.settings.dock;
+    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="#/admin" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
     $('#app').innerHTML =
       '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
       '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
@@ -838,12 +932,12 @@
       '<main class="play-center">' +
       '<button class="play-btn' + (playing ? ' stop' : '') + '" data-action="toggle-play" aria-label="' + (playing ? tr('play.m005') : tr('play.m006')) + '">' + icon(playing ? 'pause' : 'play') + '</button>' +
       '</main>' +
-      '<div class="dock-wrap' + (dock.alwaysActive ? ' always' : '') + '" data-dock style="--dock-bg-active:rgba(10,12,18,' + dock.bgAlpha + ');--dock-alpha:' + dock.overallAlpha + '">' +
+      '<div class="dock-wrap' + (dock.alwaysActive ? ' always' : '') + '" data-dock>' +
       '<nav class="play-dock" aria-label="' + tr('play.m007') + '">' +
       '<button class="dock-btn" data-action="open-history" aria-label="' + tr('play.m008') + '" title="' + tr('play.m009') + '">' + icon('history') + '</button>' +
       '<button class="dock-btn" data-action="open-listen-settings" aria-label="' + tr('play.m010') + '" title="' + tr('play.m011') + '">' + icon('settings') + '</button>' +
       '<button class="dock-btn" data-action="open-about" aria-label="' + tr('play.m012') + '" title="' + tr('play.m013') + '">' + icon('help') + '</button>' +
-      '<a class="dock-btn" href="#/admin" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' +
+      adminDock +
       '</nav></div>' +
       '</div>';
     bindDock();
@@ -873,31 +967,96 @@
     }
   }
 
+  function idleThreshold() {
+    return clampNum(state.settings.idleWakePx, 100, 2000, 500);
+  }
+
+  function resetWakeTravel() {
+    ui.wakeTravel = 0;
+    ui.lastPointerX = null;
+    ui.lastPointerY = null;
+  }
+
+  function armIdleTimer() {
+    clearTimeout(ui.idleTimer);
+    if (routeName() !== 'play') return;
+    ui.idleTimer = setTimeout(function () {
+      if (routeName() !== 'play') return;
+      ui.idleHidden = true;
+      resetWakeTravel();
+      var p = $('.play');
+      if (p) p.classList.add('idle');
+    }, IDLE_MS);
+  }
+
   function wakePlay() {
     ui.idleHidden = false;
     var play = $('.play');
     if (play) play.classList.remove('idle');
-    clearTimeout(ui.idleTimer);
-    if (routeName() === 'play') {
-      ui.idleTimer = setTimeout(function () {
-        if (routeName() !== 'play') return;
-        ui.idleHidden = true;
-        var p = $('.play');
-        if (p) p.classList.add('idle');
-      }, IDLE_MS);
+    resetWakeTravel();
+    armIdleTimer();
+  }
+
+  function suppressNextClick() {
+    ui.suppressClick = true;
+    clearTimeout(ui.suppressTimer);
+    ui.suppressTimer = setTimeout(function () { ui.suppressClick = false; }, 900);
+  }
+
+  function onIdlePointerDown() {
+    if (ui.idleHidden) suppressNextClick();
+    wakePlay();
+  }
+
+  function onIdlePointerMove(e) {
+    if (routeName() !== 'play') return;
+    if (!ui.idleHidden) {
+      resetWakeTravel();
+      armIdleTimer();
+      return;
     }
+    if (ui.lastPointerX == null || ui.lastPointerY == null) {
+      ui.lastPointerX = e.clientX;
+      ui.lastPointerY = e.clientY;
+      return;
+    }
+    var dx = e.clientX - ui.lastPointerX;
+    var dy = e.clientY - ui.lastPointerY;
+    ui.lastPointerX = e.clientX;
+    ui.lastPointerY = e.clientY;
+    ui.wakeTravel += Math.sqrt(dx * dx + dy * dy);
+    if (ui.wakeTravel >= idleThreshold()) wakePlay();
+  }
+
+  function onIdleKeyDown(e) {
+    if (ui.idleHidden) {
+      var target = e.target;
+      if (target && target.closest && target.closest('button,a,input,select,textarea,[data-action]')) {
+        e.preventDefault();
+        if (target.blur) target.blur();
+      }
+    }
+    wakePlay();
   }
 
   function bindPlayIdle() {
-    ['pointerdown', 'pointermove', 'keydown', 'touchstart', 'wheel'].forEach(function (ev) {
-      document.addEventListener(ev, wakePlay, { passive: true });
-    });
+    document.addEventListener('pointerdown', onIdlePointerDown, { passive: true });
+    document.addEventListener('pointermove', onIdlePointerMove, { passive: true });
+    document.addEventListener('keydown', onIdleKeyDown, { passive: false });
+    document.addEventListener('touchstart', onIdlePointerDown, { passive: true });
+    document.addEventListener('click', function (e) {
+      if (!ui.suppressClick) return;
+      ui.suppressClick = false;
+      clearTimeout(ui.suppressTimer);
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
     wakePlay();
   }
 
   function globeInfo() {
     var names = LISTENERS.map(function (l) { return l.device; }).join('，');
-    toast(tr('play.m016') + ' ' + LISTENERS.length + ' ' + tr('play.m017') + names);
+    toast(tr('play.m016') + ' ' + LISTENERS.length + ' ' + tr('play.m017') + names + '。');
   }
 
   function togglePlay() {
@@ -1222,7 +1381,7 @@
       '<button class="btn-icon menu-btn" data-action="toggle-drawer" aria-label="' + tr('admin.m009') + '">' + icon('menu') + '</button>' +
       '<span class="brand-label">' + esc(state.brand) + '</span>' +
       '<div class="topbar-right">' +
-      '<span class="online"><i></i>' + LISTENERS.length + ' ' + tr('admin.m010') + '</span>' +
+      '<span class="online">' + LISTENERS.length + ' ' + tr('admin.m010') + '</span>' +
       '<a class="btn btn-ghost btn-sm" href="#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
       '<button class="btn btn-ghost btn-sm" data-action="logout">' + icon('logout') + '<span class="lbl">' + tr('admin.m012') + '</span></button>' +
       '</div></header>' +
@@ -1317,8 +1476,8 @@
         '<button class="btn btn-sm btn-primary" data-action="queue-play-toggle">' + icon(playing ? 'pause' : 'play') + (playing ? tr('queue.m019') : tr('queue.m020')) + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="queue-stop">' + icon('stop') + tr('queue.m021') + '</button></div>' +
         '<div><div class="progress"><i data-live-progress style="width:' + pct + '%"></i></div><div class="progress-meta"><span data-live-cur>' + fmtDur(elapsed) + '</span><span>' + fmtDur(currentDuration()) + '</span></div></div>' +
-        '<p class="hint" style="color:var(--dim);font-size:12px">' + tr('queue.m022') + ' 30 ' + tr('queue.m023') + ' <span data-cache-live>' + esc(cacheHint()) + '</span></p>'
-        : '<div class="empty" style="padding:18px"><strong>' + tr('queue.m024') + '</strong>' + tr('queue.m025') + '<div style="margin-top:12px"><button class="btn btn-primary" data-action="queue-play-toggle">' + icon('play') + tr('queue.m026') + '</button></div><p class="hint" data-cache-live>' + esc(cacheHint()) + '</p></div>') +
+        '<p class="hint" style="color:var(--dim);font-size:12px">' + tr('queue.m022') + ' 30 ' + tr('queue.m023') + ' <span data-cache-live>' + esc(queueCacheText()) + '</span></p>'
+        : '<div class="empty" style="padding:18px"><strong>' + tr('queue.m024') + '</strong>' + tr('queue.m025') + '<div style="margin-top:12px"><button class="btn btn-primary" data-action="queue-play-toggle">' + icon('play') + tr('queue.m026') + '</button></div><p class="hint" data-cache-live>' + esc(queueCacheText()) + '</p></div>') +
       '</div>' +
       '<div class="card" style="overflow:hidden">' +
       '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('queue.m027') + '</div><button class="btn btn-sm btn-ghost" data-action="queue-add">' + icon('list') + tr('queue.m028') + '</button></div>' +
@@ -1416,7 +1575,7 @@
       if (it.showAlbum) lines.push('<span class="line">' + esc(it.aliasAlbum || t.album) + '</span>');
       if (!lines.length) lines.push('<b>' + esc(t.title) + '</b>');
       return '<div class="pl-row" draggable="true" data-idx="' + idx + '">' +
-        '<span class="grip" title="' + tr('playlists.m001') + '">' + icon('more') + '</span>' +
+        '<span class="grip" title="' + tr('playlists.m001') + '">' + (idx + 1) + '</span>' +
         '<div class="info">' + lines.join('') + '</div>' +
         '<div class="ops">' +
         '<button class="btn-icon" data-action="pl-up" data-idx="' + idx + '" title="' + tr('playlists.m002') + '">' + icon('up') + '</button>' +
@@ -2002,6 +2161,54 @@
       '</div>';
   }
 
+  function dockPreviewHTML() {
+    var d = state.settings.dock;
+    var buttons = '<span class="dock-btn">' + icon('history') + '</span><span class="dock-btn">' + icon('settings') + '</span><span class="dock-btn">' + icon('help') + '</span>' + (state.settings.showAdmin ? '<span class="dock-btn">' + icon('user') + '</span>' : '');
+    function scene(name, label) {
+      var v = d[name];
+      var offset = name === 'hidden' ? d.hidden.offsetY : 0;
+      return '<div class="dp-scene dp-scene-' + name + (ui.dockEditState === name ? ' selected' : '') + '" data-dp-scene="' + name + '" style="--dp-bg:rgba(10,12,18,' + v.bgAlpha + ');--dp-alpha:' + v.alpha + ';--dp-scale:' + v.scale + ';--dp-offset:' + offset + 'px">' +
+        '<span class="dp-tag">' + label + '</span>' +
+        '<div class="dp-label">' + esc(state.brand) + '</div>' +
+        '<div class="dp-play">' + icon('play') + '</div>' +
+        '<div class="dp-dock"><div class="play-dock">' +
+        buttons +
+        '</div></div></div>';
+    }
+    return '<div class="dock-preview" data-dock-preview>' +
+      scene('active', tr('settings.m184')) +
+      scene('hidden', tr('settings.m185')) +
+      '</div>';
+  }
+
+  function syncDockPreview() {
+    var d = state.settings.dock;
+    $$('[data-dp-scene]').forEach(function (el) {
+      var v = d[el.getAttribute('data-dp-scene')];
+      if (!v) return;
+      el.style.setProperty('--dp-bg', 'rgba(10,12,18,' + v.bgAlpha + ')');
+      el.style.setProperty('--dp-alpha', String(v.alpha));
+      el.style.setProperty('--dp-scale', String(v.scale));
+      el.style.setProperty('--dp-offset', (el.getAttribute('data-dp-scene') === 'hidden' ? v.offsetY : 0) + 'px');
+    });
+  }
+
+  function dockStateFieldsInner(name) {
+    var active = name === 'active';
+    var v = state.settings.dock[name];
+    var prefix = 's-dock-' + name + '-';
+    var bgLabel = active ? tr('settings.m060') : tr('settings.m171');
+    var alphaLabel = active ? tr('settings.m061') : tr('settings.m172');
+    var scaleLabel = active ? tr('settings.m170') : tr('settings.m173');
+    return '<div class="field"><label for="' + prefix + 'bg">' + bgLabel + '</label><div class="range-row"><input id="' + prefix + 'bg" type="range" min="0.1" max="0.95" step="0.01" value="' + v.bgAlpha + '" data-setting="dock.' + name + '.bgAlpha"><span class="range-val" id="' + prefix + 'bg-val">' + Math.round(v.bgAlpha * 100) + '%</span></div></div>' +
+      '<div class="field"><label for="' + prefix + 'alpha">' + alphaLabel + '</label><div class="range-row"><input id="' + prefix + 'alpha" type="range" min="0.1" max="1" step="0.01" value="' + v.alpha + '" data-setting="dock.' + name + '.alpha"><span class="range-val" id="' + prefix + 'alpha-val">' + Math.round(v.alpha * 100) + '%</span></div></div>' +
+      '<div class="field"><label for="' + prefix + 'scale">' + scaleLabel + '</label><div class="range-row"><input id="' + prefix + 'scale" type="range" min="' + (active ? '0.7' : '0.6') + '" max="' + (active ? '1.1' : '1') + '" step="0.01" value="' + v.scale + '" data-setting="dock.' + name + '.scale"><span class="range-val" id="' + prefix + 'scale-val">' + Math.round(v.scale * 100) + '%</span></div>' + (active ? '' : '<p class="hint">' + tr('settings.m174') + '</p>') + '</div>';
+  }
+
+  function dockStateFieldsHTML(name) {
+    return '<div id="dock-state-fields">' + dockStateFieldsInner(name) + '</div>';
+  }
+
   function appearanceSection() {
     var ap = state.settings.appearance;
     var f = ap.font;
@@ -2015,7 +2222,7 @@
         '<div class="field"><label for="font-file">' + tr('settings.m016') + '</label><input class="input" id="font-file" type="file" accept=".woff2,.woff,.ttf,.otf"></div>' +
         '<div class="field"><label for="font-family-local">' + tr('settings.m017') + '</label><input class="input" id="font-family-local" value="' + esc(f.family) + '"></div>' +
         '</div>' +
-        '<p class="hint">' + (f.fileName ? tr('settings.m018') + ' ' + esc(f.fileName) : tr('settings.m019') + ' woff2、woff、ttf、otf，' + tr('settings.m020') + ' 5MB ' + tr('settings.m021')) + '</p>';
+        '<p class="hint">' + (f.fileName ? tr('settings.m018') + esc(f.fileName) : tr('settings.m019') + ' woff2、woff、ttf、otf，' + tr('settings.m020') + ' 5MB' + tr('settings.m021')) + '</p>';
     } else {
       fontControls =
         '<div class="set-inline">' +
@@ -2059,20 +2266,19 @@
       '<div class="set-actions"><span id="font-status" class="font-status"></span><span class="grow"></span><button class="btn btn-sm" data-action="reset-font">' + tr('settings.m054') + '</button><button class="btn btn-sm btn-primary" data-action="apply-font">' + tr('settings.m055') + '</button></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('layers') + tr('settings.m056') + '</h3>' +
-      '<div class="dock-preview" data-dock-preview>' +
-      '<div class="dp-label">' + esc(state.brand) + '</div>' +
-      '<div class="dp-play">' + icon('play') + '</div>' +
-      '<div class="dp-dock"><div class="play-dock">' +
-      '<span class="dock-btn">' + icon('history') + '</span>' +
-      '<span class="dock-btn">' + icon('settings') + '</span>' +
-      '<span class="dock-btn">' + icon('help') + '</span>' +
-      '<span class="dock-btn">' + icon('user') + '</span>' +
-      '</div></div>' +
-      '</div>' +
+      dockPreviewHTML() +
       '<p class="hint">' + tr('settings.m057') + '</p>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m058') + '</b><span>' + tr('settings.m059') + '</span></div><label class="switch"><input type="checkbox" data-setting="dock.alwaysActive"' + (state.settings.dock.alwaysActive ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="field"><label for="s-dock-bg">' + tr('settings.m060') + '</label><div class="range-row"><input id="s-dock-bg" type="range" min="0.2" max="0.95" step="0.01" value="' + state.settings.dock.bgAlpha + '" data-setting="dock.bgAlpha"><span class="range-val" id="s-dock-bg-val">' + Math.round(state.settings.dock.bgAlpha * 100) + '%</span></div></div>' +
-      '<div class="field"><label for="s-dock-alpha">' + tr('settings.m061') + '</label><div class="range-row"><input id="s-dock-alpha" type="range" min="0.3" max="1" step="0.01" value="' + state.settings.dock.overallAlpha + '" data-setting="dock.overallAlpha"><span class="range-val" id="s-dock-alpha-val">' + Math.round(state.settings.dock.overallAlpha * 100) + '%</span></div></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m178') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="seg dock-state-seg">' +
+      '<button class="seg-btn' + (ui.dockEditState === 'active' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="active">' + tr('settings.m184') + '</button>' +
+      '<button class="seg-btn' + (ui.dockEditState === 'hidden' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="hidden">' + tr('settings.m185') + '</button>' +
+      '</div>' +
+      '<p class="hint">' + tr('settings.m187') + '</p>' +
+      dockStateFieldsHTML(ui.dockEditState) +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m186') + '</h3>' +
+      '<div class="field"><label for="s-idle-wake">' + tr('settings.m175') + '</label><div class="range-row"><input id="s-idle-wake" type="range" min="100" max="2000" step="50" value="' + state.settings.idleWakePx + '" data-setting="idleWakePx"><span class="range-val" id="s-idle-wake-val">' + state.settings.idleWakePx + ' px</span></div><span class="hint">' + tr('settings.m176') + '</span></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m062') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m063') + '</b><span>' + tr('settings.m064') + '</span></div><label class="switch"><input type="checkbox" data-setting="motion"' + (state.settings.motion !== false ? ' checked' : '') + '><span class="track"></span></label></div>' +
@@ -2243,16 +2449,35 @@
     });
   }
 
+  function sortedListeners() {
+    return LISTENERS.slice().sort(function (a, b) {
+      return (Number(a.joinedAt) || 0) - (Number(b.joinedAt) || 0);
+    });
+  }
+
+  function listenerRow(l, index) {
+    return '<div class="listener"><span class="rank">' + (index + 1) + '</span><span class="who"><b>' + esc(l.device) + '</b><span>' + esc(l.ip) + ' / ' + esc(l.mode) + ' / ' + tr('settings.m183') + ' ' + fmtClock(l.joinedAt) + '</span></span><button class="btn btn-sm btn-ghost" data-action="listener-kick">' + tr('settings.m143') + '</button></div>';
+  }
+
+  function openListenersModal() {
+    var rows = sortedListeners().map(listenerRow).join('');
+    openModal(modalHead(tr('settings.m181'), tr('settings.m182')) +
+      '<div class="modal-body"><div class="listener-list">' + rows + '</div></div>');
+  }
+
   function accountSection() {
+    var listeners = sortedListeners();
+    var visible = listeners.slice(0, 5);
     return '<div class="card settings-section">' +
       '<div class="set-block"><h3>' + icon('user') + tr('settings.m136') + '</h3>' +
       '<div class="set-inline"><div class="field"><label for="s-user">' + tr('settings.m137') + '</label><input class="input" id="s-user" value="' + esc(state.admin.username) + '"></div><div class="field"><label for="s-pass">' + tr('settings.m138') + '</label><input class="input" id="s-pass" type="password" placeholder="' + tr('settings.m139') + '"></div></div>' +
       '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + LISTENERS.length + '</span></h3>' +
-      LISTENERS.map(function (l) {
-        return '<div class="listener"><span class="dot"></span><span class="who"><b>' + esc(l.device) + '</b><span>' + esc(l.ip) + ' / ' + esc(l.mode) + ' / ' + esc(l.since) + '</span></span><button class="btn btn-sm btn-ghost" data-action="listener-kick">' + tr('settings.m143') + '</button></div>';
-      }).join('') +
+      visible.map(listenerRow).join('') +
+      (LISTENERS.length > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
+      '<p class="desc">' + tr('settings.m182') + '</p>' +
       '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m146') + '</h3>' +
@@ -2278,7 +2503,7 @@
       '<div class="set-actions"><a class="btn btn-sm btn-primary" href="' + REPO_URL + '" target="_blank" rel="noopener">' + icon('external') + tr('settings.m162') + '</a><button class="btn btn-sm" data-action="copy-repo">' + tr('settings.m163') + '</button><a class="btn btn-sm btn-ghost" href="' + REPO_URL + '/issues" target="_blank" rel="noopener">' + tr('settings.m164') + '</a></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('server') + tr('settings.m165') + '</h3>' +
-      '<div class="tech-chips"><span>Go</span><span>net/http</span><span>SQLite</span><span>ffmpeg 7.0+</span><span>hls.js</span><span>SortableJS</span><span>MiSans VF</span></div>' +
+      '<div class="tech-chips"><span>Go</span><span>net/http</span><span>SQLite</span><span>ffmpeg 7.0+</span><span>hls.js</span><span>SortableJS</span></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('help') + tr('settings.m166') + '</h3>' +
       '<div class="ref-list">' + refs.map(function (r) {
@@ -2332,10 +2557,10 @@
   /* ---------- 时钟 ---------- */
 
   function updateCacheIndicators() {
-    var hint = cacheHint();
-    $$('[data-cache-live]').forEach(function (el) { el.textContent = hint; });
+    var queueText = queueCacheText();
+    $$('[data-cache-live]').forEach(function (el) { el.textContent = queueText; });
     var status = $('#cache-status');
-    if (status) status.textContent = hint;
+    if (status) status.textContent = cacheHint();
     var btn = $('#cache-mode-btn');
     if (btn) btn.disabled = !cacheIsReady();
   }
@@ -2433,6 +2658,17 @@
       case 'set-settings-tab':
         ui.settingsTab = el.getAttribute('data-tab');
         render();
+        break;
+      case 'dock-state-edit':
+        ui.dockEditState = el.getAttribute('data-mode') === 'hidden' ? 'hidden' : 'active';
+        $$('[data-action="dock-state-edit"]').forEach(function (btn) {
+          btn.classList.toggle('active', btn.getAttribute('data-mode') === ui.dockEditState);
+        });
+        $$('[data-dp-scene]').forEach(function (scene) {
+          scene.classList.toggle('selected', scene.getAttribute('data-dp-scene') === ui.dockEditState);
+        });
+        var dockFields = $('#dock-state-fields');
+        if (dockFields) dockFields.innerHTML = dockStateFieldsInner(ui.dockEditState);
         break;
       case 'appearance-mode':
         state.settings.appearance.mode = el.getAttribute('data-mode');
@@ -2551,6 +2787,7 @@
       case 'import-upload': importUpload(); break;
 
       case 'listener-kick': toast(tr('events.m023')); break;
+      case 'listeners-more': openListenersModal(); break;
       case 'admin-save': saveAdminAccount(); break;
       case 'reset-demo': resetDemo(); break;
       case 'pick-pl-ok': pickPlaylistOk(); break;
@@ -2627,11 +2864,16 @@
         applyAppearance();
         return;
       }
+      if (key === 'showAdmin') { render(); return; }
+      if (key === 'idleWakePx') return;
       if (key.indexOf('appearance.') === 0) {
         applyAppearance();
         if (key.indexOf('.accent') > 0) render();
       }
-      else if (key.indexOf('dock.') === 0) applyDockVars();
+      else if (key.indexOf('dock.') === 0) {
+        applyDockVars();
+        syncDockPreview();
+      }
       if (key === 'appearance.mode') { applyAppearance(); render(); }
       return;
     }
@@ -2648,18 +2890,23 @@
       return;
     }
     if (t.id === 's-cache') { var v1 = $('#s-cache-val'); if (v1) v1.textContent = t.value + ' ' + tr('events.m029'); }
-    if (t.id === 's-dock-bg') {
-      var v2 = $('#s-dock-bg-val'); if (v2) v2.textContent = Math.round(Number(t.value) * 100) + '%';
-      var dp1 = $('[data-dock-preview]'); if (dp1) dp1.style.setProperty('--dock-bg-active', 'rgba(10,12,18,' + t.value + ')');
+    if (t.id && t.id.indexOf('s-dock-') === 0) {
+      settingsPathSet(t.getAttribute('data-setting'), Number(t.value));
+      var v2 = $('#' + t.id + '-val');
+      if (v2) v2.textContent = Math.round(Number(t.value) * 100) + '%';
+      syncDockPreview();
     }
-    if (t.id === 's-dock-alpha') {
-      var v3 = $('#s-dock-alpha-val'); if (v3) v3.textContent = Math.round(Number(t.value) * 100) + '%';
-      var dp2 = $('[data-dock-preview]'); if (dp2) dp2.style.setProperty('--dock-alpha', t.value);
+    if (t.id === 's-idle-wake') {
+      settingsPathSet('idleWakePx', Number(t.value));
+      var v3 = $('#s-idle-wake-val');
+      if (v3) v3.textContent = t.value + ' px';
     }
   });
 
   document.addEventListener('keydown', function (e) {
-    if (e.key === 'Escape') closeModal();
+    if (e.key !== 'Escape') return;
+    if (ui.idleHidden) { wakePlay(); return; }
+    closeModal();
   });
 
   window.addEventListener('hashchange', function () {
@@ -2697,6 +2944,12 @@
       ui.search = '';
       ui.playlistId = state.playlists[0].id;
       ui.settingsTab = 'appearance';
+      ui.dockEditState = 'active';
+      clearTimeout(ui.idleTimer);
+      clearTimeout(ui.suppressTimer);
+      ui.idleHidden = false;
+      ui.suppressClick = false;
+      resetWakeTravel();
       applyAppearance();
       toast(tr('events.m036'));
       navigate('#/play');
@@ -2758,24 +3011,42 @@
     toast(tr('fontbg.m010'));
   }
 
+  function normalizeAdminPath() {
+    if (!/\/admin\/?$/.test(location.pathname)) return;
+    if (location.hash) return;
+    try { history.replaceState(null, '', location.pathname + '#/admin'); } catch (e) { location.hash = '#/admin'; }
+  }
+
   /* ---------- 启动 ---------- */
 
+  normalizeAdminPath();
   applyAppearance();
   try {
     var qp = new URLSearchParams(location.search);
-    if (qp.get('demo') === 'admin') {
+    var demo = qp.get('demo');
+    if (demo === 'admin') {
       state.admin.setup = true;
       state.loggedIn = true;
       save();
     }
-    if (qp.get('demo') === 'playing' && state.queue.length) {
+    if ((demo === 'playing' || demo === 'cache') && state.queue.length) {
       var first = state.queue.shift();
       state.current = { playing: true, startedAt: Date.now(), trackId: first.trackId, title: first.title || '', artist: first.artist || '', album: first.album || '', offsetSec: 0 };
       state.streamStartedAt = Date.now();
       state.cacheReadyAt = Date.now();
+      if (demo === 'cache') state.playMode = 'cache';
       save();
     }
+    if (demo === 'listeners') {
+      var joinNow = Date.now();
+      LISTENERS.push(
+        { device: 'Edge / Windows', ip: '192.168.1.42', mode: tr('misc.m013'), joinedAt: joinNow - 28 * 60000 },
+        { device: 'Chrome / Android', ip: '192.168.1.57', mode: tr('misc.m015'), joinedAt: joinNow - 35 * 60000 },
+        { device: 'Safari / iPad', ip: '192.168.1.63', mode: tr('misc.m017'), joinedAt: joinNow - 52 * 60000 }
+      );
+    }
   } catch (e) { /* 忽略 */ }
+  save();
 
   if (!location.hash) {
     try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
