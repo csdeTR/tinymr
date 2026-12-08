@@ -3,6 +3,7 @@
 !/internal/catalog/
 !/internal/config/
 !/internal/remote/
+!/internal/settings/
 !/internal/store/
 !/internal/timeline/
 !/internal/transcode/

@@ -1,0 +1,129 @@
+package web
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
+
+func postJSON(t *testing.T, srv *Server, path string, body any, cookie *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-TMR-CSRF", "1")
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func getJSON(t *testing.T, srv *Server, path string, cookie *http.Cookie) *httptest.ResponseRecorder {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, path, nil)
+	if cookie != nil {
+		req.AddCookie(cookie)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	return rec
+}
+
+func TestSetupLoginAccountFlow(t *testing.T) {
+	srv := newTestServer(t)
+
+	noCSRF := httptest.NewRequest(http.MethodPost, "/api/admin/setup", bytes.NewReader([]byte(`{}`)))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, noCSRF)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("setup without CSRF status = %d", rec.Code)
+	}
+
+	rec = postJSON(t, srv, "/api/admin/setup", setupRequest{
+		Username: "admin",
+		Password: "tinyradio",
+		Brand:    "Test Radio",
+		Language: "zh-CN",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || cookies[0].Name != adminCookie {
+		t.Fatal("admin cookie missing")
+	}
+	cookie := cookies[0]
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteLaxMode {
+		t.Fatal("cookie attributes incorrect")
+	}
+
+	rec = postJSON(t, srv, "/api/admin/setup", setupRequest{Username: "other", Password: "anotherpass"}, nil)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("second setup status = %d", rec.Code)
+	}
+
+	rec = getJSON(t, srv, "/api/bootstrap", cookie)
+	var bootstrap struct {
+		Setup         bool           `json:"setup"`
+		Authenticated bool           `json:"authenticated"`
+		Username      string         `json:"username"`
+		Settings      map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &bootstrap); err != nil {
+		t.Fatal(err)
+	}
+	if !bootstrap.Setup || !bootstrap.Authenticated || bootstrap.Username != "admin" || bootstrap.Settings["brand"] != "Test Radio" {
+		t.Fatalf("unexpected bootstrap: %+v", bootstrap)
+	}
+
+	rec = postJSON(t, srv, "/api/admin/login", loginRequest{Username: "admin", Password: "wrongpass"}, nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("wrong login status = %d", rec.Code)
+	}
+
+	rec = postJSON(t, srv, "/api/admin/account", accountRequest{
+		CurrentPassword: "tinyradio",
+		Username:        "owner",
+		Password:        "newpassword",
+	}, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("account update status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	rec = postJSON(t, srv, "/api/admin/logout", map[string]bool{}, cookie)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("logout status = %d", rec.Code)
+	}
+
+	rec = postJSON(t, srv, "/api/admin/login", loginRequest{Username: "owner", Password: "newpassword"}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("login after change status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOriginMismatchRejected(t *testing.T) {
+	srv := newTestServer(t)
+	raw := []byte(`{"username":"admin","password":"tinyradio"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/setup", bytes.NewReader(raw))
+	req.Header.Set("X-TMR-CSRF", "1")
+	req.Header.Set("Origin", "https://evil.example")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d", rec.Code)
+	}
+}
+
+func TestParseToolVersion(t *testing.T) {
+	version, major, minor := parseToolVersion("ffmpeg version 7.1.5-0+deb13u1 Copyright (c) FFmpeg developers")
+	if version != "7.1.5" || major != 7 || minor != 1 {
+		t.Fatalf("got %s %d %d", version, major, minor)
+	}
+}

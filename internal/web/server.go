@@ -12,19 +12,29 @@ import (
 	"strings"
 	"time"
 
+	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/config"
 	"github.com/csdeTR/tinymr/internal/store"
 	webassets "github.com/csdeTR/tinymr/web"
 )
 
 type Server struct {
-	cfg     config.Config
-	store   *store.Store
-	handler http.Handler
+	cfg          config.Config
+	store        *store.Store
+	loginLimiter *auth.Limiter
+	setupLimiter *auth.Limiter
+	envLimiter   *auth.Limiter
+	handler      http.Handler
 }
 
 func New(cfg config.Config, st *store.Store) *Server {
-	s := &Server{cfg: cfg, store: st}
+	s := &Server{
+		cfg:          cfg,
+		store:        st,
+		loginLimiter: auth.NewLimiter(5, 5),
+		setupLimiter: auth.NewLimiter(3, 3),
+		envLimiter:   auth.NewLimiter(10, 10),
+	}
 	s.handler = s.securityHeaders(s.recoverer(http.HandlerFunc(s.route)))
 	return s
 }
@@ -37,12 +47,38 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/api/health":
 		s.handleHealth(w, r)
+	case r.URL.Path == "/api/bootstrap":
+		s.handleBootstrap(w, r)
+	case r.URL.Path == "/api/setup/env":
+		s.handleSetupEnv(w, r)
+	case strings.HasPrefix(r.URL.Path, "/api/admin"):
+		if !s.checkCSRF(w, r) {
+			return
+		}
+		s.handleAdmin(w, r)
 	case r.URL.Path == "/admin" || r.URL.Path == "/admin/":
 		s.serveIndex(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	default:
 		s.serveStatic(w, r)
+	}
+}
+
+func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
+	switch r.URL.Path {
+	case "/api/admin/setup":
+		s.handleSetup(w, r)
+	case "/api/admin/login":
+		s.handleLogin(w, r)
+	case "/api/admin/logout":
+		s.handleLogout(w, r)
+	case "/api/admin/session":
+		s.handleSession(w, r)
+	case "/api/admin/account":
+		s.handleAccount(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	}
 }
 
