@@ -1,0 +1,449 @@
+package web
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/transcode"
+)
+
+func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/admin/")
+	parts := strings.Split(strings.Trim(rest, "/"), "/")
+	if len(parts) == 0 || parts[0] == "" {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+	switch parts[0] {
+	case "dirs":
+		s.handleDirs(w, r, parts[1:])
+	case "tracks":
+		s.handleTracks(w, r, parts[1:])
+	case "playlists":
+		s.handlePlaylists(w, r, parts[1:])
+	case "import":
+		s.handleImport(w, r, parts[1:])
+	case "upload":
+		if len(parts) != 1 || r.Method != http.MethodPost {
+			methodNotAllowed(w)
+			return
+		}
+		s.handleUpload(w, r)
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+	}
+}
+
+func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []string) {
+	ctx := r.Context()
+	if len(parts) == 0 {
+		switch r.Method {
+		case http.MethodGet:
+			dirs, err := s.catalog.ListDirs(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"dirs": dirs})
+		case http.MethodPost:
+			var body struct {
+				Name     string `json:"name"`
+				ParentID *int64 `json:"parentId"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			if body.ParentID != nil && *body.ParentID == 0 {
+				body.ParentID = nil
+			}
+			dir, err := s.catalog.CreateDir(ctx, body.ParentID, body.Name)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"dir": dir})
+		default:
+			methodNotAllowed(w)
+		}
+		return
+	}
+
+	id, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "目录编号无效。")
+		return
+	}
+	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
+		count, err := s.transcode.RetranscodeDir(ctx, id)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": count})
+		return
+	}
+	if len(parts) != 1 {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPatch:
+		var body struct {
+			Name     string `json:"name"`
+			ParentID *int64 `json:"parentId"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if body.ParentID != nil && *body.ParentID == 0 {
+			body.ParentID = nil
+		}
+		dir, err := s.catalog.UpdateDir(ctx, id, body.Name, body.ParentID)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"dir": dir})
+	case http.MethodDelete:
+		if err := s.catalog.DeleteDir(ctx, id); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []string) {
+	ctx := r.Context()
+	if len(parts) == 0 {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		query := r.URL.Query()
+		var dirID *int64
+		if raw := query.Get("dir"); raw != "" {
+			id, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_dir", "目录编号无效。")
+				return
+			}
+			dirID = &id
+		}
+		limit, _ := strconv.Atoi(query.Get("limit"))
+		offset, _ := strconv.Atoi(query.Get("offset"))
+		tracks, total, err := s.catalog.Tracks(ctx, dirID, query.Get("q"), limit, offset)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		for i := range tracks {
+			tracks[i].Segments = nil
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"tracks": tracks, "total": total})
+		return
+	}
+
+	id := parts[0]
+	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
+		if err := s.transcode.Retranscode(ctx, id); err != nil {
+			switch {
+			case errors.Is(err, transcode.ErrOriginalUnavailable):
+				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保留原件，无法重新转码。")
+			case errors.Is(err, transcode.ErrTrackPlaying):
+				writeError(w, http.StatusConflict, "track_playing", "该音频正在播放，无法重新转码。")
+			case errors.Is(err, transcode.ErrAlreadyTranscoding):
+				writeError(w, http.StatusConflict, "already_transcoding", "该音频已在转码队列中。")
+			default:
+				s.dataError(w, err)
+			}
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if len(parts) != 1 {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		track, err := s.catalog.Track(ctx, id)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		track.Segments = nil
+		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+	case http.MethodPatch:
+		var body struct {
+			Title  string `json:"title"`
+			Artist string `json:"artist"`
+			Album  string `json:"album"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if err := s.catalog.UpdateTrackMeta(ctx, id, body.Title, body.Artist, body.Album); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		track, err := s.catalog.Track(ctx, id)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		track.Segments = nil
+		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+	case http.MethodDelete:
+		refs, err := s.catalog.Refs(ctx, id)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		if refs.Playing || len(refs.Queue) > 0 || len(refs.Playlists) > 0 {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":      map[string]string{"code": "track_in_use", "message": "该音频仍被引用，请先移除引用。"},
+				"references": refs,
+			})
+			return
+		}
+		if err := s.catalog.DeleteTrack(ctx, id); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (s *Server) handlePlaylists(w http.ResponseWriter, r *http.Request, parts []string) {
+	ctx := r.Context()
+	if len(parts) == 0 {
+		switch r.Method {
+		case http.MethodGet:
+			playlists, err := s.catalog.Playlists(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"playlists": playlists})
+		case http.MethodPost:
+			var body struct {
+				Name string `json:"name"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			playlist, err := s.catalog.CreatePlaylist(ctx, body.Name)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"playlist": playlist})
+		default:
+			methodNotAllowed(w)
+		}
+		return
+	}
+
+	playlistID, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "播放列表编号无效。")
+		return
+	}
+	if len(parts) == 1 {
+		switch r.Method {
+		case http.MethodGet:
+			playlist, items, err := s.catalog.Playlist(ctx, playlistID)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"playlist": playlist, "items": items})
+		case http.MethodPatch:
+			var body struct {
+				Name string `json:"name"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			if err := s.catalog.RenamePlaylist(ctx, playlistID, body.Name); err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		case http.MethodDelete:
+			if err := s.catalog.DeletePlaylist(ctx, playlistID); err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			methodNotAllowed(w)
+		}
+		return
+	}
+
+	if parts[1] != "items" {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+	if len(parts) == 2 {
+		switch r.Method {
+		case http.MethodGet:
+			items, err := s.catalog.PlaylistItems(ctx, playlistID)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		case http.MethodPost:
+			var body struct {
+				TrackIDs []string `json:"trackIds"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			added, skipped, err := s.catalog.AddPlaylistItems(ctx, playlistID, body.TrackIDs)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"added": added, "skipped": skipped})
+		case http.MethodPatch:
+			var body struct {
+				ItemIDs []int64 `json:"itemIds"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			if err := s.catalog.ReorderPlaylistItems(ctx, playlistID, body.ItemIDs); err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_order", "排序列表不完整。")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		default:
+			methodNotAllowed(w)
+		}
+		return
+	}
+	if len(parts) != 3 {
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+	itemID, err := strconv.ParseInt(parts[2], 10, 64)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_id", "条目编号无效。")
+		return
+	}
+	switch r.Method {
+	case http.MethodPatch:
+		var body struct {
+			AliasTitle  string `json:"aliasTitle"`
+			AliasArtist string `json:"aliasArtist"`
+			AliasAlbum  string `json:"aliasAlbum"`
+			ShowTitle   bool   `json:"showTitle"`
+			ShowArtist  bool   `json:"showArtist"`
+			ShowAlbum   bool   `json:"showAlbum"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if err := s.catalog.UpdatePlaylistItem(ctx, playlistID, itemID,
+			body.AliasTitle, body.AliasArtist, body.AliasAlbum,
+			body.ShowTitle, body.ShowArtist, body.ShowAlbum); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	case http.MethodDelete:
+		if err := s.catalog.RemovePlaylistItem(ctx, playlistID, itemID); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		methodNotAllowed(w)
+	}
+}
+
+func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []string) {
+	ctx := r.Context()
+	if len(parts) == 1 {
+		switch parts[0] {
+		case "scan":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			created, err := s.transcode.Scan(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"created": created})
+		case "status":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w)
+				return
+			}
+			jobs, err := s.transcode.Jobs(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			if jobs == nil {
+				jobs = []transcode.Job{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+		default:
+			if r.Method == http.MethodDelete {
+				if err := s.transcode.DeleteJob(ctx, parts[0]); err != nil {
+					s.dataError(w, err)
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+				return
+			}
+			writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		}
+		return
+	}
+	if len(parts) == 2 && parts[1] == "retry" && r.Method == http.MethodPost {
+		if err := s.transcode.Retry(ctx, parts[0]); err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+}
+
+func (s *Server) dataError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, catalog.ErrNotFound):
+		writeError(w, http.StatusNotFound, "not_found", "记录不存在。")
+	case errors.Is(err, catalog.ErrExists):
+		writeError(w, http.StatusConflict, "already_exists", "同名记录已存在。")
+	case errors.Is(err, catalog.ErrDirNotEmpty):
+		writeError(w, http.StatusConflict, "dir_not_empty", "目录不为空，无法删除。")
+	case errors.Is(err, catalog.ErrDirCycle):
+		writeError(w, http.StatusBadRequest, "invalid_move", "不能移动到自身或其子目录。")
+	case errors.Is(err, catalog.ErrTrackInUse):
+		writeError(w, http.StatusConflict, "track_in_use", "该音频仍被引用。")
+	default:
+		slog.Error("admin data error", "error", err)
+		writeError(w, http.StatusInternalServerError, "internal", "操作失败。")
+	}
+}

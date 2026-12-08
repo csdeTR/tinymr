@@ -1,0 +1,158 @@
+package catalog_test
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/store"
+)
+
+func newCatalog(t *testing.T) (*catalog.Catalog, *store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	return catalog.New(st), st
+}
+
+func TestDirsAndTracks(t *testing.T) {
+	ctx := context.Background()
+	cat, st := newCatalog(t)
+
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	child, err := cat.CreateDir(ctx, &dir.ID, "2024")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if child.Path != "A/2024" {
+		t.Fatalf("path = %q", child.Path)
+	}
+	if _, err := cat.CreateDir(ctx, nil, "A"); !errors.Is(err, catalog.ErrExists) {
+		t.Fatalf("duplicate dir error = %v", err)
+	}
+	if _, err := cat.CreateDir(ctx, &child.ID, "bad/name"); err == nil {
+		t.Fatal("slash name accepted")
+	}
+
+	now := time.Now().UnixMilli()
+	track := catalog.Track{
+		ID:           "track-1",
+		DirID:        dir.ID,
+		Title:        "Song",
+		Artist:       "Artist",
+		Album:        "Album",
+		DurationMS:   8000,
+		Bitrate:      128,
+		SampleRate:   48000,
+		Channels:     2,
+		Segments:     []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 4000}, {Name: "seg_00001.m4s", DurationMS: 4000}},
+		SegmentCount: 2,
+		LibraryPath:  "A/track-1",
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	got, err := cat.Track(ctx, "track-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Segments) != 2 || got.DurationMS != 8000 {
+		t.Fatalf("track round trip failed: %+v", got)
+	}
+
+	if err := cat.DeleteDir(ctx, dir.ID); !errors.Is(err, catalog.ErrDirNotEmpty) {
+		t.Fatalf("delete non-empty dir error = %v", err)
+	}
+
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO queue_items (position, track_id, title) VALUES (0, 'track-1', 'Song')`); err != nil {
+		t.Fatal(err)
+	}
+	refs, err := cat.Refs(ctx, "track-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(refs.Queue) != 1 {
+		t.Fatalf("queue refs = %+v", refs)
+	}
+	if err := cat.DeleteTrack(ctx, "track-1"); !errors.Is(err, catalog.ErrTrackInUse) {
+		t.Fatalf("delete referenced track error = %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `DELETE FROM queue_items`); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.DeleteTrack(ctx, "track-1"); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlaylistOperations(t *testing.T) {
+	ctx := context.Background()
+	cat, _ := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	for _, id := range []string{"a", "b", "c"} {
+		track := catalog.Track{
+			ID: id, DirID: dir.ID, Title: id, DurationMS: 4000, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: 1,
+			Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 4000}},
+			LibraryPath: "default/" + id, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	playlist, err := cat.CreatePlaylist(ctx, "List")
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, skipped, err := cat.AddPlaylistItems(ctx, playlist.ID, []string{"a", "b", "c", "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 3 || skipped != 1 {
+		t.Fatalf("added=%d skipped=%d", added, skipped)
+	}
+	_, items, err := cat.Playlist(ctx, playlist.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 3 {
+		t.Fatalf("items=%d", len(items))
+	}
+	order := []int64{items[2].ID, items[0].ID, items[1].ID}
+	if err := cat.ReorderPlaylistItems(ctx, playlist.ID, order); err != nil {
+		t.Fatal(err)
+	}
+	_, items, err = cat.Playlist(ctx, playlist.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if items[0].TrackID != "c" || items[1].TrackID != "a" {
+		t.Fatalf("unexpected order: %+v", items)
+	}
+	if err := cat.RemovePlaylistItem(ctx, playlist.ID, items[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	_, items, err = cat.Playlist(ctx, playlist.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 2 || items[0].Position != 0 || items[1].Position != 1 {
+		t.Fatalf("positions not renumbered: %+v", items)
+	}
+}

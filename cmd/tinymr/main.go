@@ -48,6 +48,9 @@ func run() error {
 	defer st.Close()
 
 	srv := web.New(cfg, st)
+	if err := srv.Start(ctx); err != nil {
+		return err
+	}
 	server := &http.Server{
 		Addr:              cfg.Listen,
 		Handler:           srv.Handler(),

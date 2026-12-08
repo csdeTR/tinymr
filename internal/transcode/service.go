@@ -1,0 +1,749 @@
+package transcode
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/settings"
+	"github.com/csdeTR/tinymr/internal/store"
+)
+
+var (
+	ErrOriginalUnavailable = errors.New("original file is not available")
+	ErrTrackPlaying        = errors.New("track is currently playing")
+	ErrAlreadyTranscoding  = errors.New("track is already being transcoded")
+)
+
+const (
+	StatusPending     = "pending"
+	StatusProbing     = "probing"
+	StatusTranscoding = "transcoding"
+	StatusReady       = "ready"
+	StatusFailed      = "failed"
+)
+
+type Job struct {
+	ID           string  `json:"id"`
+	SourcePath   string  `json:"sourcePath"`
+	OriginalName string  `json:"originalName"`
+	Status       string  `json:"status"`
+	Progress     float64 `json:"progress"`
+	SizeBytes    int64   `json:"sizeBytes"`
+	TrackID      string  `json:"trackId,omitempty"`
+	Error        string  `json:"error,omitempty"`
+	CreatedAt    int64   `json:"createdAt"`
+	UpdatedAt    int64   `json:"updatedAt"`
+}
+
+type Service struct {
+	cfg     Config
+	store   *store.Store
+	catalog *catalog.Catalog
+	notify  chan struct{}
+}
+
+type Config struct {
+	DataDir string
+	FFmpeg  string
+	FFprobe string
+}
+
+func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
+	return &Service{
+		cfg:     cfg,
+		store:   st,
+		catalog: cat,
+		notify:  make(chan struct{}, 1),
+	}
+}
+
+func (s *Service) Start(ctx context.Context) error {
+	if err := s.recover(ctx); err != nil {
+		return err
+	}
+	go s.loop(ctx)
+	return nil
+}
+
+func (s *Service) recover(ctx context.Context) error {
+	if _, err := s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, error = '', updated_at = ?
+		WHERE status IN (?, ?)`, StatusPending, time.Now().UnixMilli(), StatusProbing, StatusTranscoding); err != nil {
+		return err
+	}
+	tmp := filepath.Join(s.cfg.DataDir, "tmp")
+	entries, err := os.ReadDir(tmp)
+	if err == nil {
+		for _, entry := range entries {
+			_ = os.RemoveAll(filepath.Join(tmp, entry.Name()))
+		}
+	}
+	var pending int
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE status = ?`, StatusPending).Scan(&pending); err != nil {
+		return err
+	}
+	if pending > 0 {
+		s.Notify()
+	}
+	return nil
+}
+
+func (s *Service) Notify() {
+	select {
+	case s.notify <- struct{}{}:
+	default:
+	}
+}
+
+func (s *Service) loop(ctx context.Context) {
+	for {
+		for {
+			job, err := s.nextPending(ctx)
+			if err != nil || job == nil {
+				break
+			}
+			s.process(ctx, *job)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.notify:
+		}
+	}
+}
+
+func (s *Service) Scan(ctx context.Context) (int, error) {
+	root := filepath.Join(s.cfg.DataDir, "incoming")
+	var created int
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !IsAudioFile(entry.Name()) || strings.HasSuffix(strings.ToLower(entry.Name()), ".failed") {
+			return nil
+		}
+		var exists int
+		if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs
+			WHERE source_path = ? AND status IN (?, ?, ?, ?)`, path,
+			StatusPending, StatusProbing, StatusTranscoding, StatusFailed).Scan(&exists); err != nil {
+			return err
+		}
+		if exists > 0 {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		now := time.Now().UnixMilli()
+		_, err = s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
+			(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
+			catalog.NewID(), path, entry.Name(), StatusPending, info.Size(), now, now)
+		if err != nil {
+			return err
+		}
+		created++
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	if created > 0 {
+		s.Notify()
+	}
+	return created, nil
+}
+
+func (s *Service) Jobs(ctx context.Context) ([]Job, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
+		COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var jobs []Job
+	for rows.Next() {
+		job, err := scanJob(rows)
+		if err != nil {
+			return nil, err
+		}
+		jobs = append(jobs, job)
+	}
+	return jobs, rows.Err()
+}
+
+func (s *Service) Retry(ctx context.Context, id string) error {
+	res, err := s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, error = '', updated_at = ?
+		WHERE id = ? AND status = ?`, StatusPending, time.Now().UnixMilli(), id, StatusFailed)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return catalog.ErrNotFound
+	}
+	s.Notify()
+	return nil
+}
+
+func (s *Service) DeleteJob(ctx context.Context, id string) error {
+	res, err := s.store.DB.ExecContext(ctx, `DELETE FROM import_jobs WHERE id = ? AND status IN (?, ?)`, id, StatusReady, StatusFailed)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return catalog.ErrNotFound
+	}
+	return nil
+}
+
+func (s *Service) Retranscode(ctx context.Context, trackID string) error {
+	track, err := s.catalog.Track(ctx, trackID)
+	if err != nil {
+		return err
+	}
+	if !track.OriginalKept || track.OriginalPath == "" {
+		return ErrOriginalUnavailable
+	}
+	if _, err := os.Stat(track.OriginalPath); err != nil {
+		return ErrOriginalUnavailable
+	}
+	var current int
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM playhead WHERE id = 1 AND track_id = ?`, trackID).Scan(&current); err != nil {
+		return err
+	}
+	if current > 0 {
+		return ErrTrackPlaying
+	}
+	var running int
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE track_id = ? AND status IN (?, ?, ?)`,
+		trackID, StatusPending, StatusProbing, StatusTranscoding).Scan(&running); err != nil {
+		return err
+	}
+	if running > 0 {
+		return ErrAlreadyTranscoding
+	}
+	info, err := os.Stat(track.OriginalPath)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UnixMilli()
+	_, err = s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, progress, size_bytes, track_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+		catalog.NewID(), track.OriginalPath, track.Title, StatusPending, info.Size(), trackID, now, now)
+	if err != nil {
+		return err
+	}
+	s.Notify()
+	return nil
+}
+
+func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) {
+	tracks, _, err := s.catalog.Tracks(ctx, &dirID, "", 500, 0)
+	if err != nil {
+		return 0, err
+	}
+	created := 0
+	for _, track := range tracks {
+		if !track.OriginalKept {
+			continue
+		}
+		if err := s.Retranscode(ctx, track.ID); err == nil {
+			created++
+		}
+	}
+	return created, nil
+}
+
+func (s *Service) nextPending(ctx context.Context) (*Job, error) {
+	row := s.store.DB.QueryRowContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
+		COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs
+		WHERE status = ? ORDER BY created_at LIMIT 1`, StatusPending)
+	job, err := scanJob(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &job, nil
+}
+
+type scanner interface {
+	Scan(dest ...any) error
+}
+
+func scanJob(row scanner) (Job, error) {
+	var job Job
+	err := row.Scan(&job.ID, &job.SourcePath, &job.OriginalName, &job.Status, &job.Progress,
+		&job.SizeBytes, &job.TrackID, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+	return job, err
+}
+
+func (s *Service) setJob(ctx context.Context, id, status string, progress float64, errMessage string) {
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = ?, error = ?, updated_at = ?
+		WHERE id = ?`, status, progress, errMessage, time.Now().UnixMilli(), id)
+}
+
+func (s *Service) setJobTrack(ctx context.Context, id, trackID string) {
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET track_id = ? WHERE id = ?`, trackID, id)
+}
+
+func (s *Service) process(ctx context.Context, job Job) {
+	settingsValue, err := settings.Load(ctx, s.store.DB)
+	if err != nil {
+		s.fail(ctx, job, err)
+		return
+	}
+	s.setJob(ctx, job.ID, StatusProbing, 0, "")
+
+	if _, err := os.Stat(job.SourcePath); err != nil {
+		s.fail(ctx, job, errors.New("源文件不存在"))
+		return
+	}
+	probe, err := probeFile(ctx, s.cfg.FFprobe, job.SourcePath)
+	if err != nil {
+		s.fail(ctx, job, err)
+		return
+	}
+	if probe.Title == "" {
+		probe.Title = fallbackTitle(job.OriginalName)
+	}
+
+	isRetranscode := job.TrackID != ""
+	var existing catalog.Track
+	if isRetranscode {
+		existing, err = s.catalog.Track(ctx, job.TrackID)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+	}
+
+	trackID := job.TrackID
+	if trackID == "" {
+		trackID = catalog.NewID()
+	}
+	dirID, err := s.catalog.DefaultDirID(ctx)
+	if err != nil {
+		s.fail(ctx, job, err)
+		return
+	}
+	dirPath, err := s.catalog.DirPath(ctx, dirID)
+	if err != nil {
+		s.fail(ctx, job, err)
+		return
+	}
+	libraryRel := filepath.ToSlash(filepath.Join(dirPath, trackID))
+	if isRetranscode {
+		libraryRel = existing.LibraryPath
+	}
+
+	tmpRoot := filepath.Join(s.cfg.DataDir, "tmp")
+	tmpDir := filepath.Join(tmpRoot, trackID)
+	_ = os.RemoveAll(tmpDir)
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		s.fail(ctx, job, err)
+		return
+	}
+	defer os.RemoveAll(tmpDir)
+
+	keepOriginal := settingsValue.KeepOriginal || isRetranscode
+	originalPath := ""
+	sourceSHA := ""
+	if isRetranscode {
+		originalPath = existing.OriginalPath
+		sourceSHA = existing.SourceSHA256
+	} else if keepOriginal {
+		ext := filepath.Ext(job.SourcePath)
+		originalPath = filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
+		if err := os.MkdirAll(filepath.Dir(originalPath), 0o755); err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		hash, err := copyWithSHA(job.SourcePath, originalPath)
+		if err != nil {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.fail(ctx, job, err)
+			return
+		}
+		sourceSHA = hash
+	}
+
+	s.setJob(ctx, job.ID, StatusTranscoding, 0, "")
+	err = runFFmpeg(ctx, s.cfg.FFmpeg, job.SourcePath, tmpDir, settingsValue.Bitrate, probe.DurationMS, func(progress float64) {
+		s.setJob(ctx, job.ID, StatusTranscoding, progress, "")
+	})
+	if err != nil {
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.fail(ctx, job, err)
+		return
+	}
+	segments, err := parsePlaylist(filepath.Join(tmpDir, "index.m3u8"))
+	if err != nil {
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.fail(ctx, job, err)
+		return
+	}
+	durationMS := int64(0)
+	for _, segment := range segments {
+		durationMS += segment.DurationMS
+	}
+
+	libraryDir := filepath.Join(s.cfg.DataDir, "library", filepath.FromSlash(libraryRel))
+	if err := os.MkdirAll(filepath.Dir(libraryDir), 0o755); err != nil {
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.fail(ctx, job, err)
+		return
+	}
+	var backup string
+	if isRetranscode {
+		backup = filepath.Join(tmpRoot, "old-"+trackID+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
+		if err := os.Rename(libraryDir, backup); err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+	}
+	if err := os.Rename(tmpDir, libraryDir); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, libraryDir)
+		}
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.fail(ctx, job, err)
+		return
+	}
+
+	now := time.Now().UnixMilli()
+	track := catalog.Track{
+		ID:           trackID,
+		DirID:        existing.DirID,
+		Title:        existing.Title,
+		Artist:       existing.Artist,
+		Album:        existing.Album,
+		DurationMS:   durationMS,
+		Bitrate:      settingsValue.Bitrate,
+		SampleRate:   48000,
+		Channels:     2,
+		SourceSHA256: sourceSHA,
+		OriginalPath: originalPath,
+		OriginalKept: originalPath != "",
+		Segments:     segments,
+		SegmentCount: len(segments),
+		LibraryPath:  libraryRel,
+		CreatedAt:    now,
+		UpdatedAt:    now,
+	}
+	if isRetranscode {
+		if err := s.catalog.ReplaceTrackAudio(ctx, track); err != nil {
+			_ = os.RemoveAll(libraryDir)
+			if backup != "" {
+				_ = os.Rename(backup, libraryDir)
+			}
+			s.fail(ctx, job, err)
+			return
+		}
+		_ = os.RemoveAll(backup)
+	} else {
+		track.DirID = dirID
+		track.Title = probe.Title
+		track.Artist = probe.Artist
+		track.Album = probe.Album
+		if err := s.catalog.CreateTrack(ctx, track); err != nil {
+			_ = os.RemoveAll(libraryDir)
+			if originalPath != "" {
+				_ = os.RemoveAll(filepath.Dir(originalPath))
+			}
+			s.fail(ctx, job, err)
+			return
+		}
+		_ = os.Remove(job.SourcePath)
+	}
+
+	s.setJob(ctx, job.ID, StatusReady, 100, "")
+	s.setJobTrack(ctx, job.ID, trackID)
+}
+
+func (s *Service) fail(ctx context.Context, job Job, cause error) {
+	source := job.SourcePath
+	if job.TrackID == "" && source != "" && !strings.HasSuffix(strings.ToLower(source), ".failed") {
+		target := source + ".failed"
+		if err := os.Rename(source, target); err == nil {
+			source = target
+		}
+	}
+	message := cause.Error()
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, source_path = ?, error = ?, updated_at = ?
+		WHERE id = ?`, StatusFailed, source, message, time.Now().UnixMilli(), job.ID)
+}
+
+func fallbackTitle(name string) string {
+	name = strings.TrimSuffix(name, ".failed")
+	name = strings.TrimSuffix(name, filepath.Ext(name))
+	if strings.TrimSpace(name) == "" {
+		return "未命名音频"
+	}
+	return name
+}
+
+func IsAudioFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".mp3", ".flac", ".wav", ".m4a", ".aac", ".ogg", ".opus", ".wma", ".aiff", ".aif", ".alac", ".mp4":
+		return true
+	default:
+		return false
+	}
+}
+
+type probeOutput struct {
+	Format struct {
+		Duration string            `json:"duration"`
+		Tags     map[string]string `json:"tags"`
+	} `json:"format"`
+	Streams []struct {
+		CodecType  string            `json:"codec_type"`
+		SampleRate string            `json:"sample_rate"`
+		Channels   int               `json:"channels"`
+		Tags       map[string]string `json:"tags"`
+	} `json:"streams"`
+}
+
+type probeResult struct {
+	Title      string
+	Artist     string
+	Album      string
+	DurationMS int64
+	SampleRate int
+	Channels   int
+}
+
+func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
+	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(probeCtx, ffprobe, "-v", "error",
+		"-show_entries", "format=duration:format_tags=title,artist,album:stream=codec_type,sample_rate,channels",
+		"-of", "json", path)
+	var stderr limitedBuffer
+	stderr.limit = 8192
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		return probeResult{}, fmt.Errorf("读取音频元数据失败：%s", strings.TrimSpace(stderr.String()))
+	}
+	var parsed probeOutput
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return probeResult{}, fmt.Errorf("解析音频元数据失败：%w", err)
+	}
+	seconds, err := strconv.ParseFloat(parsed.Format.Duration, 64)
+	if err != nil || seconds <= 0 {
+		return probeResult{}, errors.New("音频时长无效")
+	}
+	result := probeResult{
+		Title:      strings.TrimSpace(parsed.Format.Tags["title"]),
+		Artist:     strings.TrimSpace(parsed.Format.Tags["artist"]),
+		Album:      strings.TrimSpace(parsed.Format.Tags["album"]),
+		DurationMS: int64(seconds * 1000),
+	}
+	for _, stream := range parsed.Streams {
+		if stream.CodecType != "audio" {
+			continue
+		}
+		result.SampleRate, _ = strconv.Atoi(stream.SampleRate)
+		result.Channels = stream.Channels
+		if result.Title == "" {
+			result.Title = strings.TrimSpace(stream.Tags["title"])
+		}
+		if result.Artist == "" {
+			result.Artist = strings.TrimSpace(stream.Tags["artist"])
+		}
+		if result.Album == "" {
+			result.Album = strings.TrimSpace(stream.Tags["album"])
+		}
+		break
+	}
+	return result, nil
+}
+
+func runFFmpeg(ctx context.Context, ffmpeg, source, dir string, bitrate int, durationMS int64, onProgress func(float64)) error {
+	args := []string{
+		"-hide_banner", "-nostdin", "-y",
+		"-i", source,
+		"-map", "0:a:0", "-vn",
+		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", bitrate),
+		"-ar", "48000", "-ac", "2",
+		"-f", "hls",
+		"-hls_time", "4",
+		"-hls_playlist_type", "vod",
+		"-hls_segment_type", "fmp4",
+		"-hls_fmp4_init_filename", "init.mp4",
+		"-hls_segment_filename", filepath.Join(dir, "seg_%05d.m4s"),
+		"-hls_flags", "independent_segments+temp_file",
+		"-hls_list_size", "0",
+		"-progress", "pipe:1", "-nostats",
+		filepath.Join(dir, "index.m3u8"),
+	}
+	cmd := exec.CommandContext(ctx, ffmpeg, args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	var stderr limitedBuffer
+	stderr.limit = 16384
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		scanner := bufio.NewScanner(stdout)
+		lastUpdate := time.Time{}
+		for scanner.Scan() {
+			key, value, ok := strings.Cut(scanner.Text(), "=")
+			if !ok || (key != "out_time_us" && key != "out_time_ms") {
+				continue
+			}
+			us, err := strconv.ParseInt(value, 10, 64)
+			if err != nil || durationMS <= 0 {
+				continue
+			}
+			pct := float64(us) / float64(durationMS*1000) * 100
+			if pct < 5 {
+				pct = 5
+			}
+			if pct > 95 {
+				pct = 95
+			}
+			if onProgress != nil && time.Since(lastUpdate) > 700*time.Millisecond {
+				onProgress(pct)
+				lastUpdate = time.Now()
+			}
+		}
+	}()
+	err = cmd.Wait()
+	wg.Wait()
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		return fmt.Errorf("转码失败：%s", msg)
+	}
+	return nil
+}
+
+func parsePlaylist(path string) ([]catalog.Segment, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("读取转码清单失败：%w", err)
+	}
+	var segments []catalog.Segment
+	var pendingDuration float64
+	for _, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "#EXTINF:") {
+			value := strings.TrimPrefix(line, "#EXTINF:")
+			if idx := strings.IndexByte(value, ','); idx >= 0 {
+				value = value[:idx]
+			}
+			pendingDuration, _ = strconv.ParseFloat(value, 64)
+			continue
+		}
+		if strings.HasPrefix(line, "#") {
+			continue
+		}
+		name := filepath.Base(line)
+		if name == "init.mp4" || !strings.HasPrefix(name, "seg_") || !strings.HasSuffix(name, ".m4s") {
+			continue
+		}
+		if pendingDuration <= 0 {
+			return nil, errors.New("转码清单包含无效时长")
+		}
+		segments = append(segments, catalog.Segment{
+			Name:       name,
+			DurationMS: int64(pendingDuration*1000 + 0.5),
+		})
+		pendingDuration = 0
+	}
+	if len(segments) == 0 {
+		return nil, errors.New("转码未生成音频分片")
+	}
+	return segments, nil
+}
+
+func copyWithSHA(source, target string) (string, error) {
+	in, err := os.Open(source)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	out, err := os.Create(target)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	hash := sha256.New()
+	if _, err := io.Copy(io.MultiWriter(out, hash), in); err != nil {
+		return "", err
+	}
+	if err := out.Sync(); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+type limitedBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *limitedBuffer) Write(p []byte) (int, error) {
+	remaining := b.limit - b.buf.Len()
+	if remaining <= 0 {
+		return len(p), nil
+	}
+	if len(p) > remaining {
+		b.buf.Write(p[:remaining])
+	} else {
+		b.buf.Write(p)
+	}
+	return len(p), nil
+}
+
+func (b *limitedBuffer) String() string {
+	return b.buf.String()
+}

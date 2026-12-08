@@ -1,0 +1,282 @@
+package catalog
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+type Playlist struct {
+	ID        int64  `json:"id"`
+	Name      string `json:"name"`
+	CreatedAt int64  `json:"createdAt"`
+	ItemCount int    `json:"itemCount"`
+}
+
+type PlaylistItem struct {
+	ID          int64  `json:"id"`
+	PlaylistID  int64  `json:"playlistId"`
+	TrackID     string `json:"trackId"`
+	Position    int    `json:"position"`
+	AliasTitle  string `json:"aliasTitle"`
+	AliasArtist string `json:"aliasArtist"`
+	AliasAlbum  string `json:"aliasAlbum"`
+	ShowTitle   bool   `json:"showTitle"`
+	ShowArtist  bool   `json:"showArtist"`
+	ShowAlbum   bool   `json:"showAlbum"`
+	Title       string `json:"title"`
+	Artist      string `json:"artist"`
+	Album       string `json:"album"`
+	DurationMS  int64  `json:"durationMs"`
+	Bitrate     int    `json:"bitrate"`
+}
+
+func (c *Catalog) Playlists(ctx context.Context) ([]Playlist, error) {
+	rows, err := c.store.DB.QueryContext(ctx, `SELECT p.id, p.name, p.created_at,
+		(SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id = p.id)
+		FROM playlists p ORDER BY p.name COLLATE NOCASE`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var playlists []Playlist
+	for rows.Next() {
+		var playlist Playlist
+		if err := rows.Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt, &playlist.ItemCount); err != nil {
+			return nil, err
+		}
+		playlists = append(playlists, playlist)
+	}
+	return playlists, rows.Err()
+}
+
+func (c *Catalog) Playlist(ctx context.Context, id int64) (Playlist, []PlaylistItem, error) {
+	var playlist Playlist
+	if err := c.store.DB.QueryRowContext(ctx, `SELECT id, name, created_at FROM playlists WHERE id = ?`, id).
+		Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return Playlist{}, nil, ErrNotFound
+		}
+		return Playlist{}, nil, err
+	}
+	items, err := c.PlaylistItems(ctx, id)
+	if err != nil {
+		return Playlist{}, nil, err
+	}
+	playlist.ItemCount = len(items)
+	return playlist, items, nil
+}
+
+func (c *Catalog) CreatePlaylist(ctx context.Context, name string) (Playlist, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 {
+		return Playlist{}, errors.New("playlist name must be 1 to 128 characters")
+	}
+	res, err := c.store.DB.ExecContext(ctx, `INSERT INTO playlists (name, created_at) VALUES (?, ?)`, name, nowMillis())
+	if err != nil {
+		return Playlist{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Playlist{}, err
+	}
+	return Playlist{ID: id, Name: name, CreatedAt: nowMillis()}, nil
+}
+
+func (c *Catalog) RenamePlaylist(ctx context.Context, id int64, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 {
+		return errors.New("playlist name must be 1 to 128 characters")
+	}
+	res, err := c.store.DB.ExecContext(ctx, `UPDATE playlists SET name = ? WHERE id = ?`, name, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) DeletePlaylist(ctx context.Context, id int64) error {
+	res, err := c.store.DB.ExecContext(ctx, `DELETE FROM playlists WHERE id = ?`, id)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) PlaylistItems(ctx context.Context, playlistID int64) ([]PlaylistItem, error) {
+	rows, err := c.store.DB.QueryContext(ctx, `SELECT i.id, i.playlist_id, i.track_id, i.position,
+		i.alias_title, i.alias_artist, i.alias_album, i.show_title, i.show_artist, i.show_album,
+		t.title, t.artist, t.album, t.duration_ms, t.bitrate
+		FROM playlist_items i JOIN tracks t ON t.id = i.track_id
+		WHERE i.playlist_id = ? ORDER BY i.position`, playlistID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []PlaylistItem
+	for rows.Next() {
+		var item PlaylistItem
+		var showTitle, showArtist, showAlbum int
+		if err := rows.Scan(&item.ID, &item.PlaylistID, &item.TrackID, &item.Position,
+			&item.AliasTitle, &item.AliasArtist, &item.AliasAlbum,
+			&showTitle, &showArtist, &showAlbum,
+			&item.Title, &item.Artist, &item.Album, &item.DurationMS, &item.Bitrate); err != nil {
+			return nil, err
+		}
+		item.ShowTitle = showTitle != 0
+		item.ShowArtist = showArtist != 0
+		item.ShowAlbum = showAlbum != 0
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
+func (c *Catalog) AddPlaylistItems(ctx context.Context, playlistID int64, trackIDs []string) (int, int, error) {
+	tx, err := c.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM playlists WHERE id = ?`, playlistID).Scan(&exists); err != nil {
+		return 0, 0, err
+	}
+	if exists == 0 {
+		return 0, 0, ErrNotFound
+	}
+	var next int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?`, playlistID).Scan(&next); err != nil {
+		return 0, 0, err
+	}
+
+	added, skipped := 0, 0
+	for _, trackID := range trackIDs {
+		var trackExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE id = ?`, trackID).Scan(&trackExists); err != nil {
+			return 0, 0, err
+		}
+		if trackExists == 0 {
+			return 0, 0, ErrNotFound
+		}
+		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO playlist_items (playlist_id, track_id, position) VALUES (?, ?, ?)`,
+			playlistID, trackID, next)
+		if err != nil {
+			return 0, 0, err
+		}
+		affected, _ := res.RowsAffected()
+		if affected == 0 {
+			skipped++
+			continue
+		}
+		added++
+		next++
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return added, skipped, nil
+}
+
+func (c *Catalog) UpdatePlaylistItem(ctx context.Context, playlistID, itemID int64, aliasTitle, aliasArtist, aliasAlbum string, showTitle, showArtist, showAlbum bool) error {
+	res, err := c.store.DB.ExecContext(ctx, `UPDATE playlist_items SET
+		alias_title = ?, alias_artist = ?, alias_album = ?,
+		show_title = ?, show_artist = ?, show_album = ?
+		WHERE id = ? AND playlist_id = ?`,
+		aliasTitle, aliasArtist, aliasAlbum, boolInt(showTitle), boolInt(showArtist), boolInt(showAlbum), itemID, playlistID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (c *Catalog) RemovePlaylistItem(ctx context.Context, playlistID, itemID int64) error {
+	tx, err := c.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `DELETE FROM playlist_items WHERE id = ? AND playlist_id = ?`, itemID, playlistID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	if err := renumberPlaylist(ctx, tx, playlistID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (c *Catalog) ReorderPlaylistItems(ctx context.Context, playlistID int64, itemIDs []int64) error {
+	tx, err := c.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position`, playlistID)
+	if err != nil {
+		return err
+	}
+	existing := make(map[int64]bool)
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		existing[id] = true
+	}
+	rows.Close()
+	if len(itemIDs) != len(existing) {
+		return errors.New("reorder list must contain every item")
+	}
+	for position, id := range itemIDs {
+		if !existing[id] {
+			return fmt.Errorf("item %d does not belong to playlist", id)
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET position = ? WHERE id = ? AND playlist_id = ?`, position, id, playlistID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+func renumberPlaylist(ctx context.Context, tx *sql.Tx, playlistID int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position`, playlistID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for position, id := range ids {
+		if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET position = ? WHERE id = ?`, position, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,14 +14,18 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/auth"
+	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/config"
 	"github.com/csdeTR/tinymr/internal/store"
+	"github.com/csdeTR/tinymr/internal/transcode"
 	webassets "github.com/csdeTR/tinymr/web"
 )
 
 type Server struct {
 	cfg          config.Config
 	store        *store.Store
+	catalog      *catalog.Catalog
+	transcode    *transcode.Service
 	loginLimiter *auth.Limiter
 	setupLimiter *auth.Limiter
 	envLimiter   *auth.Limiter
@@ -28,9 +33,12 @@ type Server struct {
 }
 
 func New(cfg config.Config, st *store.Store) *Server {
+	cat := catalog.New(st)
 	s := &Server{
 		cfg:          cfg,
 		store:        st,
+		catalog:      cat,
+		transcode:    transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
 		loginLimiter: auth.NewLimiter(5, 5),
 		setupLimiter: auth.NewLimiter(3, 3),
 		envLimiter:   auth.NewLimiter(10, 10),
@@ -41,6 +49,10 @@ func New(cfg config.Config, st *store.Store) *Server {
 
 func (s *Server) Handler() http.Handler {
 	return s.handler
+}
+
+func (s *Server) Start(ctx context.Context) error {
+	return s.transcode.Start(ctx)
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
@@ -78,7 +90,10 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 	case "/api/admin/account":
 		s.handleAccount(w, r)
 	default:
-		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		if _, _, ok := s.requireAdmin(w, r); !ok {
+			return
+		}
+		s.handleAdminData(w, r)
 	}
 }
 
