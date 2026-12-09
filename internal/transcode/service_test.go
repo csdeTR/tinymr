@@ -242,7 +242,7 @@ func TestOriginalLifecycleLocal(t *testing.T) {
 	if err := cat.CreateTrack(ctx, catalog.Track{
 		ID: "track-original", DirID: dir.ID, Title: "Track", DurationMS: 1000, Bitrate: 128,
 		SampleRate: 48000, Channels: 2, SegmentCount: 1,
-		Segments: []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
 		LibraryPath: "A/track-original", CreatedAt: 1, UpdatedAt: 1,
 	}); err != nil {
 		t.Fatal(err)
