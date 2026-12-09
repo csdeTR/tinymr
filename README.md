@@ -1,15 +1,17 @@
-# Tiny Music Radio
+# Tiny MusicRadio
 
 自托管的持续音乐电台。服务端维护一条全局播放时间线，听众打开页面即可收听当前内容，不能拖动进度或切歌。面向 512MB 内存的小主机，单个静态二进制，数据落 SQLite，转码交给系统 ffmpeg。
 
 当前状态：Go 服务端与生产前端已完成，交互原型保留在 `prototype/` 供视觉对照。
+
+产品形态与播放链路参考 [cheatsnake/airstation](https://github.com/cheatsnake/airstation)，具体异同见「参考项目」一节。
 
 ## 功能
 
 - 首次访问进入三步初始化：语言、ffmpeg 与 ffprobe 检测、品牌与管理员账号。
 - 管理页：队列、播放列表、资料库、导入、设置、账号与在线听众。
 - 收听页：hls.js 播放 HLS fMP4 流，实时流与缓存流两种模式，空闲后控件弱化。
-- 导入：上传或放入收件目录，ffprobe 读取元数据，ffmpeg 统一转 48kHz 双声道 AAC，4 秒分片，失败可重试。
+- 导入：上传或放入收件目录，ffprobe 读取元数据，ffmpeg 统一转 48kHz 双声道 AAC，4 秒分片，失败可重试。收件目录文件与转码任务分开展示，网页上传逐个显示进度；大批量上传会提示改用 FTP 或 SFTP，仍可继续。
 - 播放列表支持显示字段、别名与拖拽排序；队列支持拖拽、打乱、停止后回队尾。
 - 可选收听密码；管理会话存 SQLite，在线听众按心跳存在内存。
 - 远端存储支持 S3 兼容（含 Cloudflare R2）与 WebDAV，可测试连接并同步保留的原件。
@@ -117,6 +119,12 @@ go vet ./...
 
 - 设计与接口：[docs/design.md](docs/design.md)
 - 交互原型说明：[prototype/README.md](prototype/README.md)
+
+## 参考项目
+
+产品形态与核心播放链路参考 [cheatsnake/airstation](https://github.com/cheatsnake/airstation)（MIT）。服务端维护唯一时间线、听众端不能拖动或切歌、HLS 持续播放、曲目播完回到队尾、监听端与管理端分离，这些设计均来自该项目。
+
+tinymr 在此基础上增加了播放头持久化与重启续播、fMP4 预转码与不可变分片缓存、缓存流与实时流两种模式、目录与播放列表管理、导入任务状态机、远端存储、收听密码以及在线听众管理。两者共享技术选型，但不共享代码。
 
 ## 第三方组件
 

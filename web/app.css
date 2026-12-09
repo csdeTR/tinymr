@@ -1,4 +1,4 @@
-/* Tiny Music Radio 原型样式 */
+/* Tiny MusicRadio 原型样式 */
 
 :root {
   --bg: #07070b;
@@ -541,7 +541,7 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 /* ---------- 目录树 ---------- */
 
 .tree { display: flex; flex-direction: column; gap: 2px; }
-.tree-row { display: flex; align-items: center; }
+.tree-row { display: flex; align-items: center; cursor: pointer; }
 .tree-item {
   display: flex;
   align-items: center;
@@ -699,6 +699,16 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .import-row .fname { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .import-row .fname b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-row .fname span { font-size: 12px; color: var(--dim); line-height: 1.2; }
+
+.upload-list { display: flex; flex-direction: column; max-height: 52dvh; overflow: auto; }
+.upload-row { display: grid; grid-template-columns: minmax(0, 1fr) 140px; gap: 12px; align-items: center; padding: 8px 0; border-bottom: 1px solid var(--line); font-size: 13px; }
+.upload-row:last-child { border-bottom: 0; }
+.upload-name { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
+.upload-name b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.upload-name span { font-size: 12px; color: var(--dim); line-height: 1.2; }
+.upload-meter { display: flex; align-items: center; gap: 8px; }
+.upload-meter .bar { flex: 1; }
+.upload-meter b { min-width: 34px; text-align: right; font-size: 12px; color: var(--dim); font-variant-numeric: tabular-nums; }
 
 .bar { height: 7px; border-radius: 999px; background: var(--line); overflow: hidden; }
 .bar > i { display: block; height: 100%; background: var(--accent); transition: width 0.25s ease; }

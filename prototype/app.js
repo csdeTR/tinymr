@@ -6,7 +6,7 @@
   var SPEED = 30;
   var IDLE_MS = 15000;
   var APP_VERSION = '0.1.0';
-  var DEFAULT_BRAND = 'Tiny Music Radio';
+  var DEFAULT_BRAND = 'Tiny MusicRadio';
   var DEFAULT_LANG = 'zh-CN';
   var DEFAULT_FONT_URL = 'https://dist.csdetr.dpdns.org/MiSansVF.ttf';
   var DEFAULT_FONT_FAMILY = 'MiSans VF';
@@ -14,7 +14,7 @@
   var REPO_URL = 'https://github.com/csdeTR/tinymr';
 
   var DEFAULT_ABOUT = [
-    '# Tiny Music Radio',
+    '# Tiny MusicRadio',
     '',
     tr('misc.m001'),
     '',

@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -49,6 +50,13 @@ type Job struct {
 	Error        string  `json:"error,omitempty"`
 	CreatedAt    int64   `json:"createdAt"`
 	UpdatedAt    int64   `json:"updatedAt"`
+}
+
+type IncomingFile struct {
+	Name      string `json:"name"`
+	Path      string `json:"path"`
+	SizeBytes int64  `json:"sizeBytes"`
+	ModTime   int64  `json:"modTime"`
 }
 
 type Service struct {
@@ -171,6 +179,68 @@ func (s *Service) Scan(ctx context.Context) (int, error) {
 		s.Notify()
 	}
 	return created, nil
+}
+
+func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
+	root := filepath.Join(s.cfg.DataDir, "incoming")
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return []IncomingFile{}, nil
+	} else if err != nil {
+		return nil, err
+	}
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT source_path FROM import_jobs
+		WHERE status IN (?, ?, ?, ?)`, StatusPending, StatusProbing, StatusTranscoding, StatusFailed)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	busy := make(map[string]struct{})
+	for rows.Next() {
+		var source string
+		if err := rows.Scan(&source); err != nil {
+			return nil, err
+		}
+		busy[source] = struct{}{}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	files := make([]IncomingFile, 0)
+	err = filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		if !IsAudioFile(entry.Name()) {
+			return nil
+		}
+		if _, ok := busy[path]; ok {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		files = append(files, IncomingFile{
+			Name:      entry.Name(),
+			Path:      filepath.ToSlash(rel),
+			SizeBytes: info.Size(),
+			ModTime:   info.ModTime().UnixMilli(),
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
+	return files, nil
 }
 
 func (s *Service) Jobs(ctx context.Context) ([]Job, error) {

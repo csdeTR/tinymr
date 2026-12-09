@@ -84,7 +84,7 @@ type Settings struct {
 
 func Default() Settings {
 	return Settings{
-		Brand:               "Tiny Music Radio",
+		Brand:               "Tiny MusicRadio",
 		PageInfo:            defaultPageInfo,
 		Language:            "zh-CN",
 		Bitrate:             128,
@@ -118,7 +118,7 @@ func Default() Settings {
 	}
 }
 
-const defaultPageInfo = `# Tiny Music Radio
+const defaultPageInfo = `# Tiny MusicRadio
 
 持续播放的私人电台。
 
@@ -180,7 +180,7 @@ func Marshal(s Settings) (string, error) {
 
 func (s *Settings) normalize() {
 	if s.Brand == "" {
-		s.Brand = "Tiny Music Radio"
+		s.Brand = "Tiny MusicRadio"
 	}
 	if s.Language == "" {
 		s.Language = "zh-CN"

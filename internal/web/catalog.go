@@ -412,6 +412,20 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 				jobs = []transcode.Job{}
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"jobs": jobs})
+		case "incoming":
+			if r.Method != http.MethodGet {
+				methodNotAllowed(w)
+				return
+			}
+			files, err := s.transcode.IncomingFiles(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			if files == nil {
+				files = []transcode.IncomingFile{}
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"files": files})
 		default:
 			if r.Method == http.MethodDelete {
 				if err := s.transcode.DeleteJob(ctx, parts[0]); err != nil {

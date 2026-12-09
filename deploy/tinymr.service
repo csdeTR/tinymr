@@ -1,5 +1,5 @@
 [Unit]
-Description=Tiny Music Radio
+Description=Tiny MusicRadio
 Documentation=https://github.com/csdeTR/tinymr
 After=network-online.target
 Wants=network-online.target

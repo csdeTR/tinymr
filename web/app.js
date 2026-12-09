@@ -6,7 +6,7 @@
   var SPEED = 1;
   var IDLE_MS = 15000;
   var APP_VERSION = '0.1.0';
-  var DEFAULT_BRAND = 'Tiny Music Radio';
+  var DEFAULT_BRAND = 'Tiny MusicRadio';
   var DEFAULT_LANG = 'zh-CN';
   var DEFAULT_FONT_URL = 'https://dist.csdetr.dpdns.org/MiSansVF.ttf';
   var DEFAULT_FONT_FAMILY = 'MiSans VF';
@@ -15,6 +15,8 @@
 
   var player = { playing: false, hls: null, mode: 'live', unlocked: false, loading: false, lastTrackId: '' };
   var audioEl = null;
+  var UPLOAD_WARN_FILES = 100;
+  var UPLOAD_WARN_BYTES = 325 * 1024 * 1024;
 
   async function api(path, options) {
     options = options || {};
@@ -195,7 +197,7 @@
   }
 
   var DEFAULT_ABOUT = [
-    '# Tiny Music Radio',
+    '# Tiny MusicRadio',
     '',
     tr('misc.m001'),
     '',
@@ -547,6 +549,7 @@
   function emptyState() {
     return {
       version: 1,
+      booted: false,
       brand: DEFAULT_BRAND,
       admin: { setup: false, username: '' },
       loggedIn: false,
@@ -591,6 +594,7 @@
       current: { playing: false, startedAt: 0, trackId: null, title: '', artist: '', album: '', offsetSec: 0, durationMs: 0 },
       history: [],
       incoming: [],
+      incomingFiles: [],
       streamStartedAt: 0,
       cacheReadyAt: 0
     };
@@ -747,7 +751,8 @@
     storageEditId: null,
     storageDraft: null,
     importTimer: null,
-    tickTimer: null
+    tickTimer: null,
+    upload: null
   };
 
   /* ---------- 提示与弹层 ---------- */
@@ -1113,7 +1118,13 @@
     render();
   }
   function render() {
+    if (!state.booted) return;
     var r = routeName();
+    if (!state.admin.setup) {
+      if (r !== 'admin/setup') { navigate('#/admin/setup'); return; }
+      renderSetup();
+      return;
+    }
     if (r === 'play' || r === '') { renderPlay(); return; }
     if (r === 'admin/setup') { renderSetup(); return; }
     if (r === 'admin/login') { renderLogin(); return; }
@@ -1482,7 +1493,7 @@
         '<button class="lang-card active" data-action="setup-lang" data-lang="zh-CN"><b>' + tr('auth.m006') + '</b><span>' + tr('auth.m007') + '</span></button>' +
         '<button class="lang-card" disabled><b>English</b><span>' + tr('auth.m008') + '</span></button>' +
         '</div></div>';
-      foot = '<div class="auth-foot"><a href="#/play">' + tr('auth.m009') + '</a></div>';
+      foot = '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     } else if (step === 1) {
       var env = ob.env || {};
       var checking = ob.env.checking || ui.envChecking;
@@ -1501,7 +1512,7 @@
         '<p class="hint" id="env-error" style="color:var(--danger);min-height:16px"></p>';
       foot =
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
-        '<div class="auth-foot"><a href="#/play">' + tr('auth.m024') + '</a></div>';
+        '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     } else {
       sub = tr('auth.m025') + ' 3 ' + tr('auth.m026') + ' 3 ' + tr('auth.m027');
       body =
@@ -1514,7 +1525,7 @@
         '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
       foot =
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m037') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m038') + '</button></div>' +
-        '<div class="auth-foot"><a href="#/play">' + tr('auth.m040') + '</a></div>';
+        '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     }
     $('#app').innerHTML = authShell(tr('auth.m041'), sub, body, foot, { hideBrand: true });
     if (step === 1 && !ob.env.checking && !ob.env.checked) {
@@ -2012,7 +2023,7 @@
     return dirChildren(parent).map(function (d) {
       var kids = dirChildren(d.id);
       var count = dirTrackCount(d.id);
-      return '<div class="tree-row" style="padding-left:' + (depth * 12) + 'px">' +
+      return '<div class="tree-row" data-action="lib-select-dir" data-dir="' + esc(d.id) + '" style="padding-left:' + (depth * 12) + 'px">' +
         (kids.length ? '<button class="tree-toggle' + (ui.openDirs[d.id] ? ' open' : '') + '" data-action="lib-toggle" data-dir="' + esc(d.id) + '" aria-label="' + tr('library.m001') + '">' + icon('chevron') + '</button>' : '<span class="tree-toggle"></span>') +
         '<button class="tree-item' + (ui.libraryDir === d.id ? ' active' : '') + '" data-action="lib-select-dir" data-dir="' + esc(d.id) + '" style="flex:1">' + icon('folder') + '<span class="name">' + esc(d.name) + '</span><span class="count">' + count + '</span></button>' +
         '</div>' +
@@ -2265,6 +2276,15 @@
         '<div class="fops">' + ops + '</div></div>';
     }).join('');
 
+    var incomingRows = state.incomingFiles.map(function (f) {
+      var sub = f.path && f.path !== f.name ? '<span>' + esc(f.path) + '</span>' : '';
+      return '<div class="import-row">' +
+        '<div class="fname"><b>' + esc(f.name) + '</b>' + sub + '</div>' +
+        '<div class="fsize num">' + fmtSize(f.size) + '</div>' +
+        '<div class="fstatus"><span class="badge badge-dim">' + tr('import.m008') + '</span></div>' +
+        '<div class="fops"></div></div>';
+    }).join('');
+
     var content =
       '<div class="page-head">' +
       '<div><h1>' + tr('import.m010') + '</h1><div class="sub">' + tr('import.m011') + '</div></div>' +
@@ -2274,9 +2294,15 @@
       '</div></div>' +
       '<div class="notice" style="margin-bottom:14px">' + icon('folder') +
       '<div>' + tr('import.m014') + ' <span class="mono">data/incoming/</span>。' + tr('import.m015') + ' uuid、' + tr('import.m016') + ' ' + state.settings.bitrate + 'kbps AAC ' + tr('import.m017') + ' 4 ' + tr('import.m018') + ' fMP4 ' + tr('import.m019') + '</div></div>' +
+      '<div class="card" style="overflow:hidden;margin-bottom:14px">' +
+      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m020') + '</div>' +
+      '<div style="display:flex;align-items:center;gap:10px"><span class="dim" style="font-size:12px">' + state.incomingFiles.length + ' ' + tr('import.m021') + '</span>' +
+      '<button class="btn btn-sm" data-action="import-refresh">' + icon('refresh') + tr('import.m036') + '</button></div></div>' +
+      '<div id="import-incoming-list">' + (incomingRows || '<div class="empty">' + tr('import.m022') + '</div>') + '</div>' +
+      '</div>' +
       '<div class="card" style="overflow:hidden">' +
-      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m020') + '</div><span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m021') + '</span></div>' +
-      '<div id="import-list">' + (rows || '<div class="empty">' + tr('import.m022') + '</div>') + '</div>' +
+      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m037') + '</div><span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m038') + '</span></div>' +
+      '<div id="import-list">' + (rows || '<div class="empty">' + tr('import.m039') + '</div>') + '</div>' +
       '</div>' +
       '<p class="hint" style="margin-top:12px">' + tr('import.m023') + (state.settings.keepOriginal ? tr('import.m024') + ' ' + esc(storageLabel(storageById(state.settings.keepOriginalStorage))) : tr('import.m025')) + '。</p>';
     adminShell('import', content);
@@ -2495,7 +2521,7 @@
       '<button class="seg-btn' + (ui.dockEditState === 'active' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="active">' + tr('settings.m184') + '</button>' +
       '<button class="seg-btn' + (ui.dockEditState === 'hidden' ? ' active' : '') + '" data-action="dock-state-edit" data-mode="hidden">' + tr('settings.m185') + '</button>' +
       '</div>' +
-      '<p class="hint">' + tr('settings.m192') + '</p>' +
+      '<p class="hint">' + tr('settings.m187') + '</p>' +
       dockStateFieldsHTML(ui.dockEditState) +
       '</div>' +
       '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m186') + '</h3>' +
@@ -3000,6 +3026,7 @@
       case 'pl-more-remove': removePlItem(Number(el.getAttribute('data-idx'))); break;
 
       case 'import-start': importStart(); break;
+      case 'import-refresh': refreshImportLists(); break;
       case 'import-retry': importRetry(Number(el.getAttribute('data-idx'))); break;
       case 'import-upload': importUpload(); break;
 
@@ -3273,6 +3300,14 @@
     };
   }
 
+  function adaptIncomingFile(f) {
+    return {
+      name: f.name, path: f.path || f.name,
+      size: (Number(f.sizeBytes) || 0) / 1048576,
+      modTime: Number(f.modTime) || 0
+    };
+  }
+
   function deviceLabel(ua) {
     ua = String(ua || '');
     var browser = 'Browser';
@@ -3340,6 +3375,11 @@
     adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
   }
 
+  async function refreshIncomingFiles() {
+    var res = await api('/api/admin/import/incoming');
+    state.incomingFiles = (res.files || []).map(adaptIncomingFile);
+  }
+
   async function refreshListeners() {
     var res = await api('/api/admin/listeners');
     state.adminListeners = adaptListeners(res.listeners || []);
@@ -3356,12 +3396,14 @@
   async function refreshAdmin() {
     var results = await Promise.all([
       api('/api/admin/dirs'), api('/api/admin/tracks'), api('/api/admin/queue'),
-      api('/api/admin/import/status'), api('/api/admin/listeners'), api('/api/admin/settings')
+      api('/api/admin/import/status'), api('/api/admin/listeners'), api('/api/admin/settings'),
+      api('/api/admin/import/incoming')
     ]);
     state.dirs = adaptDirs(results[0].dirs || []);
     state.tracks = (results[1].tracks || []).map(adaptTrack);
     applyStatus(results[2]);
     state.incoming = (results[3].jobs || []).map(adaptJob);
+    state.incomingFiles = (results[6].files || []).map(adaptIncomingFile);
     state.adminListeners = adaptListeners(results[4].listeners || []);
     state.listenersCount = state.adminListeners.length;
     adaptSettings(results[5].settings || {});
@@ -3862,10 +3904,17 @@
 
   /* ---------- 导入动作 ---------- */
 
+  async function refreshImportLists() {
+    try {
+      await Promise.all([refreshJobs(), refreshIncomingFiles()]);
+      if (routeName() === 'admin/import') renderImport();
+    } catch (e) { toast(e.message); }
+  }
+
   async function importStart() {
     try {
       var res = await api('/api/admin/import/scan', { method: 'POST', body: {} });
-      await refreshJobs();
+      await Promise.all([refreshJobs(), refreshIncomingFiles()]);
       toast(tr('import.m028') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
       render();
     } catch (e) { toast(e.message); }
@@ -3882,6 +3931,118 @@
     } catch (e) { toast(e.message); }
   }
 
+  function uploadStatusText(item) {
+    if (item.status === 'done') return tr('import.m048');
+    if (item.status === 'failed') return tr('import.m049');
+    if (item.status === 'uploading') return tr('import.m047');
+    return tr('import.m046');
+  }
+
+  function uploadProgressHTML(run) {
+    var rows = run.items.map(function (item, idx) {
+      return '<div class="upload-row" data-upload-row="' + idx + '">' +
+        '<div class="upload-name"><b>' + esc(item.file.name) + '</b><span data-upload-state>' + uploadStatusText(item) + '</span></div>' +
+        '<div class="upload-meter"><div class="bar"><i data-upload-bar style="width:0%"></i></div><b data-upload-pct>0%</b></div></div>';
+    }).join('');
+    return modalHead(tr('import.m043'), tr('import.m044', { n: run.items.length })) +
+      '<div class="modal-body"><div class="upload-list">' + rows + '</div></div>' +
+      '<div class="modal-foot"><span class="dim" id="upload-summary">' + tr('import.m045') + '</span><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('modal.m001') + '</button></div>';
+  }
+
+  function updateUploadRow(run, idx) {
+    if (ui.upload !== run) return;
+    var item = run.items[idx];
+    var row = document.querySelector('[data-upload-row="' + idx + '"]');
+    if (!item || !row) return;
+    var pct = Math.max(0, Math.min(100, Math.round(Number(item.progress) || 0)));
+    var bar = row.querySelector('[data-upload-bar]');
+    var label = row.querySelector('[data-upload-pct]');
+    var stateText = row.querySelector('[data-upload-state]');
+    if (bar) bar.style.width = pct + '%';
+    if (label) label.textContent = pct + '%';
+    if (stateText) stateText.textContent = uploadStatusText(item) + (item.error ? '：' + item.error : '');
+  }
+
+  function setUploadSummary(text) {
+    var el = $('#upload-summary');
+    if (el) el.textContent = text;
+  }
+
+  function uploadOne(file, item, run) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/api/admin/upload');
+      xhr.setRequestHeader('X-TMR-CSRF', '1');
+      xhr.upload.onprogress = function (e) {
+        if (!e.lengthComputable || !e.total) return;
+        item.progress = e.loaded / e.total * 100;
+        updateUploadRow(run, item.index);
+      };
+      xhr.onload = function () {
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ''); } catch (e) { /* 空响应 */ }
+        if (xhr.status >= 200 && xhr.status < 300) {
+          item.progress = 100;
+          resolve(data);
+          return;
+        }
+        var err = new Error(data && data.error ? data.error.message : tr('import.m052'));
+        err.status = xhr.status;
+        err.code = data && data.error ? data.error.code : '';
+        reject(err);
+      };
+      xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
+      var form = new FormData();
+      form.append('file', file, file.name);
+      xhr.send(form);
+    });
+  }
+
+  async function startUpload(files) {
+    var run = {
+      items: files.map(function (file, idx) {
+        return { file: file, index: idx, progress: 0, status: 'waiting', error: '' };
+      }),
+      done: 0,
+      failed: 0
+    };
+    var unauthorized = false;
+    ui.upload = run;
+    openModal(uploadProgressHTML(run), true);
+    for (var i = 0; i < run.items.length; i++) {
+      if (ui.upload !== run) break;
+      var item = run.items[i];
+      item.status = 'uploading';
+      updateUploadRow(run, i);
+      setUploadSummary(tr('import.m050', { n: i + 1, total: run.items.length }));
+      try {
+        await uploadOne(item.file, item, run);
+        item.status = 'done';
+        run.done += 1;
+      } catch (e) {
+        item.status = 'failed';
+        item.error = e.message || tr('import.m052');
+        run.failed += 1;
+        updateUploadRow(run, i);
+        if (e.status === 401) {
+          unauthorized = true;
+          navigate('#/admin/login');
+          break;
+        }
+        continue;
+      }
+      updateUploadRow(run, i);
+    }
+    if (unauthorized) return;
+    var summary = tr('import.m051', { done: run.done, failed: run.failed });
+    setUploadSummary(summary);
+    toast(summary);
+    try {
+      await Promise.all([refreshIncomingFiles(), refreshJobs()]);
+      if (routeName() === 'admin/import') renderImport();
+    } catch (e) { toast(e.message); }
+  }
+
   function importUpload() {
     var input = document.createElement('input');
     input.type = 'file';
@@ -3890,12 +4051,15 @@
     input.addEventListener('change', function () {
       var files = Array.prototype.slice.call(input.files || []);
       if (!files.length) return;
-      var form = new FormData();
-      files.forEach(function (file) { form.append('file', file, file.name); });
-      api('/api/admin/upload', { method: 'POST', body: form }).then(function (res) {
-        toast(tr('import.m034') + ' ' + ((res.uploaded || []).length) + ' ' + tr('import.m035'));
-        return refreshJobs();
-      }).then(function () { render(); }).catch(function (e) { toast(e.message); });
+      var total = files.reduce(function (sum, file) { return sum + file.size; }, 0);
+      if (files.length > UPLOAD_WARN_FILES || total > UPLOAD_WARN_BYTES) {
+        var size = total >= 1048576 ? (total / 1048576).toFixed(1) + ' MiB' : Math.max(1, Math.round(total / 1024)) + ' KiB';
+        confirmBox(tr('import.m040'), tr('import.m041', { n: files.length, size: size }), tr('import.m042'), true, function (ok) {
+          if (ok) startUpload(files);
+        });
+        return;
+      }
+      startUpload(files);
     });
     input.click();
   }
@@ -4123,9 +4287,11 @@
       state.admin.username = data.username || '';
       adaptSettings(data.settings || {});
       applyAppearance();
+      state.booted = true;
       var r = routeName();
-      if (!data.setup && r.indexOf('admin') === 0) {
-        navigate('#/admin/setup');
+      if (!data.setup) {
+        if (r !== 'admin/setup') { navigate('#/admin/setup'); return; }
+        render();
         return;
       }
       if (data.setup && r === 'admin/setup') {
