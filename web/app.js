@@ -751,6 +751,7 @@
     storageEditId: null,
     storageDraft: null,
     importTimer: null,
+    importSelected: {},
     tickTimer: null,
     upload: null
   };
@@ -2261,16 +2262,26 @@
   /* ---------- 导入 ---------- */
 
   function renderImport() {
+    var jobs = state.incoming.filter(function (f) { return f.jobId; });
+    var valid = {};
+    jobs.forEach(function (f) { valid[f.jobId] = true; });
+    Object.keys(ui.importSelected).forEach(function (id) { if (!valid[id]) delete ui.importSelected[id]; });
+    var selCount = Object.keys(ui.importSelected).length;
+    if (!selCount) ui.importSelected = {};
+
     var rows = state.incoming.map(function (f, i) {
+      var sel = !!ui.importSelected[f.jobId];
       var badge = f.status === 'done' ? '<span class="badge badge-ok">' + tr('import.m001') + '</span>' :
         f.status === 'failed' ? '<span class="badge badge-danger">' + tr('import.m002') + '</span>' :
+        f.status === 'paused' ? '<span class="badge badge-warn">' + tr('import.m053') + '</span>' :
         f.status === 'transcoding' ? '<span class="badge badge-warn">' + tr('import.m003') + '</span>' : '<span class="badge badge-dim">' + tr('import.m004') + '</span>';
       var cell = f.status === 'transcoding'
         ? '<div style="display:flex;flex-direction:column;gap:4px;min-width:80px"><div class="bar"><i style="width:' + f.progress + '%"></i></div><span class="dim" style="font-size:11px">' + tr('import.m005') + ' ' + f.progress + '%</span></div>'
         : badge;
-      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + state.settings.bitrate + 'kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : tr('import.m008'));
+      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + state.settings.bitrate + 'kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
       var ops = f.status === 'failed' ? '<button class="btn btn-sm" data-action="import-retry" data-idx="' + i + '">' + tr('import.m009') + '</button>' : '';
-      return '<div class="import-row">' +
+      return '<div class="import-row' + (sel ? ' selected' : '') + '">' +
+        '<label class="c-check"><input class="checkbox" type="checkbox" data-select-job="' + f.jobId + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('import.m055') + ' ' + esc(f.name) + '"></label>' +
         '<div class="fname"><b>' + esc(f.name) + '</b><span>' + note + '</span></div>' +
         '<div class="fsize num">' + fmtSize(f.size) + '</div>' +
         '<div class="fstatus">' + cell + '</div>' +
@@ -2302,75 +2313,25 @@
       '<div id="import-incoming-list">' + (incomingRows || '<div class="empty">' + tr('import.m022') + '</div>') + '</div>' +
       '</div>' +
       '<div class="card" style="overflow:hidden">' +
-      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m037') + '</div><span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m038') + '</span></div>' +
+      '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m037') + '</div>' +
+      '<div class="row" style="align-items:center;gap:10px"><label class="c-check" title="' + tr('import.m055') + '"><input class="checkbox" type="checkbox" id="import-all" aria-label="' + tr('import.m055') + '"></label>' +
+      '<span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m038') + '</span>' +
+      '<button class="btn btn-sm" data-action="import-clear-finished">' + icon('trash') + tr('import.m056') + '</button></div></div>' +
       '<div id="import-list">' + (rows || '<div class="empty">' + tr('import.m039') + '</div>') + '</div>' +
+      (selCount ? '<div class="batchbar" style="position:static;margin:10px 14px 14px"><b>' + tr('import.m057') + ' ' + selCount + ' ' + tr('import.m038') + '</b><span class="grow"></span>' +
+        '<button class="btn btn-sm" data-action="import-pause">' + icon('pause') + tr('import.m058') + '</button>' +
+        '<button class="btn btn-sm" data-action="import-resume">' + icon('play') + tr('import.m059') + '</button>' +
+        '<button class="btn btn-sm btn-danger" data-action="import-delete">' + icon('trash') + tr('import.m060') + '</button>' +
+        '<button class="btn btn-sm btn-ghost" data-action="import-batch-clear">' + tr('import.m061') + '</button></div>' : '') +
       '</div>' +
       '<p class="hint" style="margin-top:12px">' + tr('import.m023') + (state.settings.keepOriginal ? tr('import.m024') + ' ' + esc(storageLabel(storageById(state.settings.keepOriginalStorage))) : tr('import.m025')) + '。</p>';
     adminShell('import', content);
+    var all = $('#import-all');
+    if (all) all.checked = jobs.length > 0 && jobs.every(function (j) { return !!ui.importSelected[j.jobId]; });
   }
 
-  function importStart() {
-    if (ui.importTimer) { toast(tr('import.m026')); return; }
-    var pending = state.incoming.filter(function (f) { return f.status === 'pending'; });
-    if (!pending.length) { toast(tr('import.m027')); return; }
-    toast(tr('import.m028') + ' ' + pending.length + ' ' + tr('import.m029'));
-    ui.importTimer = setInterval(function () {
-      var f = state.incoming.filter(function (x) { return x.status === 'pending' || x.status === 'transcoding'; })[0];
-      if (!f) {
-        clearInterval(ui.importTimer);
-        ui.importTimer = null;
-        save(); render();
-        toast(tr('import.m030'));
-        return;
-      }
-      if (f.status === 'pending') { f.status = 'transcoding'; f.progress = 0; }
-      f.progress = Math.min(100, (f.progress || 0) + 8);
-      if (f.progress >= 100) {
-        f.status = 'done';
-        if (!/broken/i.test(f.name)) {
-          state.tracks.push({
-            id: 't' + uid(),
-            title: f.name.replace(/\.[^.]+$/, ''),
-            artist: tr('import.m031'),
-            album: tr('import.m032'),
-            dir: ui.libraryDir || 'default',
-            duration: 180 + Math.floor(Math.random() * 120),
-            bitrate: state.settings.bitrate,
-            size: f.size,
-            addedAt: Date.now()
-          });
-        }
-      }
-      save();
-      if (routeName() === 'admin/import') renderImport();
-    }, 220);
-  }
-
-  function importRetry(idx) {
-    var f = state.incoming[idx];
-    if (!f) return;
-    f.status = 'pending'; f.progress = 0; f.error = '';
-    save();
-    toast(tr('import.m033'));
-    render();
-  }
-
-  function importUpload() {
-    var input = document.createElement('input');
-    input.type = 'file';
-    input.accept = 'audio/*';
-    input.multiple = true;
-    input.addEventListener('change', function () {
-      var files = Array.prototype.slice.call(input.files || []);
-      if (!files.length) return;
-      files.forEach(function (file) {
-        state.incoming.push({ name: file.name, size: file.size / 1048576, status: 'pending', progress: 0, error: '' });
-      });
-      save();
-      toast(tr('import.m034') + ' ' + files.length + ' ' + tr('import.m035'));
-      render();
-    });
-    input.click();
+  function renderImportSelection() {
+    if (routeName() === 'admin/import') render();
   }
 
   /* ---------- 设置 ---------- */
@@ -3042,6 +3003,17 @@
       case 'import-refresh': refreshImportLists(); break;
       case 'import-retry': importRetry(Number(el.getAttribute('data-idx'))); break;
       case 'import-upload': importUpload(); break;
+      case 'import-dir-ok': importDirOk(); break;
+      case 'import-dir-create': importCreateDir(); break;
+      case 'import-pause': openImportPause(); break;
+      case 'import-pause-wait': doImportPause(false); break;
+      case 'import-pause-now': doImportPause(true); break;
+      case 'import-resume': importResume(); break;
+      case 'import-delete': openImportDelete(); break;
+      case 'import-delete-recycle': doImportDelete('recycle'); break;
+      case 'import-delete-discard': doImportDelete('discard'); break;
+      case 'import-clear-finished': clearFinishedJobs(); break;
+      case 'import-batch-clear': ui.importSelected = {}; render(); break;
 
       case 'listener-kick': kickListener(id); break;
       case 'listeners-more': openListenersModal(); break;
@@ -3072,6 +3044,21 @@
       var srow = t.closest('.tbl-row');
       if (srow) srow.classList.toggle('selected', t.checked);
       refreshLibraryRows();
+      return;
+    }
+    if (t.hasAttribute('data-select-job')) {
+      var jid = t.getAttribute('data-select-job');
+      if (t.checked) ui.importSelected[jid] = true; else delete ui.importSelected[jid];
+      var jrow = t.closest('.import-row');
+      if (jrow) jrow.classList.toggle('selected', t.checked);
+      renderImportSelection();
+      return;
+    }
+    if (t.id === 'import-all') {
+      var jobs = state.incoming.filter(function (j) { return j.jobId; });
+      ui.importSelected = {};
+      if (t.checked) jobs.forEach(function (j) { ui.importSelected[j.jobId] = true; });
+      render();
       return;
     }
     if (t.id === 'bg-file' && t.files && t.files[0]) {
@@ -3309,7 +3296,7 @@
   function adaptJob(j) {
     return {
       jobId: j.id, name: j.originalName, size: (Number(j.sizeBytes) || 0) / 1048576,
-      status: j.status === 'ready' ? 'done' : j.status,
+      status: j.status === 'ready' ? 'done' : j.status, dirId: j.dirId || null,
       progress: Number(j.progress) || 0, error: j.error || '', trackId: j.trackId || ''
     };
   }
@@ -3933,13 +3920,146 @@
     } catch (e) { toast(e.message); }
   }
 
-  async function importStart() {
+  function selectedJobIDs() {
+    return Object.keys(ui.importSelected);
+  }
+
+  function openImportDir() {
+    var current = state.dirs.filter(function (d) { return d.id === ui.libraryDir; })[0] || state.dirs[0];
+    var selectedID = current ? current.dirId : null;
+    var options = state.dirs.map(function (d) {
+      return '<option value="' + d.dirId + '"' + (d.dirId === selectedID ? ' selected' : '') + '>' + esc(d.id) + '</option>';
+    }).join('');
+    openModal(
+      modalHead(tr('import.m077'), tr('import.m078')) +
+      '<div class="modal-body">' +
+      '<div class="field"><label for="import-dir-select">' + tr('import.m079') + '</label><select class="select" id="import-dir-select">' + options + '</select></div>' +
+      '<div class="field"><label for="import-dir-new">' + tr('import.m080') + '</label><div class="row"><input class="input" id="import-dir-new" placeholder="' + tr('import.m081') + '"><button class="btn btn-sm" data-action="import-dir-create">' + tr('import.m082') + '</button></div></div>' +
+      '<p class="hint" id="import-dir-error" style="color:var(--danger);min-height:16px"></p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('import.m061') + '</button><button class="btn btn-primary" data-action="import-dir-ok">' + tr('import.m028') + '</button></div>'
+    );
+  }
+
+  async function importCreateDir() {
+    var name = (($('#import-dir-new') || {}).value || '').trim();
+    var parentID = Number(($('#import-dir-select') || {}).value);
+    if (!name) { $('#import-dir-error').textContent = tr('import.m084'); return; }
     try {
-      var res = await api('/api/admin/import/scan', { method: 'POST', body: {} });
+      var res = await api('/api/admin/dirs', { method: 'POST', body: { name: name, parentId: isNaN(parentID) ? null : parentID } });
+      await refreshDirs();
+      openImportDir();
+      var select = $('#import-dir-select');
+      if (select && res.dir) select.value = String(res.dir.id);
+      toast(tr('import.m085'));
+    } catch (e) {
+      var err = $('#import-dir-error');
+      if (err) err.textContent = e.message;
+    }
+  }
+
+  async function startImportScan(dirID) {
+    try {
+      var res = await api('/api/admin/import/scan', { method: 'POST', body: { dirId: dirID } });
       await Promise.all([refreshJobs(), refreshIncomingFiles()]);
+      closeModal();
       toast(tr('import.m028') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
       render();
     } catch (e) { toast(e.message); }
+  }
+
+  function importDirOk() {
+    var select = $('#import-dir-select');
+    var dirID = Number(select && select.value);
+    if (!select || isNaN(dirID)) { $('#import-dir-error').textContent = tr('import.m084'); return; }
+    startImportScan(dirID);
+  }
+
+  function importStart() {
+    if (!state.dirs.length) { toast(tr('import.m077')); return; }
+    openImportDir();
+  }
+
+  function openImportPause() {
+    var ids = selectedJobIDs();
+    if (!ids.length) return;
+    var running = state.incoming.some(function (f) {
+      return ui.importSelected[f.jobId] && (f.status === 'transcoding' || f.status === 'probing');
+    });
+    if (!running) { doImportPause(false); return; }
+    openModal(
+      modalHead(tr('import.m062'), tr('import.m063')) +
+      '<div class="modal-body"><p class="hint">' + tr('import.m066') + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('import.m061') + '</button><button class="btn btn-primary" data-action="import-pause-wait">' + tr('import.m064') + '</button><button class="btn btn-danger" data-action="import-pause-now">' + tr('import.m065') + '</button></div>'
+    );
+  }
+
+  async function doImportPause(interrupt) {
+    var ids = selectedJobIDs();
+    if (!ids.length) return;
+    try {
+      var res = await api('/api/admin/import/pause', { method: 'POST', body: { ids: ids, interrupt: !!interrupt } });
+      ui.importSelected = {};
+      closeModal();
+      await refreshJobs();
+      toast(tr('import.m067', { n: res.paused || 0 }));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function importResume() {
+    var ids = selectedJobIDs();
+    if (!ids.length) return;
+    try {
+      var res = await api('/api/admin/import/resume', { method: 'POST', body: { ids: ids } });
+      ui.importSelected = {};
+      await refreshJobs();
+      toast(tr('import.m068', { n: res.resumed || 0 }));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function openImportDelete() {
+    var ids = selectedJobIDs();
+    if (!ids.length) return;
+    var ready = 0, unfinished = 0;
+    state.incoming.forEach(function (f) {
+      if (!ui.importSelected[f.jobId]) return;
+      if (f.status === 'done') ready++; else unfinished++;
+    });
+    var detail = tr('import.m070');
+    if (ready && !unfinished) detail = tr('import.m086');
+    openModal(
+      modalHead(tr('import.m069'), detail) +
+      '<div class="modal-body"><p class="hint">' + tr('import.m073', { n: ids.length }) + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('import.m061') + '</button><button class="btn" data-action="import-delete-recycle">' + tr('import.m071') + '</button><button class="btn btn-danger" data-action="import-delete-discard">' + tr('import.m072') + '</button></div>'
+    );
+  }
+
+  async function doImportDelete(mode) {
+    var ids = selectedJobIDs();
+    if (!ids.length) return;
+    try {
+      var res = await api('/api/admin/import/delete', { method: 'POST', body: { ids: ids, mode: mode } });
+      ui.importSelected = {};
+      closeModal();
+      await Promise.all([refreshJobs(), refreshIncomingFiles()]);
+      toast(tr('import.m073', { n: res.deleted || 0 }));
+      render();
+    } catch (e) { toast(e.message); }
+  }
+
+  function clearFinishedJobs() {
+    confirmBox(tr('import.m056'), tr('import.m074'), tr('import.m075'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/import/clear-finished', { method: 'POST', body: {} }).then(function (res) {
+        ui.importSelected = {};
+        return refreshJobs().then(function () {
+          toast(tr('import.m076', { n: res.removed || 0 }));
+          render();
+        });
+      }).catch(function (e) { toast(e.message); });
+    });
   }
 
   async function importRetry(idx) {

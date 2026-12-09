@@ -52,7 +52,7 @@ func TestImportAndRetranscodeWithFFmpeg(t *testing.T) {
 	if err := svc.Start(ctx); err != nil {
 		t.Fatal(err)
 	}
-	created, err := svc.Scan(ctx)
+	created, err := svc.Scan(ctx, nil)
 	if err != nil || created != 1 {
 		t.Fatalf("scan created=%d err=%v", created, err)
 	}

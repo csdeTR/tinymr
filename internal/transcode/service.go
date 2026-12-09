@@ -33,6 +33,7 @@ var (
 
 const (
 	StatusPending     = "pending"
+	StatusPaused      = "paused"
 	StatusProbing     = "probing"
 	StatusTranscoding = "transcoding"
 	StatusReady       = "ready"
@@ -46,6 +47,7 @@ type Job struct {
 	Status       string  `json:"status"`
 	Progress     float64 `json:"progress"`
 	SizeBytes    int64   `json:"sizeBytes"`
+	DirID        *int64  `json:"dirId,omitempty"`
 	TrackID      string  `json:"trackId,omitempty"`
 	Error        string  `json:"error,omitempty"`
 	CreatedAt    int64   `json:"createdAt"`
@@ -64,6 +66,14 @@ type Service struct {
 	store   *store.Store
 	catalog *catalog.Catalog
 	notify  chan struct{}
+
+	mu      sync.Mutex
+	running map[string]*runState
+}
+
+type runState struct {
+	cancel context.CancelFunc
+	done   chan struct{}
 }
 
 type Config struct {
@@ -78,6 +88,7 @@ func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
 		store:   st,
 		catalog: cat,
 		notify:  make(chan struct{}, 1),
+		running: make(map[string]*runState),
 	}
 }
 
@@ -125,7 +136,7 @@ func (s *Service) loop(ctx context.Context) {
 			if err != nil || job == nil {
 				break
 			}
-			s.process(ctx, *job)
+			s.runJob(ctx, *job)
 		}
 		select {
 		case <-ctx.Done():
@@ -135,7 +146,42 @@ func (s *Service) loop(ctx context.Context) {
 	}
 }
 
-func (s *Service) Scan(ctx context.Context) (int, error) {
+func (s *Service) runJob(ctx context.Context, job Job) {
+	runCtx, cancel := context.WithCancel(ctx)
+	state := &runState{cancel: cancel, done: make(chan struct{})}
+	s.mu.Lock()
+	s.running[job.ID] = state
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.running, job.ID)
+		s.mu.Unlock()
+		close(state.done)
+	}()
+	s.process(runCtx, job)
+}
+
+func (s *Service) cancelRunning(id string) {
+	s.mu.Lock()
+	state := s.running[id]
+	s.mu.Unlock()
+	if state == nil {
+		return
+	}
+	state.cancel()
+	select {
+	case <-state.done:
+	case <-time.After(15 * time.Second):
+	}
+}
+
+func (s *Service) Scan(ctx context.Context, dirID *int64) (int, error) {
+	if dirID != nil {
+		if _, err := s.catalog.Dir(ctx, *dirID); err != nil {
+			return 0, err
+		}
+	}
 	root := filepath.Join(s.cfg.DataDir, "incoming")
 	var created int
 	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
@@ -150,8 +196,8 @@ func (s *Service) Scan(ctx context.Context) (int, error) {
 		}
 		var exists int
 		if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs
-			WHERE source_path = ? AND status IN (?, ?, ?, ?)`, path,
-			StatusPending, StatusProbing, StatusTranscoding, StatusFailed).Scan(&exists); err != nil {
+			WHERE source_path = ? AND status IN (?, ?, ?, ?, ?)`, path,
+			StatusPending, StatusPaused, StatusProbing, StatusTranscoding, StatusFailed).Scan(&exists); err != nil {
 			return err
 		}
 		if exists > 0 {
@@ -163,9 +209,9 @@ func (s *Service) Scan(ctx context.Context) (int, error) {
 		}
 		now := time.Now().UnixMilli()
 		_, err = s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
-			(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
-			VALUES (?, ?, ?, ?, 0, ?, ?, ?)`,
-			catalog.NewID(), path, entry.Name(), StatusPending, info.Size(), now, now)
+			(id, source_path, original_name, status, progress, size_bytes, dir_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+			catalog.NewID(), path, entry.Name(), StatusPending, info.Size(), nullableID(dirID), now, now)
 		if err != nil {
 			return err
 		}
@@ -181,6 +227,13 @@ func (s *Service) Scan(ctx context.Context) (int, error) {
 	return created, nil
 }
 
+func nullableID(id *int64) any {
+	if id == nil {
+		return nil
+	}
+	return *id
+}
+
 func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
 	root := filepath.Join(s.cfg.DataDir, "incoming")
 	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
@@ -189,7 +242,7 @@ func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
 		return nil, err
 	}
 	rows, err := s.store.DB.QueryContext(ctx, `SELECT source_path FROM import_jobs
-		WHERE status IN (?, ?, ?, ?)`, StatusPending, StatusProbing, StatusTranscoding, StatusFailed)
+		WHERE status IN (?, ?, ?, ?, ?)`, StatusPending, StatusPaused, StatusProbing, StatusTranscoding, StatusFailed)
 	if err != nil {
 		return nil, err
 	}
@@ -245,7 +298,7 @@ func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
 
 func (s *Service) Jobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
+		dir_id, COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -283,6 +336,111 @@ func (s *Service) DeleteJob(ctx context.Context, id string) error {
 		return catalog.ErrNotFound
 	}
 	return nil
+}
+
+func (s *Service) Pause(ctx context.Context, ids []string, interrupt bool) (int, error) {
+	paused := 0
+	for _, id := range ids {
+		res, err := s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, error = '', updated_at = ?
+			WHERE id = ? AND status = ?`, StatusPaused, time.Now().UnixMilli(), id, StatusPending)
+		if err != nil {
+			return paused, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			paused++
+			continue
+		}
+		if !interrupt {
+			continue
+		}
+		s.cancelRunning(id)
+		res, err = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, error = '', updated_at = ?
+			WHERE id = ? AND status IN (?, ?)`, StatusPaused, time.Now().UnixMilli(), id, StatusProbing, StatusTranscoding)
+		if err != nil {
+			return paused, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			paused++
+			continue
+		}
+		var status string
+		if err := s.store.DB.QueryRowContext(ctx, `SELECT status FROM import_jobs WHERE id = ?`, id).Scan(&status); err == nil && status == StatusPaused {
+			paused++
+		}
+	}
+	return paused, nil
+}
+
+func (s *Service) Resume(ctx context.Context, ids []string) (int, error) {
+	resumed := 0
+	for _, id := range ids {
+		res, err := s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET status = ?, progress = 0, error = '', updated_at = ?
+			WHERE id = ? AND status = ?`, StatusPending, time.Now().UnixMilli(), id, StatusPaused)
+		if err != nil {
+			return resumed, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			resumed++
+		}
+	}
+	if resumed > 0 {
+		s.Notify()
+	}
+	return resumed, nil
+}
+
+func (s *Service) ClearFinished(ctx context.Context) (int64, error) {
+	res, err := s.store.DB.ExecContext(ctx, `DELETE FROM import_jobs WHERE status = ?`, StatusReady)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	return affected, nil
+}
+
+func (s *Service) DeleteTasks(ctx context.Context, ids []string, mode string) (int, error) {
+	if mode != "recycle" && mode != "discard" {
+		return 0, errors.New("invalid delete mode")
+	}
+	deleted := 0
+	for _, id := range ids {
+		var source, status, trackID string
+		err := s.store.DB.QueryRowContext(ctx, `SELECT source_path, status, COALESCE(track_id, '') FROM import_jobs WHERE id = ?`, id).
+			Scan(&source, &status, &trackID)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue
+		}
+		if err != nil {
+			return deleted, err
+		}
+		if status == StatusProbing || status == StatusTranscoding {
+			s.cancelRunning(id)
+			if err := s.store.DB.QueryRowContext(ctx, `SELECT source_path, status, COALESCE(track_id, '') FROM import_jobs WHERE id = ?`, id).
+				Scan(&source, &status, &trackID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return deleted, err
+			}
+		}
+		if status != StatusReady && trackID == "" && source != "" {
+			if mode == "recycle" {
+				if strings.HasSuffix(strings.ToLower(source), ".failed") {
+					target := source[:len(source)-len(".failed")]
+					if err := os.Rename(source, target); err != nil && !errors.Is(err, os.ErrNotExist) {
+						return deleted, fmt.Errorf("restore source: %w", err)
+					}
+				}
+			} else if err := os.Remove(source); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return deleted, fmt.Errorf("remove source: %w", err)
+			}
+		}
+		res, err := s.store.DB.ExecContext(ctx, `DELETE FROM import_jobs WHERE id = ?`, id)
+		if err != nil {
+			return deleted, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 func (s *Service) Retranscode(ctx context.Context, trackID string) error {
@@ -346,7 +504,7 @@ func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) 
 
 func (s *Service) nextPending(ctx context.Context) (*Job, error) {
 	row := s.store.DB.QueryRowContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs
+		dir_id, COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs
 		WHERE status = ? ORDER BY created_at LIMIT 1`, StatusPending)
 	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -364,8 +522,13 @@ type scanner interface {
 
 func scanJob(row scanner) (Job, error) {
 	var job Job
+	var dirID sql.NullInt64
 	err := row.Scan(&job.ID, &job.SourcePath, &job.OriginalName, &job.Status, &job.Progress,
-		&job.SizeBytes, &job.TrackID, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+		&job.SizeBytes, &dirID, &job.TrackID, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+	if dirID.Valid {
+		id := dirID.Int64
+		job.DirID = &id
+	}
 	return job, err
 }
 
@@ -392,11 +555,19 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 	probe, err := probeFile(ctx, s.cfg.FFprobe, job.SourcePath)
 	if err != nil {
+		if ctx.Err() != nil {
+			s.pauseCanceled(ctx, job)
+			return
+		}
 		s.fail(ctx, job, err)
 		return
 	}
 	if probe.Title == "" {
 		probe.Title = fallbackTitle(job.OriginalName)
+	}
+	if ctx.Err() != nil {
+		s.pauseCanceled(ctx, job)
+		return
 	}
 
 	isRetranscode := job.TrackID != ""
@@ -413,19 +584,27 @@ func (s *Service) process(ctx context.Context, job Job) {
 	if trackID == "" {
 		trackID = catalog.NewID()
 	}
-	dirID, err := s.catalog.DefaultDirID(ctx)
-	if err != nil {
-		s.fail(ctx, job, err)
-		return
-	}
-	dirPath, err := s.catalog.DirPath(ctx, dirID)
-	if err != nil {
-		s.fail(ctx, job, err)
-		return
-	}
-	libraryRel := filepath.ToSlash(filepath.Join(dirPath, trackID))
+	var dirID int64
+	var libraryRel string
 	if isRetranscode {
+		dirID = existing.DirID
 		libraryRel = existing.LibraryPath
+	} else {
+		if job.DirID != nil {
+			dirID = *job.DirID
+		} else {
+			dirID, err = s.catalog.DefaultDirID(ctx)
+			if err != nil {
+				s.fail(ctx, job, err)
+				return
+			}
+		}
+		dirPath, err := s.catalog.DirPath(ctx, dirID)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		libraryRel = filepath.ToSlash(filepath.Join(dirPath, trackID))
 	}
 
 	tmpRoot := filepath.Join(s.cfg.DataDir, "tmp")
@@ -453,10 +632,21 @@ func (s *Service) process(ctx context.Context, job Job) {
 		hash, err := copyWithSHA(job.SourcePath, originalPath)
 		if err != nil {
 			_ = os.RemoveAll(filepath.Dir(originalPath))
-			s.fail(ctx, job, err)
+			if ctx.Err() != nil {
+				s.pauseCanceled(ctx, job)
+			} else {
+				s.fail(ctx, job, err)
+			}
 			return
 		}
 		sourceSHA = hash
+	}
+	if ctx.Err() != nil {
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.pauseCanceled(ctx, job)
+		return
 	}
 
 	s.setJob(ctx, job.ID, StatusTranscoding, 0, "")
@@ -467,7 +657,11 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if originalPath != "" && !isRetranscode {
 			_ = os.RemoveAll(filepath.Dir(originalPath))
 		}
-		s.fail(ctx, job, err)
+		if ctx.Err() != nil {
+			s.pauseCanceled(ctx, job)
+		} else {
+			s.fail(ctx, job, err)
+		}
 		return
 	}
 	segments, err := parsePlaylist(filepath.Join(tmpDir, "index.m3u8"))
@@ -475,7 +669,18 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if originalPath != "" && !isRetranscode {
 			_ = os.RemoveAll(filepath.Dir(originalPath))
 		}
-		s.fail(ctx, job, err)
+		if ctx.Err() != nil {
+			s.pauseCanceled(ctx, job)
+		} else {
+			s.fail(ctx, job, err)
+		}
+		return
+	}
+	if ctx.Err() != nil {
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.pauseCanceled(ctx, job)
 		return
 	}
 	durationMS := int64(0)
@@ -509,11 +714,22 @@ func (s *Service) process(ctx context.Context, job Job) {
 		s.fail(ctx, job, err)
 		return
 	}
+	if ctx.Err() != nil {
+		_ = os.RemoveAll(libraryDir)
+		if backup != "" {
+			_ = os.Rename(backup, libraryDir)
+		}
+		if originalPath != "" && !isRetranscode {
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+		}
+		s.pauseCanceled(ctx, job)
+		return
+	}
 
 	now := time.Now().UnixMilli()
 	track := catalog.Track{
 		ID:           trackID,
-		DirID:        existing.DirID,
+		DirID:        dirID,
 		Title:        existing.Title,
 		Artist:       existing.Artist,
 		Album:        existing.Album,
@@ -558,6 +774,10 @@ func (s *Service) process(ctx context.Context, job Job) {
 
 	s.setJob(ctx, job.ID, StatusReady, 100, "")
 	s.setJobTrack(ctx, job.ID, trackID)
+}
+
+func (s *Service) pauseCanceled(ctx context.Context, job Job) {
+	s.setJob(context.WithoutCancel(ctx), job.ID, StatusPaused, 0, "")
 }
 
 func (s *Service) fail(ctx context.Context, job Job, cause error) {

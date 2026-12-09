@@ -689,13 +689,14 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 
 .import-row {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 84px 110px 92px;
+  grid-template-columns: 22px minmax(0, 1fr) 84px 110px 92px;
   gap: 10px;
   align-items: center;
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
   font-size: 13.5px;
 }
+.import-row.selected { background: var(--panel-2); }
 .import-row .fname { display: flex; flex-direction: column; min-width: 0; line-height: 1.25; }
 .import-row .fname b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .import-row .fname span { font-size: 12px; color: var(--dim); line-height: 1.2; }
@@ -934,10 +935,11 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
   .pl-row .btn-icon,
   .queue-row .btn-icon,
   .tbl-row .btn-icon { width: 38px; min-height: 38px; }
-  .import-row { grid-template-columns: minmax(0, 1fr) 104px; row-gap: 4px; padding: 8px 12px; }
+  .import-row { grid-template-columns: 22px minmax(0, 1fr) 104px; row-gap: 4px; padding: 8px 12px; }
+  .import-row .c-check { grid-row: 1 / span 2; align-self: start; padding-top: 2px; }
   .import-row .fsize { display: none; }
-  .import-row .fstatus { justify-self: end; }
-  .import-row .fops { grid-column: 2; justify-self: end; }
+  .import-row .fstatus { justify-self: end; grid-column: 3; }
+  .import-row .fops { grid-column: 2 / 4; justify-self: end; }
   .modal { max-width: 100%; }
   .play-top { top: 18px; max-width: 62vw; }
   .np-title { font-size: 15px; }

@@ -2,11 +2,13 @@ package transcode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/store"
 )
 
@@ -104,6 +106,107 @@ func TestTagValueIsCaseInsensitive(t *testing.T) {
 	}
 	if got := tagValue(tags, "artist", "album_artist"); got != "B" {
 		t.Fatalf("artist = %q", got)
+	}
+}
+
+func TestScanTargetDirAndTaskControls(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "目标目录")
+	if err != nil {
+		t.Fatal(err)
+	}
+	incoming := filepath.Join(dataDir, "incoming")
+	if err := os.MkdirAll(incoming, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(incoming, "a.mp3")
+	if err := os.WriteFile(source, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := svc.Scan(ctx, &dir.ID); err != nil || created != 1 {
+		t.Fatalf("scan = %d, %v", created, err)
+	}
+	var jobID string
+	var jobDir int64
+	if err := st.DB.QueryRowContext(ctx, `SELECT id, dir_id FROM import_jobs WHERE source_path = ?`, source).Scan(&jobID, &jobDir); err != nil {
+		t.Fatal(err)
+	}
+	if jobDir != dir.ID {
+		t.Fatalf("job dir = %d, want %d", jobDir, dir.ID)
+	}
+	if paused, err := svc.Pause(ctx, []string{jobID}, true); err != nil || paused != 1 {
+		t.Fatalf("pause = %d, %v", paused, err)
+	}
+	if err := svc.recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var status string
+	if err := st.DB.QueryRowContext(ctx, `SELECT status FROM import_jobs WHERE id = ?`, jobID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != StatusPaused {
+		t.Fatalf("recover changed paused job to %s", status)
+	}
+	if resumed, err := svc.Resume(ctx, []string{jobID}); err != nil || resumed != 1 {
+		t.Fatalf("resume = %d, %v", resumed, err)
+	}
+	if paused, err := svc.Pause(ctx, []string{jobID}, false); err != nil || paused != 1 {
+		t.Fatalf("pause pending = %d, %v", paused, err)
+	}
+	if deleted, err := svc.DeleteTasks(ctx, []string{jobID}, "recycle"); err != nil || deleted != 1 {
+		t.Fatalf("delete recycle = %d, %v", deleted, err)
+	}
+	if _, err := os.Stat(source); err != nil {
+		t.Fatalf("recycled source missing: %v", err)
+	}
+
+	failedSource := filepath.Join(incoming, "bad.mp3.failed")
+	if err := os.WriteFile(failedSource, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
+		VALUES ('failed1', ?, 'bad.mp3.failed', ?, 0, 1, 1, 1)`, failedSource, StatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := svc.DeleteTasks(ctx, []string{"failed1"}, "recycle"); err != nil || deleted != 1 {
+		t.Fatalf("delete failed recycle = %d, %v", deleted, err)
+	}
+	if _, err := os.Stat(filepath.Join(incoming, "bad.mp3")); err != nil {
+		t.Fatalf("failed source not restored: %v", err)
+	}
+
+	discardSource := filepath.Join(incoming, "b.mp3")
+	if err := os.WriteFile(discardSource, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
+		VALUES ('discard1', ?, 'b.mp3', ?, 0, 1, 1, 1)`, discardSource, StatusPending); err != nil {
+		t.Fatal(err)
+	}
+	if deleted, err := svc.DeleteTasks(ctx, []string{"discard1"}, "discard"); err != nil || deleted != 1 {
+		t.Fatalf("delete discard = %d, %v", deleted, err)
+	}
+	if _, err := os.Stat(discardSource); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("discarded source still exists: %v", err)
+	}
+
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
+		VALUES ('ready1', 'x', 'x.mp3', ?, 100, 1, 1, 1)`, StatusReady); err != nil {
+		t.Fatal(err)
+	}
+	if removed, err := svc.ClearFinished(ctx); err != nil || removed != 1 {
+		t.Fatalf("clear finished = %d, %v", removed, err)
 	}
 }
 

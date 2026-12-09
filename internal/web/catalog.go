@@ -392,12 +392,85 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 				methodNotAllowed(w)
 				return
 			}
-			created, err := s.transcode.Scan(ctx)
+			var body struct {
+				DirID *int64 `json:"dirId"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			if body.DirID != nil && *body.DirID == 0 {
+				body.DirID = nil
+			}
+			created, err := s.transcode.Scan(ctx, body.DirID)
 			if err != nil {
 				s.dataError(w, err)
 				return
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"created": created})
+		case "pause":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			var body struct {
+				IDs       []string `json:"ids"`
+				Interrupt bool     `json:"interrupt"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			paused, err := s.transcode.Pause(ctx, body.IDs, body.Interrupt)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"paused": paused})
+		case "resume":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			var body struct {
+				IDs []string `json:"ids"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			resumed, err := s.transcode.Resume(ctx, body.IDs)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"resumed": resumed})
+		case "clear-finished":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			removed, err := s.transcode.ClearFinished(ctx)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
+		case "delete":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			var body struct {
+				IDs  []string `json:"ids"`
+				Mode string   `json:"mode"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			deleted, err := s.transcode.DeleteTasks(ctx, body.IDs, body.Mode)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted})
 		case "status":
 			if r.Method != http.MethodGet {
 				methodNotAllowed(w)
