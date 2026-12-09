@@ -174,6 +174,14 @@ func (e *Engine) loadLocked(ctx context.Context) error {
 	return nil
 }
 
+func (e *Engine) Reload(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.loaded = false
+	e.current = nil
+	return e.loadLocked(ctx)
+}
+
 func (e *Engine) ensureLoadedLocked(ctx context.Context) error {
 	if e.loaded {
 		return nil

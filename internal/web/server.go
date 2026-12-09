@@ -16,6 +16,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/config"
+	"github.com/csdeTR/tinymr/internal/library"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/timeline"
 	"github.com/csdeTR/tinymr/internal/transcode"
@@ -26,6 +27,7 @@ type Server struct {
 	cfg           config.Config
 	store         *store.Store
 	catalog       *catalog.Catalog
+	library       *library.Manager
 	transcode     *transcode.Service
 	engine        *timeline.Engine
 	listeners     *listenerTokens
@@ -43,6 +45,7 @@ func New(cfg config.Config, st *store.Store) *Server {
 		cfg:           cfg,
 		store:         st,
 		catalog:       cat,
+		library:       library.New(cfg.DataDir, st, cat),
 		transcode:     transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
 		engine:        timeline.New(st.DB, cat),
 		listeners:     newListenerTokens(),

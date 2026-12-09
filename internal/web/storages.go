@@ -138,6 +138,15 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 				writeError(w, http.StatusBadRequest, "builtin_storage", "本机存储不可删除。")
 				return
 			}
+			var references int
+			if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE original_storage = ? AND original_kept = 1`, id).Scan(&references); err != nil {
+				writeError(w, http.StatusInternalServerError, "internal", "读取原件引用失败。")
+				return
+			}
+			if references > 0 {
+				writeError(w, http.StatusConflict, "storage_in_use", "仍有音频原件存放在该存储中，请先迁移或移除原件。")
+				return
+			}
 			cfg.Storages = append(cfg.Storages[:index], cfg.Storages[index+1:]...)
 			if cfg.KeepOriginalStorage == id {
 				cfg.KeepOriginalStorage = "local"

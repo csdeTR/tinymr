@@ -2,6 +2,7 @@
 !/internal/auth/
 !/internal/catalog/
 !/internal/config/
+!/internal/library/
 !/internal/remote/
 !/internal/settings/
 !/internal/store/

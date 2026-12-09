@@ -1,0 +1,615 @@
+package library
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/remote"
+	"github.com/csdeTR/tinymr/internal/settings"
+	"github.com/csdeTR/tinymr/internal/store"
+)
+
+var (
+	ErrDirTargetExists = errors.New("target directory already exists")
+	ErrInvalidMode     = errors.New("invalid directory delete mode")
+	ErrInvalidDirName  = errors.New("invalid directory name")
+	ErrStorageMissing  = errors.New("original storage is not configured")
+)
+
+type Manager struct {
+	dataDir string
+	store   *store.Store
+	catalog *catalog.Catalog
+}
+
+type movedPath struct {
+	from string
+	to   string
+}
+
+func New(dataDir string, st *store.Store, cat *catalog.Catalog) *Manager {
+	return &Manager{dataDir: dataDir, store: st, catalog: cat}
+}
+
+func (m *Manager) DeleteTracks(ctx context.Context, ids []string) (int, bool, error) {
+	tracks, err := m.loadTracks(ctx, ids)
+	if err != nil {
+		return 0, false, err
+	}
+	return m.deleteTracks(ctx, tracks, nil)
+}
+
+func (m *Manager) loadTracks(ctx context.Context, ids []string) ([]catalog.Track, error) {
+	seen := make(map[string]bool)
+	tracks := make([]catalog.Track, 0, len(ids))
+	for _, id := range ids {
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		track, err := m.catalog.Track(ctx, id)
+		if errors.Is(err, catalog.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, track)
+	}
+	return tracks, nil
+}
+
+func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirIDs []int64) (int, bool, error) {
+	if len(tracks) == 0 && len(dirIDs) == 0 {
+		return 0, false, nil
+	}
+	if err := m.deleteRemoteOriginals(ctx, tracks); err != nil {
+		return 0, false, err
+	}
+	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", time.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
+	staged, err := m.stageTrackFiles(tracks, trashRoot)
+	if err != nil {
+		return 0, false, err
+	}
+	playheadCleared, err := m.deleteRows(ctx, tracks, dirIDs)
+	if err != nil {
+		m.rollbackStaged(staged)
+		return 0, false, err
+	}
+	_ = os.RemoveAll(trashRoot)
+	return len(tracks), playheadCleared, nil
+}
+
+func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Track) error {
+	needed := false
+	for _, track := range tracks {
+		if track.RemoteSynced || (track.OriginalStorage != "" && track.OriginalStorage != "local") {
+			needed = true
+			break
+		}
+	}
+	if !needed {
+		return nil
+	}
+	cfg, err := settings.Load(ctx, m.store.DB)
+	if err != nil {
+		return err
+	}
+	clients := make(map[string]remote.Client)
+	for _, track := range tracks {
+		storageID := track.OriginalStorage
+		if storageID == "" {
+			storageID = "local"
+		}
+		var storages []settings.Storage
+		if storageID != "local" {
+			found := false
+			for _, storage := range cfg.Storages {
+				if storage.ID == storageID && storage.Type != "local" {
+					storages = append(storages, storage)
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("%w: %s", ErrStorageMissing, storageID)
+			}
+		} else if track.RemoteSynced {
+			for _, storage := range cfg.Storages {
+				if storage.Type != "local" {
+					storages = append(storages, storage)
+				}
+			}
+		}
+		key := track.OriginalKey
+		if key == "" && track.OriginalPath != "" {
+			key = "originals/" + track.ID + "/" + filepath.Base(track.OriginalPath)
+		}
+		if key == "" {
+			continue
+		}
+		for _, storage := range storages {
+			client := clients[storage.ID]
+			if client == nil {
+				client, err = remote.New(storage)
+				if err != nil {
+					return fmt.Errorf("storage %s: %w", storage.ID, err)
+				}
+				clients[storage.ID] = client
+			}
+			if err := client.Delete(ctx, key); err != nil {
+				return fmt.Errorf("remove remote original %s from %s: %w", track.ID, storage.ID, err)
+			}
+		}
+	}
+	return nil
+}
+
+func (m *Manager) stageTrackFiles(tracks []catalog.Track, trashRoot string) ([]movedPath, error) {
+	var staged []movedPath
+	stage := func(from string, isDir bool) error {
+		if from == "" {
+			return nil
+		}
+		if _, err := os.Lstat(from); errors.Is(err, os.ErrNotExist) {
+			return nil
+		} else if err != nil {
+			return err
+		}
+		target := filepath.Join(trashRoot, fmt.Sprintf("%03d-%s", len(staged), filepath.Base(from)))
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(from, target); err != nil {
+			return err
+		}
+		staged = append(staged, movedPath{from: from, to: target})
+		_ = isDir
+		return nil
+	}
+	for _, track := range tracks {
+		if err := stage(filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath)), true); err != nil {
+			m.rollbackStaged(staged)
+			return nil, err
+		}
+		if err := stage(track.OriginalPath, false); err != nil {
+			m.rollbackStaged(staged)
+			return nil, err
+		}
+	}
+	return staged, nil
+}
+
+func (m *Manager) rollbackStaged(staged []movedPath) {
+	for i := len(staged) - 1; i >= 0; i-- {
+		move := staged[i]
+		_ = os.MkdirAll(filepath.Dir(move.from), 0o755)
+		_ = os.Rename(move.to, move.from)
+	}
+}
+
+func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs []int64) (bool, error) {
+	tx, err := m.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+
+	ids := make([]string, len(tracks))
+	for i, track := range tracks {
+		ids[i] = track.ID
+	}
+	playheadCleared := false
+	if len(ids) > 0 {
+		args := make([]any, 0, len(ids)+1)
+		args = append(args, time.Now().UnixMilli())
+		for _, id := range ids {
+			args = append(args, id)
+		}
+		res, err := tx.ExecContext(ctx, `UPDATE playhead SET track_id = NULL, playing = 0, position_ms = 0,
+			media_seq = media_seq + 1, title = '', artist = '', album = '', updated_at = ?
+			WHERE id = 1 AND track_id IN (`+placeholders(len(ids))+`)`, args...)
+		if err != nil {
+			return false, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			playheadCleared = true
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM history WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM queue_items WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
+			return false, err
+		}
+		playlists, err := playlistIDs(ctx, tx, ids)
+		if err != nil {
+			return false, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM playlist_items WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
+			return false, err
+		}
+		for _, playlistID := range playlists {
+			if err := renumberPlaylist(ctx, tx, playlistID); err != nil {
+				return false, err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tracks WHERE id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
+			return false, err
+		}
+	}
+	for _, dirID := range dirIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM dirs WHERE id = ?`, dirID); err != nil {
+			return false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return playheadCleared, nil
+}
+
+func playlistIDs(ctx context.Context, tx *sql.Tx, trackIDs []string) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT DISTINCT playlist_id FROM playlist_items WHERE track_id IN (`+placeholders(len(trackIDs))+`)`, stringArgs(trackIDs)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+func renumberPlaylist(ctx context.Context, tx *sql.Tx, playlistID int64) error {
+	rows, err := tx.QueryContext(ctx, `SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position`, playlistID)
+	if err != nil {
+		return err
+	}
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for position, id := range ids {
+		if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET position = ? WHERE id = ?`, position, id); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *int64) (catalog.Dir, bool, error) {
+	name = strings.TrimSpace(name)
+	if name == "" || len(name) > 128 || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
+		return catalog.Dir{}, false, ErrInvalidDirName
+	}
+	dirs, err := m.catalog.ListDirs(ctx)
+	if err != nil {
+		return catalog.Dir{}, false, err
+	}
+	byID := make(map[int64]catalog.Dir, len(dirs))
+	for _, dir := range dirs {
+		byID[dir.ID] = dir
+	}
+	dir, ok := byID[id]
+	if !ok {
+		return catalog.Dir{}, false, catalog.ErrNotFound
+	}
+	subtree, err := subtreeIDs(dirs, id)
+	if err != nil {
+		return catalog.Dir{}, false, err
+	}
+	if parentID != nil {
+		if subtree[*parentID] {
+			return catalog.Dir{}, false, catalog.ErrDirCycle
+		}
+		if _, ok := byID[*parentID]; !ok {
+			return catalog.Dir{}, false, catalog.ErrNotFound
+		}
+	}
+	for _, other := range dirs {
+		if other.ID == id || other.Name != name {
+			continue
+		}
+		if sameParent(other.ParentID, parentID) {
+			return catalog.Dir{}, false, catalog.ErrExists
+		}
+	}
+	oldPath := dir.Path
+	newPath := name
+	if parentID != nil {
+		newPath = byID[*parentID].Path + "/" + name
+	}
+	if oldPath == newPath {
+		return dir, false, nil
+	}
+	oldPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(oldPath))
+	newPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(newPath))
+	renamed := false
+	if _, statErr := os.Stat(oldPhysical); statErr == nil {
+		if _, err := os.Stat(newPhysical); err == nil {
+			return catalog.Dir{}, false, ErrDirTargetExists
+		}
+		if err := os.MkdirAll(filepath.Dir(newPhysical), 0o755); err != nil {
+			return catalog.Dir{}, false, err
+		}
+		if err := os.Rename(oldPhysical, newPhysical); err != nil {
+			return catalog.Dir{}, false, err
+		}
+		renamed = true
+	}
+	allTracks, err := m.catalog.AllTracks(ctx)
+	if err != nil {
+		if renamed {
+			_ = os.Rename(newPhysical, oldPhysical)
+		}
+		return catalog.Dir{}, false, err
+	}
+	prefix := oldPath + "/"
+	var changed []catalog.Track
+	for _, track := range allTracks {
+		if strings.HasPrefix(track.LibraryPath, prefix) {
+			track.LibraryPath = newPath + strings.TrimPrefix(track.LibraryPath, oldPath)
+			changed = append(changed, track)
+		}
+	}
+	tx, err := m.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		if renamed {
+			_ = os.Rename(newPhysical, oldPhysical)
+		}
+		return catalog.Dir{}, false, err
+	}
+	defer tx.Rollback()
+	var parentArg any
+	if parentID != nil {
+		parentArg = *parentID
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE dirs SET parent_id = ?, name = ? WHERE id = ?`, parentArg, name, id); err != nil {
+		if renamed {
+			_ = os.Rename(newPhysical, oldPhysical)
+		}
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return catalog.Dir{}, false, catalog.ErrExists
+		}
+		return catalog.Dir{}, false, err
+	}
+	now := time.Now().UnixMilli()
+	for _, track := range changed {
+		if _, err := tx.ExecContext(ctx, `UPDATE tracks SET library_path = ?, updated_at = ? WHERE id = ?`, track.LibraryPath, now, track.ID); err != nil {
+			if renamed {
+				_ = os.Rename(newPhysical, oldPhysical)
+			}
+			return catalog.Dir{}, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		if renamed {
+			_ = os.Rename(newPhysical, oldPhysical)
+		}
+		return catalog.Dir{}, false, err
+	}
+	updated, err := m.catalog.Dir(ctx, id)
+	if err != nil {
+		return catalog.Dir{}, false, err
+	}
+	return updated, m.hasCurrent(ctx, changed), nil
+}
+
+func (m *Manager) DeleteDir(ctx context.Context, id int64, mode string, targetID *int64) (int, bool, error) {
+	if mode != "delete" && mode != "merge" {
+		return 0, false, ErrInvalidMode
+	}
+	dirs, err := m.catalog.ListDirs(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	byID := make(map[int64]catalog.Dir, len(dirs))
+	for _, dir := range dirs {
+		byID[dir.ID] = dir
+	}
+	dir, ok := byID[id]
+	if !ok {
+		return 0, false, catalog.ErrNotFound
+	}
+	subtree, err := subtreeIDs(dirs, id)
+	if err != nil {
+		return 0, false, err
+	}
+	var subtreeDirs []catalog.Dir
+	for _, item := range dirs {
+		if subtree[item.ID] {
+			subtreeDirs = append(subtreeDirs, item)
+		}
+	}
+	sort.Slice(subtreeDirs, func(i, j int) bool { return len(subtreeDirs[i].Path) > len(subtreeDirs[j].Path) })
+	dirIDs := make([]int64, len(subtreeDirs))
+	for i, item := range subtreeDirs {
+		dirIDs[i] = item.ID
+	}
+	allTracks, err := m.catalog.AllTracks(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	var tracks []catalog.Track
+	for _, track := range allTracks {
+		if subtree[track.DirID] {
+			tracks = append(tracks, track)
+		}
+	}
+	if mode == "delete" {
+		deleted, playhead, err := m.deleteTracks(ctx, tracks, dirIDs)
+		if err != nil {
+			return 0, false, err
+		}
+		_ = os.RemoveAll(filepath.Join(m.dataDir, "library", filepath.FromSlash(dir.Path)))
+		return deleted, playhead, nil
+	}
+
+	if targetID == nil {
+		return 0, false, errors.New("target directory is required")
+	}
+	if subtree[*targetID] {
+		return 0, false, catalog.ErrDirCycle
+	}
+	target, ok := byID[*targetID]
+	if !ok {
+		return 0, false, catalog.ErrNotFound
+	}
+	moved, playhead, err := m.mergeInto(ctx, tracks, target, dirIDs)
+	if err != nil {
+		return 0, false, err
+	}
+	_ = os.RemoveAll(filepath.Join(m.dataDir, "library", filepath.FromSlash(dir.Path)))
+	return moved, playhead, nil
+}
+
+func (m *Manager) mergeInto(ctx context.Context, tracks []catalog.Track, target catalog.Dir, dirIDs []int64) (int, bool, error) {
+	type pendingMove struct {
+		track  catalog.Track
+		newRel string
+	}
+	var pending []pendingMove
+	var moves []movedPath
+	rollback := func() {
+		for i := len(moves) - 1; i >= 0; i-- {
+			_ = os.MkdirAll(filepath.Dir(moves[i].from), 0o755)
+			_ = os.Rename(moves[i].to, moves[i].from)
+		}
+	}
+	for _, track := range tracks {
+		newRel := filepath.ToSlash(filepath.Join(target.Path, track.ID))
+		oldPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath))
+		newPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(newRel))
+		if oldPhysical != newPhysical {
+			if _, err := os.Stat(oldPhysical); err == nil {
+				if _, err := os.Stat(newPhysical); err == nil {
+					rollback()
+					return 0, false, ErrDirTargetExists
+				}
+				if err := os.MkdirAll(filepath.Dir(newPhysical), 0o755); err != nil {
+					rollback()
+					return 0, false, err
+				}
+				if err := os.Rename(oldPhysical, newPhysical); err != nil {
+					rollback()
+					return 0, false, err
+				}
+				moves = append(moves, movedPath{from: oldPhysical, to: newPhysical})
+			}
+		}
+		pending = append(pending, pendingMove{track: track, newRel: newRel})
+	}
+	tx, err := m.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		rollback()
+		return 0, false, err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	for _, item := range pending {
+		if _, err := tx.ExecContext(ctx, `UPDATE tracks SET dir_id = ?, library_path = ?, updated_at = ? WHERE id = ?`,
+			target.ID, item.newRel, now, item.track.ID); err != nil {
+			rollback()
+			return 0, false, err
+		}
+	}
+	for _, dirID := range dirIDs {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM dirs WHERE id = ?`, dirID); err != nil {
+			rollback()
+			return 0, false, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		rollback()
+		return 0, false, err
+	}
+	return len(tracks), m.hasCurrent(ctx, tracks), nil
+}
+
+func subtreeIDs(dirs []catalog.Dir, rootID int64) (map[int64]bool, error) {
+	children := make(map[int64][]int64)
+	found := false
+	for _, dir := range dirs {
+		if dir.ID == rootID {
+			found = true
+		}
+		if dir.ParentID != nil {
+			children[*dir.ParentID] = append(children[*dir.ParentID], dir.ID)
+		}
+	}
+	if !found {
+		return nil, catalog.ErrNotFound
+	}
+	out := map[int64]bool{rootID: true}
+	stack := append([]int64(nil), children[rootID]...)
+	for len(stack) > 0 {
+		id := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		if out[id] {
+			continue
+		}
+		out[id] = true
+		stack = append(stack, children[id]...)
+	}
+	return out, nil
+}
+
+func (m *Manager) hasCurrent(ctx context.Context, tracks []catalog.Track) bool {
+	var current sql.NullString
+	if err := m.store.DB.QueryRowContext(ctx, `SELECT track_id FROM playhead WHERE id = 1`).Scan(&current); err != nil {
+		return false
+	}
+	if !current.Valid {
+		return false
+	}
+	for _, track := range tracks {
+		if track.ID == current.String {
+			return true
+		}
+	}
+	return false
+}
+
+func sameParent(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.TrimSuffix(strings.Repeat("?,", n), ",")
+}
+
+func stringArgs(ids []string) []any {
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		args[i] = id
+	}
+	return args
+}

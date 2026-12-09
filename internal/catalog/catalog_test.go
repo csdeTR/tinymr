@@ -155,4 +155,43 @@ func TestPlaylistOperations(t *testing.T) {
 	if len(items) != 2 || items[0].Position != 0 || items[1].Position != 1 {
 		t.Fatalf("positions not renumbered: %+v", items)
 	}
+	target, err := cat.CreatePlaylist(ctx, "Target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	added, skipped, removed, err := cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID, items[1].ID}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 2 || skipped != 0 || removed != 0 {
+		t.Fatalf("copy = %d/%d/%d", added, skipped, removed)
+	}
+	_, targetItems, err := cat.Playlist(ctx, target.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(targetItems) != 2 {
+		t.Fatalf("target items = %d", len(targetItems))
+	}
+	removedCount, err := cat.RemovePlaylistItems(ctx, target.ID, []int64{targetItems[0].ID, targetItems[1].ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if removedCount != 2 {
+		t.Fatalf("removed = %d", removedCount)
+	}
+	added, skipped, removed, err = cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID}, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added != 1 || skipped != 0 || removed != 1 {
+		t.Fatalf("move = %d/%d/%d", added, skipped, removed)
+	}
+	_, sourceItems, err := cat.Playlist(ctx, playlist.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sourceItems) != 1 {
+		t.Fatalf("source items after move = %d", len(sourceItems))
+	}
 }

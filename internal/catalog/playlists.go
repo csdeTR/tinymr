@@ -220,6 +220,112 @@ func (c *Catalog) RemovePlaylistItem(ctx context.Context, playlistID, itemID int
 	return tx.Commit()
 }
 
+func (c *Catalog) RemovePlaylistItems(ctx context.Context, playlistID int64, itemIDs []int64) (int, error) {
+	tx, err := c.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	removed := 0
+	for _, itemID := range uniqueIDs(itemIDs) {
+		res, err := tx.ExecContext(ctx, `DELETE FROM playlist_items WHERE id = ? AND playlist_id = ?`, itemID, playlistID)
+		if err != nil {
+			return 0, err
+		}
+		if affected, _ := res.RowsAffected(); affected > 0 {
+			removed++
+		}
+	}
+	if err := renumberPlaylist(ctx, tx, playlistID); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}
+
+func (c *Catalog) CopyPlaylistItems(ctx context.Context, sourceID, targetID int64, itemIDs []int64, move bool) (int, int, int, error) {
+	if sourceID == targetID {
+		return 0, 0, 0, errors.New("target playlist must be different")
+	}
+	var exists int
+	if err := c.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM playlists WHERE id IN (?, ?)`, sourceID, targetID).Scan(&exists); err != nil {
+		return 0, 0, 0, err
+	}
+	if exists != 2 {
+		return 0, 0, 0, ErrNotFound
+	}
+	items, err := c.PlaylistItems(ctx, sourceID)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	selected := make(map[int64]bool)
+	for _, id := range itemIDs {
+		selected[id] = true
+	}
+	tx, err := c.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, 0, err
+	}
+	defer tx.Rollback()
+	var next int
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?`, targetID).Scan(&next); err != nil {
+		return 0, 0, 0, err
+	}
+	added, skipped, removed := 0, 0, 0
+	for _, item := range items {
+		if !selected[item.ID] {
+			continue
+		}
+		var targetExists int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ? AND track_id = ?`, targetID, item.TrackID).Scan(&targetExists); err != nil {
+			return 0, 0, 0, err
+		}
+		if targetExists > 0 {
+			skipped++
+		} else {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO playlist_items
+				(playlist_id, track_id, position, alias_title, alias_artist, alias_album, show_title, show_artist, show_album)
+				VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				targetID, item.TrackID, next, item.AliasTitle, item.AliasArtist, item.AliasAlbum,
+				boolInt(item.ShowTitle), boolInt(item.ShowArtist), boolInt(item.ShowAlbum)); err != nil {
+				return 0, 0, 0, err
+			}
+			next++
+			added++
+		}
+		if move {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM playlist_items WHERE id = ? AND playlist_id = ?`, item.ID, sourceID); err != nil {
+				return 0, 0, 0, err
+			}
+			removed++
+		}
+	}
+	if move {
+		if err := renumberPlaylist(ctx, tx, sourceID); err != nil {
+			return 0, 0, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, 0, err
+	}
+	return added, skipped, removed, nil
+}
+
+func uniqueIDs(ids []int64) []int64 {
+	seen := make(map[int64]bool)
+	out := make([]int64, 0, len(ids))
+	for _, id := range ids {
+		if seen[id] {
+			continue
+		}
+		seen[id] = true
+		out = append(out, id)
+	}
+	return out
+}
+
 func (c *Catalog) ReorderPlaylistItems(ctx context.Context, playlistID int64, itemIDs []int64) error {
 	tx, err := c.store.DB.BeginTx(ctx, nil)
 	if err != nil {

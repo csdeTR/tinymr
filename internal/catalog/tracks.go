@@ -18,24 +18,29 @@ type Segment struct {
 }
 
 type Track struct {
-	ID           string    `json:"id"`
-	DirID        int64     `json:"dirId"`
-	Title        string    `json:"title"`
-	Artist       string    `json:"artist"`
-	Album        string    `json:"album"`
-	DurationMS   int64     `json:"durationMs"`
-	Bitrate      int       `json:"bitrate"`
-	SampleRate   int       `json:"sampleRate"`
-	Channels     int       `json:"channels"`
-	SourceSHA256 string    `json:"sourceSha256,omitempty"`
-	OriginalPath string    `json:"originalPath,omitempty"`
-	OriginalKept bool      `json:"originalKept"`
-	RemoteSynced bool      `json:"remoteSynced"`
-	Segments     []Segment `json:"segments,omitempty"`
-	SegmentCount int       `json:"segmentCount"`
-	LibraryPath  string    `json:"libraryPath"`
-	CreatedAt    int64     `json:"createdAt"`
-	UpdatedAt    int64     `json:"updatedAt"`
+	ID                string    `json:"id"`
+	DirID             int64     `json:"dirId"`
+	Title             string    `json:"title"`
+	Artist            string    `json:"artist"`
+	Album             string    `json:"album"`
+	DurationMS        int64     `json:"durationMs"`
+	Bitrate           int       `json:"bitrate"`
+	SampleRate        int       `json:"sampleRate"`
+	Channels          int       `json:"channels"`
+	SourceSHA256      string    `json:"sourceSha256,omitempty"`
+	OriginalPath      string    `json:"originalPath,omitempty"`
+	OriginalKept      bool      `json:"originalKept"`
+	RemoteSynced      bool      `json:"remoteSynced"`
+	SizeBytes         int64     `json:"sizeBytes"`
+	OriginalSizeBytes int64     `json:"originalSizeBytes"`
+	OriginalStorage   string    `json:"originalStorage"`
+	OriginalKey       string    `json:"originalKey,omitempty"`
+	OriginalName      string    `json:"originalName,omitempty"`
+	Segments          []Segment `json:"segments,omitempty"`
+	SegmentCount      int       `json:"segmentCount"`
+	LibraryPath       string    `json:"libraryPath"`
+	CreatedAt         int64     `json:"createdAt"`
+	UpdatedAt         int64     `json:"updatedAt"`
 }
 
 type TrackRefs struct {
@@ -57,7 +62,8 @@ func NewID() string {
 }
 
 const trackColumns = `id, dir_id, title, artist, album, duration_ms, bitrate, sample_rate, channels,
-	source_sha256, original_path, original_kept, remote_synced, segments_json, segment_count, library_path, created_at, updated_at`
+	source_sha256, original_path, original_kept, remote_synced, size_bytes, original_size_bytes,
+	original_storage, original_key, original_name, segments_json, segment_count, library_path, created_at, updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -70,7 +76,9 @@ func scanTrack(row rowScanner) (Track, error) {
 	var segmentsJSON string
 	if err := row.Scan(&track.ID, &track.DirID, &track.Title, &track.Artist, &track.Album,
 		&track.DurationMS, &track.Bitrate, &track.SampleRate, &track.Channels,
-		&sourceSHA, &track.OriginalPath, &originalKept, &remoteSynced, &segmentsJSON, &track.SegmentCount,
+		&sourceSHA, &track.OriginalPath, &originalKept, &remoteSynced,
+		&track.SizeBytes, &track.OriginalSizeBytes, &track.OriginalStorage, &track.OriginalKey, &track.OriginalName,
+		&segmentsJSON, &track.SegmentCount,
 		&track.LibraryPath, &track.CreatedAt, &track.UpdatedAt); err != nil {
 		return Track{}, err
 	}
@@ -161,11 +169,14 @@ func (c *Catalog) CreateTrack(ctx context.Context, track Track) error {
 	}
 	_, err = c.store.DB.ExecContext(ctx, `INSERT INTO tracks
 		(id, dir_id, title, artist, album, duration_ms, bitrate, sample_rate, channels,
-		 source_sha256, original_path, original_kept, remote_synced, segments_json, segment_count, library_path, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 source_sha256, original_path, original_kept, remote_synced, size_bytes, original_size_bytes,
+		 original_storage, original_key, original_name, segments_json, segment_count, library_path, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		track.ID, track.DirID, track.Title, track.Artist, track.Album, track.DurationMS,
 		track.Bitrate, track.SampleRate, track.Channels, nullable(track.SourceSHA256),
-		track.OriginalPath, boolInt(track.OriginalKept), boolInt(track.RemoteSynced), string(segmentsJSON),
+		track.OriginalPath, boolInt(track.OriginalKept), boolInt(track.RemoteSynced),
+		track.SizeBytes, track.OriginalSizeBytes, defaultStorage(track.OriginalStorage),
+		track.OriginalKey, track.OriginalName, string(segmentsJSON),
 		len(track.Segments), track.LibraryPath, track.CreatedAt, track.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create track: %w", err)
@@ -197,10 +208,13 @@ func (c *Catalog) ReplaceTrackAudio(ctx context.Context, track Track) error {
 	res, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET
 		duration_ms = ?, bitrate = ?, sample_rate = ?, channels = ?,
 		source_sha256 = ?, original_path = ?, original_kept = ?, remote_synced = 0,
+		size_bytes = ?, original_size_bytes = ?, original_storage = ?, original_key = ?, original_name = ?,
 		segments_json = ?, segment_count = ?, library_path = ?, updated_at = ?
 		WHERE id = ?`,
 		track.DurationMS, track.Bitrate, track.SampleRate, track.Channels,
 		nullable(track.SourceSHA256), track.OriginalPath, boolInt(track.OriginalKept),
+		track.SizeBytes, track.OriginalSizeBytes, defaultStorage(track.OriginalStorage),
+		track.OriginalKey, track.OriginalName,
 		string(segmentsJSON), len(track.Segments), track.LibraryPath, nowMillis(), track.ID)
 	if err != nil {
 		return err
@@ -303,6 +317,13 @@ func (c *Catalog) DirPath(ctx context.Context, id int64) (string, error) {
 		}
 	}
 	return "", ErrNotFound
+}
+
+func defaultStorage(value string) string {
+	if value == "" {
+		return "local"
+	}
+	return value
 }
 
 func nullable(value string) any {

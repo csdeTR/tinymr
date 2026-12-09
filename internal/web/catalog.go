@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/library"
 	"github.com/csdeTR/tinymr/internal/transcode"
 )
 
@@ -109,18 +110,45 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 		if body.ParentID != nil && *body.ParentID == 0 {
 			body.ParentID = nil
 		}
-		dir, err := s.catalog.UpdateDir(ctx, id, body.Name, body.ParentID)
+		dir, playheadChanged, err := s.library.MoveDir(ctx, id, body.Name, body.ParentID)
 		if err != nil {
 			s.dataError(w, err)
 			return
 		}
+		if playheadChanged {
+			if err := s.engine.Reload(ctx); err != nil {
+				s.dataError(w, err)
+				return
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"dir": dir})
 	case http.MethodDelete:
-		if err := s.catalog.DeleteDir(ctx, id); err != nil {
+		query := r.URL.Query()
+		mode := query.Get("mode")
+		if mode == "" {
+			mode = "delete"
+		}
+		var targetID *int64
+		if raw := query.Get("targetId"); raw != "" {
+			value, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "invalid_target", "目标目录编号无效。")
+				return
+			}
+			targetID = &value
+		}
+		count, playheadChanged, err := s.library.DeleteDir(ctx, id, mode, targetID)
+		if err != nil {
 			s.dataError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		if playheadChanged {
+			if err := s.engine.Reload(ctx); err != nil {
+				s.dataError(w, err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": count, "mode": mode})
 	default:
 		methodNotAllowed(w)
 	}
@@ -154,6 +182,47 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 			tracks[i].Segments = nil
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"tracks": tracks, "total": total})
+		return
+	}
+
+	if parts[0] == "batch-delete" && r.Method == http.MethodPost {
+		var body struct {
+			IDs         []string `json:"ids"`
+			ConfirmRefs bool     `json:"confirmRefs"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		references := make(map[string]catalog.TrackRefs)
+		for _, trackID := range body.IDs {
+			refs, err := s.catalog.Refs(ctx, trackID)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			if refs.Playing || len(refs.Queue) > 0 || len(refs.Playlists) > 0 {
+				references[trackID] = refs
+			}
+		}
+		if len(references) > 0 && !body.ConfirmRefs {
+			writeJSON(w, http.StatusConflict, map[string]any{
+				"error":      map[string]string{"code": "track_in_use", "message": "所选音频仍被播放、队列或播放列表引用。"},
+				"references": references,
+			})
+			return
+		}
+		deleted, playheadCleared, err := s.library.DeleteTracks(ctx, body.IDs)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		if playheadCleared {
+			if err := s.engine.Reload(ctx); err != nil {
+				s.dataError(w, err)
+				return
+			}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"deleted": deleted, "playheadCleared": playheadCleared})
 		return
 	}
 
@@ -222,9 +291,20 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 			})
 			return
 		}
-		if err := s.catalog.DeleteTrack(ctx, id); err != nil {
+		deleted, playheadCleared, err := s.library.DeleteTracks(ctx, []string{id})
+		if err != nil {
 			s.dataError(w, err)
 			return
+		}
+		if deleted == 0 {
+			s.dataError(w, catalog.ErrNotFound)
+			return
+		}
+		if playheadCleared {
+			if err := s.engine.Reload(ctx); err != nil {
+				s.dataError(w, err)
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
@@ -345,6 +425,38 @@ func (s *Server) handlePlaylists(w http.ResponseWriter, r *http.Request, parts [
 	}
 	if len(parts) != 3 {
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+		return
+	}
+	if r.Method == http.MethodPost && (parts[2] == "remove" || parts[2] == "copy") {
+		if parts[2] == "remove" {
+			var body struct {
+				ItemIDs []int64 `json:"itemIds"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			removed, err := s.catalog.RemovePlaylistItems(ctx, playlistID, body.ItemIDs)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
+			return
+		}
+		var body struct {
+			ItemIDs          []int64 `json:"itemIds"`
+			TargetPlaylistID int64   `json:"targetPlaylistId"`
+			Move             bool    `json:"move"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		added, skipped, removed, err := s.catalog.CopyPlaylistItems(ctx, playlistID, body.TargetPlaylistID, body.ItemIDs, body.Move)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"added": added, "skipped": skipped, "removed": removed})
 		return
 	}
 	itemID, err := strconv.ParseInt(parts[2], 10, 64)
@@ -535,6 +647,14 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_move", "不能移动到自身或其子目录。")
 	case errors.Is(err, catalog.ErrTrackInUse):
 		writeError(w, http.StatusConflict, "track_in_use", "该音频仍被引用。")
+	case errors.Is(err, library.ErrDirTargetExists):
+		writeError(w, http.StatusConflict, "target_exists", "目标目录已存在，无法移动。")
+	case errors.Is(err, library.ErrInvalidDirName):
+		writeError(w, http.StatusBadRequest, "invalid_name", "目录名无效。")
+	case errors.Is(err, library.ErrInvalidMode):
+		writeError(w, http.StatusBadRequest, "invalid_mode", "目录删除方式无效。")
+	case errors.Is(err, library.ErrStorageMissing):
+		writeError(w, http.StatusConflict, "storage_missing", "原件所在的远端存储不存在。")
 	default:
 		slog.Error("admin data error", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal", "操作失败。")
