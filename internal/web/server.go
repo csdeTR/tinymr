@@ -78,6 +78,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleBootstrap(w, r)
 	case r.URL.Path == "/api/setup/env":
 		s.handleSetupEnv(w, r)
+	case r.URL.Path == "/api/setup/storage/test":
+		s.handleSetupStorageTest(w, r)
 	case r.URL.Path == "/api/now":
 		s.handleNow(w, r)
 	case r.URL.Path == "/api/history":

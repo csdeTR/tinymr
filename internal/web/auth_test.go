@@ -2,10 +2,13 @@ package web
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/csdeTR/tinymr/internal/settings"
 )
 
 func postJSON(t *testing.T, srv *Server, path string, body any, cookie *http.Cookie) *httptest.ResponseRecorder {
@@ -51,6 +54,12 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 		Password: "tinyradio",
 		Brand:    "Test Radio",
 		Language: "zh-CN",
+		Storages: []settings.Storage{
+			{ID: "local", Type: "local", Builtin: true},
+			{ID: "dav", Name: "DAV", Type: "webdav", URL: "https://example.com/dav/"},
+		},
+		KeepOriginal:        true,
+		KeepOriginalStorage: "dav",
 	}, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("setup status = %d body=%s", rec.Code, rec.Body.String())
@@ -81,6 +90,13 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 	}
 	if !bootstrap.Setup || !bootstrap.Authenticated || bootstrap.Username != "admin" || bootstrap.Settings["brand"] != "Test Radio" {
 		t.Fatalf("unexpected bootstrap: %+v", bootstrap)
+	}
+	cfg, err := settings.Load(context.Background(), srv.store.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.KeepOriginal || cfg.KeepOriginalStorage != "dav" || len(cfg.Storages) != 2 {
+		t.Fatalf("setup settings = %+v", cfg)
 	}
 
 	rec = postJSON(t, srv, "/api/admin/login", loginRequest{Username: "admin", Password: "wrongpass"}, nil)

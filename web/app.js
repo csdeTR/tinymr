@@ -759,6 +759,12 @@
     envChecking: false,
     storageEditId: null,
     storageDraft: null,
+    storageSetup: false,
+    setupStorageIndex: null,
+    setupAccount: null,
+    setupStorages: null,
+    setupKeepOriginal: false,
+    setupKeepStorage: 'local',
     importTimer: null,
     importSelected: {},
     tickTimer: null,
@@ -1462,10 +1468,21 @@
 
   function setupSteps(step) {
     return '<div class="wizard-steps">' +
-      ['1', '2', '3'].map(function (n, i) {
+      ['1', '2', '3', '4', '5'].map(function (n, i) {
         return '<span class="wizard-step' + (i === step ? ' active' : '') + (i < step ? ' done' : '') + '">' + n + '</span>';
       }).join('<i></i>') +
       '</div>';
+  }
+
+  function setupStorageListHTML() {
+    if (!ui.setupStorages) ui.setupStorages = [];
+    if (!ui.setupStorages.length) return '<div class="empty">' + tr('auth.m065') + '</div>';
+    return '<div class="storage-list">' + ui.setupStorages.map(function (s, idx) {
+      return '<div class="storage-row"><div class="info"><b>' + esc(s.name || s.id) + '</b><span>' + esc(s.id) + ' / ' + esc(String(s.type || '').toUpperCase()) + '</span></div>' +
+        '<div class="set-actions"><button class="btn btn-sm" data-action="setup-storage-test" data-idx="' + idx + '">' + tr('auth.m067') + '</button>' +
+        '<button class="btn-icon" data-action="setup-storage-edit" data-idx="' + idx + '" title="' + tr('settings.m115') + '">' + icon('edit') + '</button>' +
+        '<button class="btn-icon" data-action="setup-storage-remove" data-idx="' + idx + '" title="' + tr('auth.m068') + '">' + icon('trash') + '</button></div></div>';
+    }).join('') + '</div>';
   }
 
   async function startSetupEnvCheck(fp, pp) {
@@ -1493,10 +1510,14 @@
 
   function renderSetup() {
     var ob = state.onboarding || { step: 0, env: {} };
-    var step = Math.max(0, Math.min(2, Number(ob.step) || 0));
+    var step = Math.max(0, Math.min(4, Number(ob.step) || 0));
+    if (step >= 2 && !ui.setupAccount) {
+      step = 2;
+      ob.step = 2;
+    }
     var body = '', foot = '', sub = '';
     if (step === 0) {
-      sub = tr('auth.m002') + ' 1 ' + tr('auth.m003') + ' 3 ' + tr('auth.m004');
+      sub = tr('auth.m002') + ' 1 ' + tr('auth.m003') + ' 5 ' + tr('auth.m004');
       body =
         setupSteps(step) +
         '<div class="field"><label>' + tr('auth.m005') + '</label><div class="lang-grid">' +
@@ -1507,7 +1528,7 @@
     } else if (step === 1) {
       var env = ob.env || {};
       var checking = ob.env.checking || ui.envChecking;
-      sub = tr('auth.m010') + ' 2 ' + tr('auth.m011') + ' 3 ' + tr('auth.m012') + ' ffmpeg 7.0。';
+      sub = tr('auth.m010') + ' 2 ' + tr('auth.m011') + ' 5 ' + tr('auth.m012') + ' ffmpeg 7.0。';
       var ff = env.ffmpeg || {};
       var fp = env.ffprobe || {};
       body =
@@ -1523,18 +1544,45 @@
       foot =
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
         '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
-    } else {
-      sub = tr('auth.m025') + ' 3 ' + tr('auth.m026') + ' 3 ' + tr('auth.m027');
+    } else if (step === 2) {
+      var acc = ui.setupAccount || { brand: state.brand, username: 'admin', password: '', password2: '', pageInfo: state.settings.aboutMarkdown };
+      sub = tr('auth.m025') + ' 3 ' + tr('auth.m026') + ' 5 ' + tr('auth.m027');
       body =
         setupSteps(step) +
-        '<div class="field"><label for="sb">' + tr('auth.m028') + '</label><input class="input" id="sb" value="' + esc(state.brand) + '"></div>' +
-        '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="admin"></div>' +
-        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" placeholder="' + tr('auth.m031') + ' 8 ' + tr('auth.m032') + '"></div>' +
-        '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password"></div>' +
-        '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
+        '<div class="field"><label for="sb">' + tr('auth.m028') + '</label><input class="input" id="sb" value="' + esc(acc.brand) + '"></div>' +
+        '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="' + esc(acc.username) + '"></div>' +
+        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" value="' + esc(acc.password) + '" placeholder="' + tr('auth.m031') + ' 8 ' + tr('auth.m032') + '"></div>' +
+        '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password" value="' + esc(acc.password2) + '"></div>' +
+        '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(acc.pageInfo) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
         '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
       foot =
-        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m037') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m038') + '</button></div>' +
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn btn-primary" data-action="setup-account-next">' + tr('auth.m076') + '</button></div>' +
+        '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
+    } else if (step === 3) {
+      sub = tr('auth.m061') + ' 4 ' + tr('auth.m062') + ' 5 ' + tr('auth.m063');
+      body =
+        setupSteps(step) +
+        '<div class="section-title">' + tr('auth.m064') + '</div>' +
+        setupStorageListHTML() +
+        '<button class="btn btn-sm" style="margin-top:10px" data-action="setup-storage-add">' + icon('plus') + tr('auth.m066') + '</button>' +
+        '<p class="hint" style="margin-top:12px">' + tr('auth.m065') + '</p>';
+      foot =
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn btn-primary" data-action="setup-next">' + tr('auth.m076') + '</button></div>' +
+        '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
+    } else {
+      if (!ui.setupStorages) ui.setupStorages = [];
+      if (!storageByIdIn(ui.setupStorages, ui.setupKeepStorage) && ui.setupKeepStorage !== 'local') ui.setupKeepStorage = 'local';
+      var storageOptions = '<option value="local">' + tr('misc.m012') + '</option>' + ui.setupStorages.map(function (s) {
+        return '<option value="' + esc(s.id) + '"' + (ui.setupKeepStorage === s.id ? ' selected' : '') + '>' + esc(s.name || s.id) + ' (' + esc(s.id) + ')</option>';
+      }).join('');
+      sub = tr('auth.m069') + ' 5 ' + tr('auth.m070') + ' 5 ' + tr('auth.m071');
+      body =
+        setupSteps(step) +
+        '<div class="set-field"><div class="info"><b>' + tr('auth.m072') + '</b><span>' + tr('auth.m073') + '</span></div><label class="switch"><input type="checkbox" id="setup-keep-original"' + (ui.setupKeepOriginal ? ' checked' : '') + '><span class="track"></span></label></div>' +
+        '<div class="field"><label for="setup-keep-storage">' + tr('auth.m074') + '</label><select class="select" id="setup-keep-storage"' + (ui.setupKeepOriginal ? '' : ' disabled') + '>' + storageOptions + '</select></div>' +
+        '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
+      foot =
+        '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn btn-primary" data-action="setup-submit">' + tr('auth.m075') + '</button></div>' +
         '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     }
     $('#app').innerHTML = authShell(tr('auth.m041'), sub, body, foot, { hideBrand: true });
@@ -1545,7 +1593,7 @@
     }
   }
 
-  async function setupSubmit() {
+  function setupAccountNext() {
     var brand = (($('#sb') || {}).value || '').trim() || DEFAULT_BRAND;
     var u = (($('#su') || {}).value || '').trim();
     var p = ($('#sp') || {}).value || '';
@@ -1555,19 +1603,54 @@
     if (!u) { err.textContent = tr('auth.m042'); return; }
     if (p.length < 8) { err.textContent = tr('auth.m043') + ' 8 ' + tr('auth.m044'); return; }
     if (p !== p2) { err.textContent = tr('auth.m045'); return; }
+    ui.setupAccount = { brand: brand, username: u, password: p, password2: p2, pageInfo: about || state.settings.aboutMarkdown };
+    state.brand = brand;
+    if (about) state.settings.aboutMarkdown = about;
+    state.onboarding.step = 3;
+    save();
+    renderSetup();
+  }
+
+  async function setupSubmit() {
+    var acc = ui.setupAccount;
+    var err = $('#se');
+    if (!acc) {
+      if (err) err.textContent = tr('auth.m077');
+      return;
+    }
+    var keepOriginal = !!(($('#setup-keep-original') || {}).checked);
+    var keepStorage = (($('#setup-keep-storage') || {}).value || 'local');
+    var storages = (ui.setupStorages || []).map(function (s) {
+      var copy = {};
+      Object.keys(s).forEach(function (k) { copy[k] = s[k]; });
+      return copy;
+    });
     try {
-      await api('/api/admin/setup', { method: 'POST', body: { username: u, password: p, brand: brand, language: 'zh-CN', pageInfo: about || state.settings.aboutMarkdown } });
-      state.brand = brand;
-      if (about) state.settings.aboutMarkdown = about;
-      state.admin = { setup: true, username: u };
+      await api('/api/admin/setup', {
+        method: 'POST',
+        body: {
+          username: acc.username, password: acc.password, brand: acc.brand, language: 'zh-CN',
+          pageInfo: acc.pageInfo || state.settings.aboutMarkdown,
+          storages: storages,
+          keepOriginal: keepOriginal,
+          keepOriginalStorage: keepOriginal ? keepStorage : 'local'
+        }
+      });
+      state.brand = acc.brand;
+      if (acc.pageInfo) state.settings.aboutMarkdown = acc.pageInfo;
+      state.admin = { setup: true, username: acc.username };
       state.loggedIn = true;
-      state.onboarding.step = 3;
+      state.onboarding.step = 5;
+      ui.setupAccount = null;
+      ui.setupStorages = null;
+      ui.setupKeepOriginal = false;
+      ui.setupKeepStorage = 'local';
       await refreshAdmin();
       applyAppearance();
       toast(tr('auth.m046'));
       navigate('#/admin/queue');
     } catch (e) {
-      err.textContent = e.message;
+      if (err) err.textContent = e.message;
     }
   }
 
@@ -2695,6 +2778,8 @@
   }
 
   function openStorageModal(id) {
+    ui.storageSetup = false;
+    ui.setupStorageIndex = null;
     if (id) {
       var found = storageById(id);
       ui.storageEditId = found && !found.builtin ? found.id : null;
@@ -2731,32 +2816,27 @@
       '</div>' +
       '<p class="hint" id="storage-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('settings.m126') + '</button><button class="btn btn-primary" data-action="storage-save">' + tr('settings.m127') + '</button></div>',
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('settings.m126') + '</button>' +
+      (ui.storageSetup ? '<button class="btn" data-action="setup-storage-test-draft">' + tr('auth.m078') + '</button>' : '') +
+      '<button class="btn btn-primary" data-action="storage-save">' + tr('settings.m127') + '</button></div>',
       true
     );
   }
 
-  function saveStorage() {
-    var isNew = !ui.storageEditId;
-    var id = (($('#st-id') || {}).value || '').trim();
-    var name = (($('#st-name') || {}).value || '').trim().slice(0, 40);
+  function openSetupStorageModal(index) {
+    var list = ui.setupStorages || [];
+    ui.storageSetup = true;
+    ui.setupStorageIndex = index == null ? null : index;
+    ui.storageEditId = index == null ? null : list[index].id;
+    ui.storageDraft = index == null ? storageDefaults('', '', 's3', false) : merge(list[index], {});
+    renderStorageModal();
+  }
+
+  function readStorageForm(base) {
+    var s = merge(base || {}, {});
+    s.name = (($('#st-name') || {}).value || '').trim().slice(0, 40);
     var type = ($('#st-type') || {}).value || 's3';
-    var err = $('#storage-error');
-    if (isNew) {
-      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
-        if (err) err.textContent = 'id ' + tr('settings.m128');
-        return;
-      }
-      if (storageByIdIn(state.settings.storages, id)) {
-        if (err) err.textContent = 'id ' + tr('settings.m129');
-        return;
-      }
-    } else {
-      id = ui.storageEditId;
-    }
-    var s = isNew ? storageDefaults(id, name, type, false) : storageById(id);
-    s.name = name;
-    s.type = type;
+    s.type = type === 'r2' ? 's3' : type;
     s.endpoint = (($('#st-endpoint') || {}).value || '').trim();
     s.bucket = (($('#st-bucket') || {}).value || '').trim();
     s.region = (($('#st-region') || {}).value || '').trim();
@@ -2765,7 +2845,73 @@
     s.url = (($('#st-url') || {}).value || '').trim();
     s.username = (($('#st-user') || {}).value || '').trim();
     s.password = ($('#st-pass') || {}).value || '';
-    if (isNew) state.settings.storages.push(s);
+    return s;
+  }
+
+  function removeSetupStorage(index) {
+    if (!ui.setupStorages || !ui.setupStorages[index]) return;
+    var removed = ui.setupStorages[index];
+    ui.setupStorages.splice(index, 1);
+    if (ui.setupKeepStorage === removed.id) ui.setupKeepStorage = 'local';
+    renderSetup();
+  }
+
+  async function testSetupStorage(index) {
+    var storage = (ui.setupStorages || [])[index];
+    if (!storage) return;
+    try {
+      await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage } });
+      toast(tr('auth.m079'));
+    } catch (e) { toast(e.message); }
+  }
+
+  async function testSetupStorageDraft() {
+    var id = (($('#st-id') || {}).value || '').trim();
+    var storage = readStorageForm(storageDefaults(id, '', 's3', false));
+    var err = $('#storage-error');
+    if (err) { err.style.color = 'var(--danger)'; err.textContent = tr('modal.m002') + '...'; }
+    try {
+      await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage } });
+      if (err) { err.style.color = 'var(--ok)'; err.textContent = tr('auth.m079'); }
+    } catch (e) {
+      if (err) { err.style.color = 'var(--danger)'; err.textContent = e.message; }
+    }
+  }
+
+  function saveStorage() {
+    var isNew = !ui.storageEditId;
+    var list = ui.storageSetup ? (ui.setupStorages || (ui.setupStorages = [])) : state.settings.storages;
+    var id = (($('#st-id') || {}).value || '').trim();
+    var err = $('#storage-error');
+    if (isNew) {
+      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
+        if (err) err.textContent = 'id ' + tr('settings.m128');
+        return;
+      }
+      if (storageByIdIn(list, id)) {
+        if (err) err.textContent = 'id ' + tr('settings.m129');
+        return;
+      }
+    } else {
+      id = ui.storageEditId;
+    }
+    var existing = ui.storageSetup && ui.setupStorageIndex != null ? list[ui.setupStorageIndex] : storageById(id);
+    var s = readStorageForm(isNew ? storageDefaults(id, '', 's3', false) : existing);
+    s.id = id;
+    if (isNew) list.push(s);
+    else if (ui.storageSetup && ui.setupStorageIndex != null) list[ui.setupStorageIndex] = s;
+    else if (!ui.storageSetup) {
+      var existingIndex = state.settings.storages.findIndex(function (item) { return item.id === id; });
+      if (existingIndex >= 0) state.settings.storages[existingIndex] = s;
+    }
+    if (ui.storageSetup) {
+      ui.storageSetup = false;
+      ui.setupStorageIndex = null;
+      closeModal();
+      renderSetup();
+      toast(tr('auth.m080'));
+      return;
+    }
     save();
     closeModal();
     render();
@@ -2961,15 +3107,21 @@
         startSetupEnvCheck();
         break;
       case 'setup-next':
-        state.onboarding.step = 2;
+        state.onboarding.step = Math.min(4, (Number(state.onboarding.step) || 0) + 1);
         save();
-        render();
+        renderSetup();
         break;
+      case 'setup-account-next': setupAccountNext(); break;
       case 'setup-back':
-        state.onboarding.step = Math.max(0, (state.onboarding.step || 0) - 1);
+        state.onboarding.step = Math.max(0, (Number(state.onboarding.step) || 0) - 1);
         save();
-        render();
+        renderSetup();
         break;
+      case 'setup-storage-add': openSetupStorageModal(null); break;
+      case 'setup-storage-edit': openSetupStorageModal(Number(el.getAttribute('data-idx'))); break;
+      case 'setup-storage-remove': removeSetupStorage(Number(el.getAttribute('data-idx'))); break;
+      case 'setup-storage-test': testSetupStorage(Number(el.getAttribute('data-idx'))); break;
+      case 'setup-storage-test-draft': testSetupStorageDraft(); break;
       case 'setup-env-check':
         startSetupEnvCheck();
         break;
@@ -3253,6 +3405,15 @@
       if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB，' + tr('events.m027')); return; }
       ui.fontFile = ff;
       ui.fontDraft = ff.name;
+      return;
+    }
+    if (t.id === 'setup-keep-original') {
+      ui.setupKeepOriginal = t.checked;
+      renderSetup();
+      return;
+    }
+    if (t.id === 'setup-keep-storage') {
+      ui.setupKeepStorage = t.value || 'local';
       return;
     }
     if (t.hasAttribute('data-brand')) {

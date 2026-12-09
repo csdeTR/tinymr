@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/auth"
+	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 )
@@ -30,11 +31,14 @@ const (
 var versionPattern = regexp.MustCompile(`(?i)(?:version\s+)?(\d+)\.(\d+)(?:\.(\d+))?`)
 
 type setupRequest struct {
-	Username string `json:"username"`
-	Password string `json:"password"`
-	Brand    string `json:"brand"`
-	Language string `json:"language"`
-	PageInfo string `json:"pageInfo"`
+	Username            string             `json:"username"`
+	Password            string             `json:"password"`
+	Brand               string             `json:"brand"`
+	Language            string             `json:"language"`
+	PageInfo            string             `json:"pageInfo"`
+	Storages            []settings.Storage `json:"storages"`
+	KeepOriginal        bool               `json:"keepOriginal"`
+	KeepOriginalStorage string             `json:"keepOriginalStorage"`
 }
 
 type loginRequest struct {
@@ -216,6 +220,13 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if req.PageInfo != "" {
 		cfg.PageInfo = req.PageInfo
 	}
+	if len(req.Storages) > 0 {
+		cfg.Storages = req.Storages
+	}
+	cfg.KeepOriginal = req.KeepOriginal
+	if req.KeepOriginalStorage != "" {
+		cfg.KeepOriginalStorage = req.KeepOriginalStorage
+	}
 	settingsJSON, err := settings.Marshal(cfg)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_settings", "初始化设置无效。")
@@ -254,6 +265,43 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	setAdminCookie(w, token)
 	writeJSON(w, http.StatusOK, map[string]any{"username": req.Username})
+}
+
+func (s *Server) handleSetupStorageTest(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	if !s.setupLimiter.Allow(clientIP(r, s.cfg.TrustProxy)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "初始化请求过于频繁，请稍后再试。")
+		return
+	}
+	ctx := r.Context()
+	setup, err := s.store.IsSetup(ctx)
+	if err != nil || setup {
+		writeError(w, http.StatusConflict, "already_setup", "服务已完成初始化。")
+		return
+	}
+	var body struct {
+		Storage settings.Storage `json:"storage"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if body.Storage.Type == "local" || body.Storage.ID == "local" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	client, err := remote.New(body.Storage)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "storage_config", "存储配置无效。")
+		return
+	}
+	if err := client.Test(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
