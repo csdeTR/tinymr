@@ -49,6 +49,7 @@ type Job struct {
 	SizeBytes    int64   `json:"sizeBytes"`
 	DirID        *int64  `json:"dirId,omitempty"`
 	TrackID      string  `json:"trackId,omitempty"`
+	MetadataJSON string  `json:"-"`
 	Error        string  `json:"error,omitempty"`
 	CreatedAt    int64   `json:"createdAt"`
 	UpdatedAt    int64   `json:"updatedAt"`
@@ -93,6 +94,7 @@ func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
 }
 
 func (s *Service) Start(ctx context.Context) error {
+	s.cleanupStaging(ctx)
 	if err := s.recover(ctx); err != nil {
 		return err
 	}
@@ -298,7 +300,7 @@ func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
 
 func (s *Service) Jobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		dir_id, COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
+		dir_id, COALESCE(track_id, ''), metadata_json, error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -443,15 +445,22 @@ func (s *Service) DeleteTasks(ctx context.Context, ids []string, mode string) (i
 	return deleted, nil
 }
 
-func (s *Service) Retranscode(ctx context.Context, trackID string) error {
+func (s *Service) Retranscode(ctx context.Context, trackID string, meta *Metadata) error {
 	track, err := s.catalog.Track(ctx, trackID)
 	if err != nil {
 		return err
 	}
-	if !track.OriginalKept || track.OriginalPath == "" {
+	if !track.OriginalKept {
 		return ErrOriginalUnavailable
 	}
-	if _, err := os.Stat(track.OriginalPath); err != nil {
+	if track.OriginalStorage == "" || track.OriginalStorage == "local" {
+		if track.OriginalPath == "" {
+			return ErrOriginalUnavailable
+		}
+		if _, err := os.Stat(track.OriginalPath); err != nil {
+			return ErrOriginalUnavailable
+		}
+	} else if track.OriginalKey == "" {
 		return ErrOriginalUnavailable
 	}
 	var current int
@@ -462,22 +471,40 @@ func (s *Service) Retranscode(ctx context.Context, trackID string) error {
 		return ErrTrackPlaying
 	}
 	var running int
-	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE track_id = ? AND status IN (?, ?, ?)`,
-		trackID, StatusPending, StatusProbing, StatusTranscoding).Scan(&running); err != nil {
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE track_id = ? AND status IN (?, ?, ?, ?)`,
+		trackID, StatusPending, StatusPaused, StatusProbing, StatusTranscoding).Scan(&running); err != nil {
 		return err
 	}
 	if running > 0 {
 		return ErrAlreadyTranscoding
 	}
-	info, err := os.Stat(track.OriginalPath)
-	if err != nil {
-		return err
+	size := track.OriginalSizeBytes
+	source := track.OriginalPath
+	if size == 0 && source != "" {
+		if info, err := os.Stat(source); err == nil {
+			size = info.Size()
+		}
+	}
+	if source == "" {
+		source = track.OriginalKey
+	}
+	originalName := track.OriginalName
+	if originalName == "" {
+		originalName = track.Title
+	}
+	metadataJSON := ""
+	if meta != nil {
+		encoded, err := json.Marshal(meta)
+		if err != nil {
+			return err
+		}
+		metadataJSON = string(encoded)
 	}
 	now := time.Now().UnixMilli()
 	_, err = s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
-		(id, source_path, original_name, status, progress, size_bytes, track_id, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
-		catalog.NewID(), track.OriginalPath, track.Title, StatusPending, info.Size(), trackID, now, now)
+		(id, source_path, original_name, status, progress, size_bytes, track_id, metadata_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
+		catalog.NewID(), source, originalName, StatusPending, size, trackID, metadataJSON, now, now)
 	if err != nil {
 		return err
 	}
@@ -495,7 +522,7 @@ func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) 
 		if !track.OriginalKept {
 			continue
 		}
-		if err := s.Retranscode(ctx, track.ID); err == nil {
+		if err := s.Retranscode(ctx, track.ID, nil); err == nil {
 			created++
 		}
 	}
@@ -504,7 +531,7 @@ func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) 
 
 func (s *Service) nextPending(ctx context.Context) (*Job, error) {
 	row := s.store.DB.QueryRowContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		dir_id, COALESCE(track_id, ''), error, created_at, updated_at FROM import_jobs
+		dir_id, COALESCE(track_id, ''), metadata_json, error, created_at, updated_at FROM import_jobs
 		WHERE status = ? ORDER BY created_at LIMIT 1`, StatusPending)
 	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -524,7 +551,7 @@ func scanJob(row scanner) (Job, error) {
 	var job Job
 	var dirID sql.NullInt64
 	err := row.Scan(&job.ID, &job.SourcePath, &job.OriginalName, &job.Status, &job.Progress,
-		&job.SizeBytes, &dirID, &job.TrackID, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+		&job.SizeBytes, &dirID, &job.TrackID, &job.MetadataJSON, &job.Error, &job.CreatedAt, &job.UpdatedAt)
 	if dirID.Valid {
 		id := dirID.Int64
 		job.DirID = &id
@@ -549,11 +576,28 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 	s.setJob(ctx, job.ID, StatusProbing, 0, "")
 
-	if _, err := os.Stat(job.SourcePath); err != nil {
+	isRetranscode := job.TrackID != ""
+	var existing catalog.Track
+	var cleanupInput func()
+	inputPath := job.SourcePath
+	if isRetranscode {
+		existing, err = s.catalog.Track(ctx, job.TrackID)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		inputPath, cleanupInput, err = s.originalPath(ctx, existing)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		defer cleanupInput()
+	}
+	if _, err := os.Stat(inputPath); err != nil {
 		s.fail(ctx, job, errors.New("源文件不存在"))
 		return
 	}
-	probe, err := probeFile(ctx, s.cfg.FFprobe, job.SourcePath)
+	probe, err := probeFile(ctx, s.cfg.FFprobe, inputPath)
 	if err != nil {
 		if ctx.Err() != nil {
 			s.pauseCanceled(ctx, job)
@@ -565,19 +609,22 @@ func (s *Service) process(ctx context.Context, job Job) {
 	if probe.Title == "" {
 		probe.Title = fallbackTitle(job.OriginalName)
 	}
+	if isRetranscode {
+		if job.MetadataJSON != "" {
+			var meta Metadata
+			if json.Unmarshal([]byte(job.MetadataJSON), &meta) == nil {
+				probe.Title = strings.TrimSpace(meta.Title)
+				probe.Artist = strings.TrimSpace(meta.Artist)
+				probe.Album = strings.TrimSpace(meta.Album)
+			}
+		}
+		if probe.Title == "" {
+			probe.Title = existing.Title
+		}
+	}
 	if ctx.Err() != nil {
 		s.pauseCanceled(ctx, job)
 		return
-	}
-
-	isRetranscode := job.TrackID != ""
-	var existing catalog.Track
-	if isRetranscode {
-		existing, err = s.catalog.Track(ctx, job.TrackID)
-		if err != nil {
-			s.fail(ctx, job, err)
-			return
-		}
 	}
 
 	trackID := job.TrackID
@@ -619,9 +666,21 @@ func (s *Service) process(ctx context.Context, job Job) {
 	keepOriginal := settingsValue.KeepOriginal || isRetranscode
 	originalPath := ""
 	sourceSHA := ""
+	originalStorage := "local"
+	originalKey := ""
+	originalName := ""
+	originalSize := int64(0)
+	remoteSynced := false
+	originalKept := false
 	if isRetranscode {
 		originalPath = existing.OriginalPath
 		sourceSHA = existing.SourceSHA256
+		originalStorage = existing.OriginalStorage
+		originalKey = existing.OriginalKey
+		originalName = existing.OriginalName
+		originalSize = existing.OriginalSizeBytes
+		remoteSynced = existing.RemoteSynced
+		originalKept = existing.OriginalKept
 	} else if keepOriginal {
 		ext := filepath.Ext(job.SourcePath)
 		originalPath = filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
@@ -640,6 +699,11 @@ func (s *Service) process(ctx context.Context, job Job) {
 			return
 		}
 		sourceSHA = hash
+		originalName = job.OriginalName
+		if info, err := os.Stat(originalPath); err == nil {
+			originalSize = info.Size()
+		}
+		originalKept = true
 	}
 	if ctx.Err() != nil {
 		if originalPath != "" && !isRetranscode {
@@ -650,7 +714,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 
 	s.setJob(ctx, job.ID, StatusTranscoding, 0, "")
-	err = runFFmpeg(ctx, s.cfg.FFmpeg, job.SourcePath, tmpDir, settingsValue.Bitrate, probe.DurationMS, func(progress float64) {
+	err = runFFmpeg(ctx, s.cfg.FFmpeg, inputPath, tmpDir, settingsValue.Bitrate, probe.DurationMS, func(progress float64) {
 		s.setJob(ctx, job.ID, StatusTranscoding, progress, "")
 	})
 	if err != nil {
@@ -725,26 +789,66 @@ func (s *Service) process(ctx context.Context, job Job) {
 		s.pauseCanceled(ctx, job)
 		return
 	}
+	hlsSize := directorySize(libraryDir)
+	remoteOriginal := false
+	if !isRetranscode && keepOriginal && settingsValue.KeepOriginalStorage != "local" {
+		key, err := s.uploadOriginalFile(ctx, settingsValue.KeepOriginalStorage, trackID, originalPath, originalName)
+		if err != nil {
+			_ = os.RemoveAll(libraryDir)
+			if backup != "" {
+				_ = os.Rename(backup, libraryDir)
+			}
+			_ = os.RemoveAll(filepath.Dir(originalPath))
+			if ctx.Err() != nil {
+				s.pauseCanceled(ctx, job)
+			} else {
+				s.fail(ctx, job, err)
+			}
+			return
+		}
+		originalKey = key
+		originalStorage = settingsValue.KeepOriginalStorage
+		remoteSynced = true
+		remoteOriginal = true
+		_ = os.Remove(originalPath)
+		_ = os.Remove(filepath.Dir(originalPath))
+		originalPath = ""
+		if ctx.Err() != nil {
+			s.deleteRemoteKey(context.WithoutCancel(ctx), originalStorage, originalKey)
+			_ = os.RemoveAll(libraryDir)
+			if backup != "" {
+				_ = os.Rename(backup, libraryDir)
+			}
+			s.pauseCanceled(ctx, job)
+			return
+		}
+	}
 
 	now := time.Now().UnixMilli()
 	track := catalog.Track{
-		ID:           trackID,
-		DirID:        dirID,
-		Title:        existing.Title,
-		Artist:       existing.Artist,
-		Album:        existing.Album,
-		DurationMS:   durationMS,
-		Bitrate:      settingsValue.Bitrate,
-		SampleRate:   48000,
-		Channels:     2,
-		SourceSHA256: sourceSHA,
-		OriginalPath: originalPath,
-		OriginalKept: originalPath != "",
-		Segments:     segments,
-		SegmentCount: len(segments),
-		LibraryPath:  libraryRel,
-		CreatedAt:    now,
-		UpdatedAt:    now,
+		ID:                trackID,
+		DirID:             dirID,
+		Title:             existing.Title,
+		Artist:            existing.Artist,
+		Album:             existing.Album,
+		DurationMS:        durationMS,
+		Bitrate:           settingsValue.Bitrate,
+		SampleRate:        48000,
+		Channels:          2,
+		SourceSHA256:      sourceSHA,
+		OriginalPath:      originalPath,
+		OriginalKept:      originalKept || originalPath != "",
+		OriginalStorage:   originalStorage,
+		OriginalKey:       originalKey,
+		OriginalName:      originalName,
+		OriginalSizeBytes: originalSize,
+		RemoteSynced:      remoteSynced,
+		SizeBytes:         hlsSize,
+		Segments:          segments,
+		SegmentCount:      len(segments),
+		LibraryPath:       libraryRel,
+		CreatedAt:         now,
+		UpdatedAt:         now,
 	}
 	if isRetranscode {
 		if err := s.catalog.ReplaceTrackAudio(ctx, track); err != nil {
@@ -765,6 +869,9 @@ func (s *Service) process(ctx context.Context, job Job) {
 			_ = os.RemoveAll(libraryDir)
 			if originalPath != "" {
 				_ = os.RemoveAll(filepath.Dir(originalPath))
+			}
+			if remoteOriginal {
+				s.deleteRemoteKey(context.WithoutCancel(ctx), originalStorage, originalKey)
 			}
 			s.fail(ctx, job, err)
 			return

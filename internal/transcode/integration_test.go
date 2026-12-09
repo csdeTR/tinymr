@@ -77,7 +77,7 @@ func TestImportAndRetranscodeWithFFmpeg(t *testing.T) {
 		t.Fatalf("source should be removed after import: %v", err)
 	}
 
-	if err := svc.Retranscode(ctx, track.ID); err != nil {
+	if err := svc.Retranscode(ctx, track.ID, nil); err != nil {
 		t.Fatal(err)
 	}
 	deadline := time.Now().Add(20 * time.Second)

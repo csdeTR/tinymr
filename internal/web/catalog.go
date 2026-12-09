@@ -228,7 +228,13 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 
 	id := parts[0]
 	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
-		if err := s.transcode.Retranscode(ctx, id); err != nil {
+		var body struct {
+			Metadata *transcode.Metadata `json:"metadata"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if err := s.transcode.Retranscode(ctx, id, body.Metadata); err != nil {
 			switch {
 			case errors.Is(err, transcode.ErrOriginalUnavailable):
 				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保留原件，无法重新转码。")
@@ -242,6 +248,10 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	if len(parts) >= 2 && parts[1] == "original" {
+		s.handleTrackOriginal(w, r, id, parts[2:])
 		return
 	}
 	if len(parts) != 1 {
@@ -655,6 +665,8 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_mode", "目录删除方式无效。")
 	case errors.Is(err, library.ErrStorageMissing):
 		writeError(w, http.StatusConflict, "storage_missing", "原件所在的远端存储不存在。")
+	case errors.Is(err, transcode.ErrOriginalUnavailable):
+		writeError(w, http.StatusConflict, "original_unavailable", "音频原件不可用。")
 	default:
 		slog.Error("admin data error", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal", "操作失败。")

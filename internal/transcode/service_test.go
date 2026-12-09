@@ -210,6 +210,99 @@ func TestScanTargetDirAndTaskControls(t *testing.T) {
 	}
 }
 
+func TestOriginalLifecycleLocal(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir, FFprobe: ffprobe}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	library := filepath.Join(dataDir, "library", "A", "track-original")
+	if err := os.MkdirAll(library, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(library, "index.m3u8"), []byte("#EXTM3U\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.CreateTrack(ctx, catalog.Track{
+		ID: "track-original", DirID: dir.ID, Title: "Track", DurationMS: 1000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 1,
+		Segments: []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		LibraryPath: "A/track-original", CreatedAt: 1, UpdatedAt: 1,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	source := filepath.Join(t.TempDir(), "source.flac")
+	if out, err := exec.Command(ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+		"-metadata", "title=SourceTitle", "-metadata", "artist=SourceArtist", "-metadata", "album=SourceAlbum", source).CombinedOutput(); err != nil {
+		t.Skipf("cannot generate source: %v %s", err, out)
+	}
+	file, err := os.Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepared, err := svc.PrepareOriginal(ctx, "track-original", file, "my.flac")
+	file.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prepared.SHA256 == "" || prepared.SizeBytes == 0 || prepared.Metadata.Title != "SourceTitle" {
+		t.Fatalf("prepared = %+v", prepared)
+	}
+	updated, err := svc.CommitOriginal(ctx, "track-original", prepared.Token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !updated.OriginalKept || updated.OriginalPath == "" || updated.OriginalStorage != "local" {
+		t.Fatalf("updated = %+v", updated)
+	}
+	if _, err := os.Stat(updated.OriginalPath); err != nil {
+		t.Fatal(err)
+	}
+	meta, err := svc.OriginalMetadata(ctx, "track-original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if meta.Title != "SourceTitle" || meta.Artist != "SourceArtist" {
+		t.Fatalf("metadata = %+v", meta)
+	}
+	info, err := svc.OriginalInfo(ctx, "track-original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.OriginalKept || !info.LocalExists || info.OriginalSizeBytes == 0 {
+		t.Fatalf("info = %+v", info)
+	}
+	if err := svc.RemoveOriginal(ctx, "track-original"); err != nil {
+		t.Fatal(err)
+	}
+	cleared, err := cat.Track(ctx, "track-original")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cleared.OriginalKept || cleared.OriginalPath != "" || cleared.SourceSHA256 != "" {
+		t.Fatalf("cleared track = %+v", cleared)
+	}
+	if _, err := os.Stat(updated.OriginalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original still exists: %v", err)
+	}
+}
+
 func TestIncomingFiles(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()

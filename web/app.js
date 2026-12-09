@@ -734,6 +734,10 @@
     confirmCb: null,
     refsTrack: null,
     dirModalId: null,
+    originalInfo: null,
+    originalPrep: null,
+    originalTrack: null,
+    retransMeta: null,
     pickerTracks: null,
     bgTarget: null,
     bgMode: 'local',
@@ -2326,10 +2330,46 @@
       '<div class="field"><label for="lm-artist">' + tr('library.m073') + '</label><input class="input" id="lm-artist" value="' + esc(t.artist) + '"></div>' +
       '<div class="field"><label for="lm-album">' + tr('library.m074') + '</label><input class="input" id="lm-album" value="' + esc(t.album) + '"></div>' +
       '<p class="hint">' + tr('library.m075') + '</p>' +
+      '<div class="set-block" style="margin-top:14px"><h3>' + tr('library.m109') + '</h3><div id="lib-original-info"><p class="hint">' + tr('library.m110') + '</p></div></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn btn-sm" data-action="lib-more-playlist" data-id="' + id + '">' + icon('plus') + tr('library.m076') + '</button><button class="btn btn-sm" data-action="lib-more-retrans" data-id="' + id + '">' + icon('refresh') + tr('library.m077') + '</button><button class="btn btn-sm btn-danger" data-action="lib-more-delete" data-id="' + id + '">' + icon('trash') + tr('library.m078') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('library.m079') + '</button><button class="btn btn-primary" data-action="lib-save-meta" data-id="' + id + '">' + tr('library.m080') + '</button></div>',
       true
     );
+    loadLibOriginal(id);
+  }
+
+  async function loadLibOriginal(id) {
+    ui.originalTrack = id;
+    try {
+      var res = await api('/api/admin/tracks/' + id + '/original');
+      if (ui.originalTrack !== id || !$('#lib-original-info')) return;
+      ui.originalInfo = res.original || null;
+      $('#lib-original-info').innerHTML = originalInfoHTML(ui.originalInfo);
+    } catch (e) {
+      var box = $('#lib-original-info');
+      if (box) box.innerHTML = '<p class="hint">' + esc(e.message) + '</p>';
+    }
+  }
+
+  function originalInfoHTML(info) {
+    if (!info) return '<p class="hint">' + tr('library.m111') + '</p>';
+    var rows = [
+      [tr('library.m112'), fmtDur((Number(info.durationMs) || 0) / 1000)],
+      [tr('library.m113'), fmtSize((Number(info.sizeBytes) || 0) / 1048576)],
+      [tr('library.m114'), info.originalKept ? fmtSize((Number(info.originalSizeBytes) || 0) / 1048576) : tr('library.m115')],
+      [tr('library.m116'), esc(info.sourceSha256 || '-')],
+      [tr('library.m117'), esc(info.originalName || '-')],
+      [tr('library.m118'), esc((info.storageName || info.storageId || 'local') + ' (' + (info.storageId || 'local') + ')')]
+    ];
+    var exists = [];
+    if (info.localExists) exists.push(tr('library.m119'));
+    if (info.remoteExists) exists.push(tr('library.m120'));
+    rows.push([tr('library.m121'), exists.length ? exists.join('、') : tr('library.m115')]);
+    return '<div class="kv-list">' + rows.map(function (row) {
+      return '<div class="kv-row"><span>' + row[0] + '</span><b class="mono">' + row[1] + '</b></div>';
+    }).join('') + '</div>' +
+      '<div class="row" style="margin-top:10px"><button class="btn btn-sm" data-action="lib-original-upload" data-id="' + esc(info.trackId) + '">' + icon('upload') + (info.originalKept ? tr('library.m122') : tr('library.m123')) + '</button>' +
+      (info.originalKept ? '<button class="btn btn-sm btn-danger" data-action="lib-original-remove" data-id="' + esc(info.trackId) + '">' + icon('trash') + tr('library.m124') + '</button>' : '') + '</div>';
   }
 
   function saveLibMeta(id) {
@@ -3050,6 +3090,24 @@
         break;
       case 'lib-more-retrans':
         retranscodeTrack(id);
+        break;
+      case 'lib-original-upload':
+        chooseOriginalUpload(id);
+        break;
+      case 'lib-original-remove':
+        removeOriginalAudio(id);
+        break;
+      case 'orig-replace-confirm':
+        commitPreparedOriginal();
+        break;
+      case 'lib-retrans-use-current':
+        fillRetransMeta('current');
+        break;
+      case 'lib-retrans-use-original':
+        fillRetransMeta('original');
+        break;
+      case 'lib-retrans-start':
+        startRetranscodeWithMeta();
         break;
       case 'lib-more-delete':
         closeModal(); ui.refsTrack = id; renderRefsModal();
@@ -4161,9 +4219,140 @@
     } catch (e) { toast(e.message); }
   }
 
-  async function retranscodeTrack(id) {
+  function chooseOriginalUpload(id) {
+    var input = document.createElement('input');
+    input.type = 'file';
+    input.accept = 'audio/*';
+    input.addEventListener('change', function () {
+      var file = (input.files || [])[0];
+      if (!file) return;
+      uploadOriginalFile(id, file);
+    });
+    input.click();
+  }
+
+  async function uploadOriginalFile(id, file) {
     try {
-      await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: {} });
+      var info = ui.originalInfo;
+      if (!info || info.trackId !== id) {
+        info = (await api('/api/admin/tracks/' + id + '/original')).original;
+        ui.originalInfo = info;
+      }
+      var form = new FormData();
+      form.append('file', file, file.name);
+      var prep = await api('/api/admin/tracks/' + id + '/original/prepare', { method: 'POST', body: form });
+      ui.originalPrep = { trackId: id, prep: prep };
+      if (info && info.originalKept && info.sourceSha256 && info.sourceSha256 !== prep.sha256) {
+        openReplaceOriginalConfirm(info, prep);
+        return;
+      }
+      await commitPreparedOriginal();
+    } catch (e) { toast(e.message); }
+  }
+
+  function openReplaceOriginalConfirm(info, prep) {
+    var meta = prep.metadata || {};
+    openModal(
+      modalHead(tr('library.m126'), tr('library.m127')) +
+      '<div class="modal-body">' +
+      '<p class="hint">' + tr('library.m128') + '</p>' +
+      '<div class="kv-list">' +
+      '<div class="kv-row"><span>' + tr('library.m129') + '</span><b class="mono">' + esc(info.sourceSha256 || '-') + '</b></div>' +
+      '<div class="kv-row"><span>' + tr('library.m130') + '</span><b class="mono">' + esc(prep.sha256 || '-') + '</b></div>' +
+      '<div class="kv-row"><span>' + tr('library.m117') + '</span><b>' + esc(prep.originalName || '-') + '</b></div>' +
+      '<div class="kv-row"><span>' + tr('library.m131') + '</span><b>' + esc([meta.title || '-', meta.artist || '-', meta.album || '-'].join(' / ')) + '</b></div>' +
+      '</div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="orig-replace-confirm">' + tr('library.m132') + '</button></div>'
+    );
+  }
+
+  async function commitPreparedOriginal() {
+    var pending = ui.originalPrep;
+    if (!pending) return;
+    try {
+      await api('/api/admin/tracks/' + pending.trackId + '/original/commit', { method: 'POST', body: { token: pending.prep.token } });
+      ui.originalPrep = null;
+      await refreshTracks();
+      toast(tr('library.m133'));
+      openLibMore(pending.trackId);
+    } catch (e) { toast(e.message); }
+  }
+
+  function removeOriginalAudio(id) {
+    confirmBox(tr('library.m124'), tr('library.m134'), tr('library.m124'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/tracks/' + id + '/original', { method: 'DELETE' }).then(function () {
+        return refreshTracks().then(function () {
+          toast(tr('library.m135'));
+          openLibMore(id);
+        });
+      }).catch(function (e) { toast(e.message); });
+    });
+  }
+
+  function sameMetadata(a, b) {
+    return String(a.title || '').trim() === String(b.title || '').trim() &&
+      String(a.artist || '').trim() === String(b.artist || '').trim() &&
+      String(a.album || '').trim() === String(b.album || '').trim();
+  }
+
+  async function retranscodeTrack(id) {
+    var track = trackById(id);
+    if (!track) return;
+    if (!track.originalKept) {
+      doRetranscode(id, null);
+      return;
+    }
+    try {
+      var res = await api('/api/admin/tracks/' + id + '/original/metadata');
+      var original = res.metadata || {};
+      var current = { title: track.title, artist: track.artist, album: track.album };
+      if (sameMetadata(current, original)) {
+        doRetranscode(id, null);
+        return;
+      }
+      ui.retransMeta = { id: id, current: current, original: original };
+      openModal(
+        modalHead(tr('library.m136'), tr('library.m137')) +
+        '<div class="modal-body"><div class="kv-list">' +
+        '<div class="kv-row"><span>' + tr('library.m138') + '</span><b>' + esc(current.title || '-') + '</b></div>' +
+        '<div class="kv-row"><span>' + tr('library.m139') + '</span><b>' + esc(current.artist || '-') + '</b></div>' +
+        '<div class="kv-row"><span>' + tr('library.m140') + '</span><b>' + esc(current.album || '-') + '</b></div>' +
+        '<div class="kv-row"><span>' + tr('library.m141') + '</span><b>' + esc(original.title || '-') + '</b></div>' +
+        '<div class="kv-row"><span>' + tr('library.m142') + '</span><b>' + esc(original.artist || '-') + '</b></div>' +
+        '<div class="kv-row"><span>' + tr('library.m143') + '</span><b>' + esc(original.album || '-') + '</b></div>' +
+        '</div>' +
+        '<div class="row" style="margin-top:12px"><button class="btn btn-sm" data-action="lib-retrans-use-current">' + tr('library.m144') + '</button><button class="btn btn-sm" data-action="lib-retrans-use-original">' + tr('library.m145') + '</button></div>' +
+        '<div class="field" style="margin-top:12px"><label for="rt-title">' + tr('library.m072') + '</label><input class="input" id="rt-title" value="' + esc(current.title) + '"></div>' +
+        '<div class="field"><label for="rt-artist">' + tr('library.m073') + '</label><input class="input" id="rt-artist" value="' + esc(current.artist) + '"></div>' +
+        '<div class="field"><label for="rt-album">' + tr('library.m074') + '</label><input class="input" id="rt-album" value="' + esc(current.album) + '"></div></div>' +
+        '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-start">' + tr('library.m077') + '</button></div>'
+      );
+    } catch (e) {
+      doRetranscode(id, null);
+    }
+  }
+
+  function fillRetransMeta(which) {
+    var data = ui.retransMeta && ui.retransMeta[which];
+    if (!data) return;
+    if ($('#rt-title')) $('#rt-title').value = data.title || '';
+    if ($('#rt-artist')) $('#rt-artist').value = data.artist || '';
+    if ($('#rt-album')) $('#rt-album').value = data.album || '';
+  }
+
+  function startRetranscodeWithMeta() {
+    if (!ui.retransMeta) return;
+    doRetranscode(ui.retransMeta.id, {
+      title: (($('#rt-title') || {}).value || '').trim(),
+      artist: (($('#rt-artist') || {}).value || '').trim(),
+      album: (($('#rt-album') || {}).value || '').trim()
+    });
+  }
+
+  async function doRetranscode(id, meta) {
+    try {
+      await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: { metadata: meta } });
       await refreshJobs();
       toast(tr('events.m021'));
       closeModal();

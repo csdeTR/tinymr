@@ -722,6 +722,12 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .bar > i { display: block; height: 100%; background: var(--accent); transition: width 0.25s ease; }
 
 .notice { display: flex; gap: 10px; padding: 12px 14px; border-radius: 10px; border: 1px solid var(--line); background: var(--panel); font-size: 13px; color: var(--muted); }
+
+.kv-list { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.kv-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 7px 10px; border-bottom: 1px solid var(--line); font-size: 12.5px; }
+.kv-row:last-child { border-bottom: 0; }
+.kv-row > span { color: var(--dim); flex: none; }
+.kv-row > b { font-weight: 500; text-align: right; min-width: 0; overflow-wrap: anywhere; }
 .notice svg { width: 17px; height: 17px; flex: none; color: var(--accent); margin-top: 1px; }
 
 /* ---------- 设置 ---------- */

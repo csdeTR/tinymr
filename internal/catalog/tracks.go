@@ -225,6 +225,23 @@ func (c *Catalog) ReplaceTrackAudio(ctx context.Context, track Track) error {
 	return nil
 }
 
+func (c *Catalog) UpdateOriginal(ctx context.Context, track Track) error {
+	res, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET
+		source_sha256 = ?, original_path = ?, original_kept = ?, remote_synced = ?,
+		original_size_bytes = ?, original_storage = ?, original_key = ?, original_name = ?, updated_at = ?
+		WHERE id = ?`,
+		nullable(track.SourceSHA256), track.OriginalPath, boolInt(track.OriginalKept), boolInt(track.RemoteSynced),
+		track.OriginalSizeBytes, defaultStorage(track.OriginalStorage), track.OriginalKey, track.OriginalName,
+		nowMillis(), track.ID)
+	if err != nil {
+		return err
+	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
 func (c *Catalog) SetRemoteSynced(ctx context.Context, id string, synced bool) error {
 	_, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET remote_synced = ?, updated_at = ? WHERE id = ?`,
 		boolInt(synced), nowMillis(), id)
