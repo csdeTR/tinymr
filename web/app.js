@@ -2878,7 +2878,7 @@
     }
   }
 
-  function saveStorage() {
+  function saveSetupStorage() {
     var isNew = !ui.storageEditId;
     var list = ui.storageSetup ? (ui.setupStorages || (ui.setupStorages = [])) : state.settings.storages;
     var id = (($('#st-id') || {}).value || '').trim();
@@ -4926,6 +4926,9 @@
       (state.listenersCount > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
       '<p class="desc">' + tr('settings.m182') + '</p>' +
       '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
+      '</div>' +
+      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m188') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m189') + '</b><span>' + tr('settings.m190') + '</span></div><button class="btn btn-sm btn-danger" data-action="factory-reset-open">' + tr('settings.m188') + '</button></div>' +
       '</div></div>';
   }
 
@@ -4955,6 +4958,7 @@
   /* ---------- 存储与素材 ---------- */
 
   async function saveStorage() {
+    if (ui.storageSetup) { saveSetupStorage(); return; }
     var isNew = !ui.storageEditId;
     var id = (($('#st-id') || {}).value || '').trim();
     var name = (($('#st-name') || {}).value || '').trim().slice(0, 40);
