@@ -1815,7 +1815,7 @@
     var content =
       '<div class="page-head">' +
       '<div><h1>' + tr('playlists.m005') + '</h1><div class="sub">' + tr('playlists.m006') + '</div></div>' +
-      '<div class="actions"><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div>' +
+      '<div class="actions"><button class="btn btn-sm" data-action="pl-refresh">' + icon('refresh') + tr('playlists.m060') + '</button><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div>' +
       '</div>' +
       '<div class="split split-narrow">' +
       '<aside class="card panel"><div class="section-title" style="margin-bottom:10px">' + tr('playlists.m008') + '</div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div></aside>' +
@@ -2059,6 +2059,7 @@
       '<div class="page-head">' +
       '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + state.tracks.length + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div></div>' +
       '<div class="actions">' +
+      '<button class="btn btn-sm" data-action="lib-refresh">' + icon('refresh') + tr('library.m083') + '</button>' +
       '<button class="btn btn-sm" data-action="new-dir">' + icon('plus') + tr('library.m010') + '</button>' +
       '<a class="btn btn-sm" href="#/admin/import">' + icon('upload') + tr('library.m011') + '</a>' +
       '</div></div>' +
@@ -2566,7 +2567,7 @@
     return '<div class="card settings-section">' +
       '<div class="set-block"><h3>' + icon('music') + tr('settings.m089') + '</h3>' +
       '<div class="field"><label for="s-bitrate">' + tr('settings.m090') + '</label><select class="select" id="s-bitrate" data-setting="bitrate">' +
-      [64, 96, 128, 160, 192, 256].map(function (b) { return '<option value="' + b + '"' + (s.bitrate === b ? ' selected' : '') + '>' + b + ' kbps AAC</option>'; }).join('') +
+      [64, 96, 128, 160, 192, 256, 320].map(function (b) { return '<option value="' + b + '"' + (s.bitrate === b ? ' selected' : '') + '>' + b + ' kbps AAC</option>'; }).join('') +
       '</select><span class="hint">' + tr('settings.m091') + '</span></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m092') + '</b><span>' + tr('settings.m093') + '</span></div><label class="switch"><input type="checkbox" data-setting="keepOriginal"' + (s.keepOriginal ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label for="s-keep-storage">' + tr('settings.m094') + '</label><select class="select" id="s-keep-storage" data-setting="keepOriginalStorage">' + opts + '</select><span class="hint">' + tr('settings.m095') + '</span></div>' +
@@ -3007,8 +3008,20 @@
       case 'delete-confirm': deleteTrack(); break;
       case 'new-dir': openNewDir(); break;
       case 'new-dir-ok': createDir(); break;
+      case 'lib-refresh':
+        Promise.all([refreshDirs(), refreshTracks()]).then(function () {
+          render();
+          toast(tr('library.m084'));
+        }).catch(function (e) { toast(e.message); });
+        break;
 
       case 'pl-select': plSelect(id); break;
+      case 'pl-refresh':
+        Promise.all([refreshPlaylists(), refreshTracks()]).then(function () {
+          render();
+          toast(tr('playlists.m061'));
+        }).catch(function (e) { toast(e.message); });
+        break;
       case 'pl-new': openNewPlaylist(); break;
       case 'pl-new-ok': createPlaylist(); break;
       case 'pl-rename': openPlRename(); break;
@@ -3092,9 +3105,10 @@
     }
     if (t.hasAttribute('data-setting')) {
       var key = t.getAttribute('data-setting');
+      var numeric = key === 'bitrate' || key === 'cacheSeconds' || key === 'sidebarWidth' || key === 'idleWakePx';
       var val;
       if (t.type === 'checkbox') val = t.checked;
-      else if (t.type === 'range' || t.type === 'number') val = Number(t.value);
+      else if (t.type === 'range' || t.type === 'number' || numeric) val = Number(t.value);
       else val = t.value;
       settingsPathSet(key, val);
       save();
@@ -3357,6 +3371,14 @@
     list.forEach(function (p, i) { byID[p.id] = details[i]; });
     state.playlists = adaptPlaylistList(list, byID);
     if (ui.playlistId && !playlistById(ui.playlistId)) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
+  }
+
+  async function refreshDirs() {
+    var res = await api('/api/admin/dirs');
+    state.dirs = adaptDirs(res.dirs || []);
+    if (!state.dirs.some(function (d) { return d.id === ui.libraryDir; })) {
+      ui.libraryDir = state.dirs[0] ? state.dirs[0].id : '';
+    }
   }
 
   async function refreshTracks() {

@@ -620,7 +620,7 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, ffprobe, "-v", "error",
-		"-show_entries", "format=duration:format_tags=title,artist,album:stream=codec_type,sample_rate,channels",
+		"-show_entries", "format=duration:format_tags:stream=codec_type,sample_rate,channels:stream_tags",
 		"-of", "json", path)
 	var stderr limitedBuffer
 	stderr.limit = 8192
@@ -638,9 +638,9 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 		return probeResult{}, errors.New("音频时长无效")
 	}
 	result := probeResult{
-		Title:      strings.TrimSpace(parsed.Format.Tags["title"]),
-		Artist:     strings.TrimSpace(parsed.Format.Tags["artist"]),
-		Album:      strings.TrimSpace(parsed.Format.Tags["album"]),
+		Title:      tagValue(parsed.Format.Tags, "title"),
+		Artist:     tagValue(parsed.Format.Tags, "artist", "album_artist", "composer"),
+		Album:      tagValue(parsed.Format.Tags, "album"),
 		DurationMS: int64(seconds * 1000),
 	}
 	for _, stream := range parsed.Streams {
@@ -650,17 +650,30 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 		result.SampleRate, _ = strconv.Atoi(stream.SampleRate)
 		result.Channels = stream.Channels
 		if result.Title == "" {
-			result.Title = strings.TrimSpace(stream.Tags["title"])
+			result.Title = tagValue(stream.Tags, "title")
 		}
 		if result.Artist == "" {
-			result.Artist = strings.TrimSpace(stream.Tags["artist"])
+			result.Artist = tagValue(stream.Tags, "artist", "album_artist", "composer")
 		}
 		if result.Album == "" {
-			result.Album = strings.TrimSpace(stream.Tags["album"])
+			result.Album = tagValue(stream.Tags, "album")
 		}
 		break
 	}
 	return result, nil
+}
+
+func tagValue(tags map[string]string, names ...string) string {
+	for _, name := range names {
+		for key, value := range tags {
+			if strings.EqualFold(key, name) {
+				if value = strings.TrimSpace(value); value != "" {
+					return value
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func runFFmpeg(ctx context.Context, ffmpeg, source, dir string, bitrate int, durationMS int64, onProgress func(float64)) error {

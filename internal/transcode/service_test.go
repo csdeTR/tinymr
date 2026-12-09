@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 
@@ -53,6 +54,56 @@ func TestFallbackTitleAndAudioExtension(t *testing.T) {
 	}
 	if IsAudioFile("cover.jpg") || IsAudioFile("failed.wav.failed") {
 		t.Fatal("unexpected audio extension")
+	}
+}
+
+func TestProbeFileFormats(t *testing.T) {
+	ffmpeg, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	ffprobe, err := exec.LookPath("ffprobe")
+	if err != nil {
+		t.Skip("ffprobe not installed")
+	}
+	cases := []struct {
+		ext   string
+		codec string
+	}{
+		{"flac", "flac"},
+		{"ogg", "libvorbis"},
+		{"mp3", "libmp3lame"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.ext, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sample."+tc.ext)
+			args := []string{"-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+				"-metadata", "title=标题甲", "-metadata", "artist=艺术家乙", "-metadata", "album=专辑丙"}
+			if tc.ext == "mp3" || tc.ext == "ogg" {
+				args = append(args, "-c:a", tc.codec)
+			}
+			args = append(args, path)
+			if out, err := exec.Command(ffmpeg, args...).CombinedOutput(); err != nil {
+				t.Skipf("cannot encode %s: %v %s", tc.ext, err, out)
+			}
+			got, err := probeFile(context.Background(), ffprobe, path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Title != "标题甲" || got.Artist != "艺术家乙" || got.Album != "专辑丙" || got.DurationMS <= 0 {
+				t.Fatalf("unexpected probe result: %+v", got)
+			}
+		})
+	}
+}
+
+func TestTagValueIsCaseInsensitive(t *testing.T) {
+	tags := map[string]string{"TITLE": " A ", "Album_Artist": "B"}
+	if got := tagValue(tags, "title"); got != "A" {
+		t.Fatalf("title = %q", got)
+	}
+	if got := tagValue(tags, "artist", "album_artist"); got != "B" {
+		t.Fatalf("artist = %q", got)
 	}
 }
 
