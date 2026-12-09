@@ -193,3 +193,39 @@ func TestImmediateCache(t *testing.T) {
 		t.Fatalf("skipping tracks should not write history: %+v", history)
 	}
 }
+
+func TestEngineShutdownRestart(t *testing.T) {
+	ctx := context.Background()
+	e, _, _, _ := setupEngine(t, "deferred", 60)
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	if err := e.Start(runCtx); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Start(runCtx); err != nil {
+		t.Fatalf("start should be idempotent: %v", err)
+	}
+	if _, err := e.AppendTracks(ctx, []string{"a"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	e.Shutdown()
+	e.Shutdown()
+
+	runCtx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	if err := e.Start(runCtx2); err != nil {
+		t.Fatalf("restart: %v", err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "a" {
+		t.Fatalf("state not reloaded after restart: %+v", status)
+	}
+	e.Shutdown()
+}

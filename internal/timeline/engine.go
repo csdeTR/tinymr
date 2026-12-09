@@ -90,6 +90,8 @@ type Engine struct {
 	loaded      bool
 	lastTick    time.Time
 	lastPersist time.Time
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 func New(db *sql.DB, cat *catalog.Catalog) *Engine {
@@ -104,9 +106,42 @@ func (e *Engine) Start(ctx context.Context) error {
 			return err
 		}
 	}
+	if e.cancel != nil {
+		e.mu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	e.cancel = cancel
+	e.done = done
 	e.mu.Unlock()
-	go e.loop(ctx)
+	go func() {
+		defer close(done)
+		e.loop(runCtx)
+	}()
 	return nil
+}
+
+func (e *Engine) Shutdown() {
+	e.mu.Lock()
+	cancel := e.cancel
+	done := e.done
+	e.cancel = nil
+	e.done = nil
+	e.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+		}
+	}
+	e.mu.Lock()
+	e.loaded = false
+	e.current = nil
+	e.mu.Unlock()
 }
 
 func (e *Engine) loop(ctx context.Context) {

@@ -171,13 +171,34 @@ type davPropstat struct {
 	Prop davProp `xml:"prop"`
 }
 
+type davResourceType struct {
+	Collection []struct{} `xml:"collection"`
+}
+
 type davProp struct {
-	Length   string `xml:"getcontentlength"`
-	Modified string `xml:"getlastmodified"`
+	Length       string          `xml:"getcontentlength"`
+	Modified     string          `xml:"getlastmodified"`
+	ResourceType davResourceType `xml:"resourcetype"`
 }
 
 func (c *webdavClient) List(ctx context.Context, prefix string) ([]Object, error) {
-	req, err := http.NewRequestWithContext(ctx, "PROPFIND", c.objectURL(prefix).String(), nil)
+	seenDirs := make(map[string]bool)
+	seenFiles := make(map[string]bool)
+	return c.listRecursive(ctx, prefix, seenDirs, seenFiles, 0)
+}
+
+func (c *webdavClient) listRecursive(ctx context.Context, prefix string, seenDirs, seenFiles map[string]bool, depth int) ([]Object, error) {
+	if depth > 32 {
+		return nil, errors.New("webdav directory depth exceeds limit")
+	}
+	cleanPrefix := strings.Trim(strings.TrimSpace(prefix), "/")
+	if cleanPrefix != "" && seenDirs[cleanPrefix] {
+		return nil, nil
+	}
+	if cleanPrefix != "" {
+		seenDirs[cleanPrefix] = true
+	}
+	req, err := http.NewRequestWithContext(ctx, "PROPFIND", c.objectURL(cleanPrefix+"/").String(), nil)
 	if err != nil {
 		return nil, err
 	}
@@ -205,14 +226,32 @@ func (c *webdavClient) List(ctx context.Context, prefix string) ([]Object, error
 		if err == nil && parsed.Path != "" {
 			href = parsed.Path
 		}
+		isDir := strings.HasSuffix(href, "/")
+		for _, ps := range r.Propstats {
+			if len(ps.Prop.ResourceType.Collection) > 0 {
+				isDir = true
+			}
+		}
 		key, err := url.PathUnescape(strings.TrimPrefix(href, basePath))
 		if err != nil {
 			continue
 		}
-		key = strings.TrimSuffix(key, "/")
-		if key == "" || key == strings.TrimSuffix(prefix, "/") {
+		key = strings.Trim(key, "/")
+		if key == "" || key == cleanPrefix {
 			continue
 		}
+		if isDir {
+			children, err := c.listRecursive(ctx, key, seenDirs, seenFiles, depth+1)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, children...)
+			continue
+		}
+		if seenFiles[key] {
+			continue
+		}
+		seenFiles[key] = true
 		obj := Object{Key: key}
 		for _, ps := range r.Propstats {
 			if ps.Prop.Length != "" {

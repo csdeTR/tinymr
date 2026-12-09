@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/auth"
@@ -37,6 +38,12 @@ type Server struct {
 	envLimiter    *auth.Limiter
 	listenLimiter *auth.Limiter
 	handler       http.Handler
+
+	lifecycleMu     sync.Mutex
+	resetMu         sync.Mutex
+	rootCtx         context.Context
+	serviceCancel   context.CancelFunc
+	servicesStarted bool
 }
 
 func New(cfg config.Config, st *store.Store) *Server {
@@ -64,10 +71,63 @@ func (s *Server) Handler() http.Handler {
 }
 
 func (s *Server) Start(ctx context.Context) error {
-	if err := s.transcode.Start(ctx); err != nil {
+	s.lifecycleMu.Lock()
+	s.rootCtx = ctx
+	serviceCtx, cancel := context.WithCancel(ctx)
+	s.serviceCancel = cancel
+	s.lifecycleMu.Unlock()
+	if err := s.transcode.Start(serviceCtx); err != nil {
+		cancel()
 		return err
 	}
-	return s.engine.Start(ctx)
+	if err := s.engine.Start(serviceCtx); err != nil {
+		cancel()
+		s.transcode.Stop()
+		return err
+	}
+	s.lifecycleMu.Lock()
+	s.servicesStarted = true
+	s.lifecycleMu.Unlock()
+	return nil
+}
+
+func (s *Server) stopServices() bool {
+	s.lifecycleMu.Lock()
+	started := s.servicesStarted
+	s.servicesStarted = false
+	cancel := s.serviceCancel
+	s.serviceCancel = nil
+	s.lifecycleMu.Unlock()
+	s.transcode.Stop()
+	s.engine.Shutdown()
+	if cancel != nil {
+		cancel()
+	}
+	return started
+}
+
+func (s *Server) restartServices(ctx context.Context) error {
+	s.lifecycleMu.Lock()
+	root := s.rootCtx
+	if root == nil {
+		root = ctx
+	}
+	serviceCtx, cancel := context.WithCancel(root)
+	s.serviceCancel = cancel
+	s.lifecycleMu.Unlock()
+	if err := s.transcode.Start(serviceCtx); err != nil {
+		cancel()
+		return err
+	}
+	if err := s.engine.Start(serviceCtx); err != nil {
+		cancel()
+		s.transcode.Stop()
+		return err
+	}
+	s.lifecycleMu.Lock()
+	s.servicesStarted = true
+	s.lifecycleMu.Unlock()
+	return nil
 }
 
 func (s *Server) route(w http.ResponseWriter, r *http.Request) {
@@ -127,6 +187,11 @@ func (s *Server) handleAdmin(w http.ResponseWriter, r *http.Request) {
 		s.handleSession(w, r)
 	case "/api/admin/account":
 		s.handleAccount(w, r)
+	case "/api/admin/factory-reset":
+		if _, _, ok := s.requireAdmin(w, r); !ok {
+			return
+		}
+		s.handleFactoryReset(w, r)
 	case "/api/admin/settings":
 		s.handleSettings(w, r)
 	case "/api/admin/play-password":

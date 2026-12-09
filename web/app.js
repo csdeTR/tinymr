@@ -2962,8 +2962,8 @@
       '<p class="desc">' + tr('settings.m182') + '</p>' +
       '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
       '</div>' +
-      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m146') + '</h3>' +
-      '<div class="set-field"><div class="info"><b>' + tr('settings.m147') + '</b><span>' + tr('settings.m148') + '</span></div><button class="btn btn-sm btn-danger" data-action="reset-demo">' + tr('settings.m149') + '</button></div>' +
+      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m188') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m189') + '</b><span>' + tr('settings.m190') + '</span></div><button class="btn btn-sm btn-danger" data-action="factory-reset-open">' + tr('settings.m188') + '</button></div>' +
       '</div></div>';
   }
 
@@ -3330,6 +3330,8 @@
       case 'listeners-more': openListenersModal(); break;
       case 'admin-save': saveAdminAccount(); break;
       case 'reset-demo': resetDemo(); break;
+      case 'factory-reset-open': openFactoryReset(); break;
+      case 'factory-reset-submit': submitFactoryReset(); break;
       case 'pick-pl-ok': pickPlaylistOk(); break;
     }
   });
@@ -3516,6 +3518,46 @@
     save();
     toast(tr('events.m032'));
     render();
+  }
+
+  function openFactoryReset() {
+    openModal(
+      modalHead(tr('settings.m188'), tr('settings.m191')) +
+      '<div class="modal-body">' +
+      '<p class="hint">' + tr('settings.m192') + '</p>' +
+      '<div class="field"><label for="fr-pass">' + tr('settings.m193') + '</label><input class="input" id="fr-pass" type="password"></div>' +
+      '<div class="field"><label for="fr-confirm">' + tr('settings.m194') + '</label><input class="input" id="fr-confirm" placeholder="RESET"></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m195') + '</b><span>' + tr('settings.m196') + '</span></div><label class="switch"><input type="checkbox" id="fr-local" checked><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m197') + '</b><span>' + tr('settings.m198') + '</span></div><label class="switch"><input type="checkbox" id="fr-remote" checked><span class="track"></span></label></div>' +
+      '<p class="hint">' + tr('settings.m199') + '</p>' +
+      '<p class="hint" id="fr-error" style="color:var(--danger);min-height:16px"></p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-danger" data-action="factory-reset-submit">' + tr('settings.m200') + '</button></div>'
+    );
+  }
+
+  async function submitFactoryReset() {
+    var password = (($('#fr-pass') || {}).value || '');
+    var confirm = (($('#fr-confirm') || {}).value || '').trim();
+    var err = $('#fr-error');
+    if (!password) { if (err) err.textContent = tr('settings.m193'); return; }
+    if (confirm !== 'RESET') { if (err) err.textContent = tr('settings.m201'); return; }
+    try {
+      var res = await api('/api/admin/factory-reset', {
+        method: 'POST',
+        body: {
+          password: password, confirm: confirm,
+          purgeLocalOriginals: !!(($('#fr-local') || {}).checked),
+          purgeRemoteOriginals: !!(($('#fr-remote') || {}).checked)
+        }
+      });
+      try { localStorage.removeItem(STORE_KEY); } catch (e) {}
+      toast(res.warning || tr('settings.m202'));
+      location.hash = '#/admin/setup';
+      setTimeout(function () { location.reload(); }, 500);
+    } catch (e) {
+      if (err) err.textContent = e.message;
+    }
   }
 
   function resetDemo() {

@@ -70,6 +70,10 @@ type Service struct {
 
 	mu      sync.Mutex
 	running map[string]*runState
+
+	lifeMu        sync.Mutex
+	serviceCancel context.CancelFunc
+	serviceDone   chan struct{}
 }
 
 type runState struct {
@@ -94,12 +98,48 @@ func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
 }
 
 func (s *Service) Start(ctx context.Context) error {
-	s.cleanupStaging(ctx)
-	if err := s.recover(ctx); err != nil {
+	s.lifeMu.Lock()
+	if s.serviceCancel != nil {
+		s.lifeMu.Unlock()
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	s.serviceCancel = cancel
+	s.serviceDone = done
+	s.lifeMu.Unlock()
+	s.cleanupStaging(runCtx)
+	if err := s.recover(runCtx); err != nil {
+		cancel()
+		s.lifeMu.Lock()
+		s.serviceCancel = nil
+		s.serviceDone = nil
+		s.lifeMu.Unlock()
 		return err
 	}
-	go s.loop(ctx)
+	go func() {
+		defer close(done)
+		s.loop(runCtx)
+	}()
 	return nil
+}
+
+func (s *Service) Stop() {
+	s.lifeMu.Lock()
+	cancel := s.serviceCancel
+	done := s.serviceDone
+	s.serviceCancel = nil
+	s.serviceDone = nil
+	s.lifeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+		}
+	}
 }
 
 func (s *Service) recover(ctx context.Context) error {
