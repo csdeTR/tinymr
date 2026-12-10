@@ -6,3 +6,4 @@ prototype
 *.db-*
 node_modules
 screenshots
+.build

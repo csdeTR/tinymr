@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -9,10 +10,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/config"
+	"github.com/csdeTR/tinymr/internal/maintenance"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/web"
 )
@@ -26,7 +29,16 @@ func main() {
 
 func run() error {
 	configPath := flag.String("config", defaultConfigPath(), "path to config.json")
+	reset := flag.Bool("reset", false, "reset all data and return to initial setup")
+	resetAccess := flag.Bool("reset-access", false, "reset admin credentials to admin/admin123")
+	flag.Usage = func() {
+		fmt.Fprintf(os.Stderr, "Usage: tinymr [options]\n")
+		flag.PrintDefaults()
+	}
 	flag.Parse()
+	if *reset && *resetAccess {
+		return errors.New("-reset and -reset-access cannot be used together")
+	}
 
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -34,12 +46,30 @@ func run() error {
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: parseLevel(cfg.LogLevel)})))
 
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if *reset || *resetAccess {
+		if err := cfg.EnsureDirs(); err != nil {
+			return err
+		}
+		if err := maintenance.CheckStopped(ctx, cfg); err != nil {
+			return err
+		}
+		st, err := store.Open(ctx, cfg.DBPath())
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		if *reset {
+			return runReset(ctx, cfg, st)
+		}
+		return runResetAccess(ctx, st)
+	}
+
 	if err := cfg.EnsureDirs(); err != nil {
 		return err
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
 
 	st, err := store.Open(ctx, cfg.DBPath())
 	if err != nil {
@@ -78,6 +108,57 @@ func run() error {
 		return fmt.Errorf("shutdown: %w", err)
 	}
 	slog.Info("tinymr stopped")
+	return nil
+}
+
+func readPrompt(reader *bufio.Reader, prompt string) (string, error) {
+	fmt.Print(prompt)
+	line, err := reader.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
+}
+
+func runReset(ctx context.Context, cfg config.Config, st *store.Store) error {
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Println("警告：恢复出厂会删除管理员、会话、设置、存储配置、播放列表、队列与全部音频。")
+	confirm, err := readPrompt(reader, "请输入 RESET 确认：")
+	if err != nil {
+		return err
+	}
+	if confirm != "RESET" {
+		return errors.New("reset cancelled")
+	}
+	remote, err := readPrompt(reader, "是否同时清理远端源文件？[y/N]：")
+	if err != nil {
+		return err
+	}
+	purgeRemote := strings.EqualFold(remote, "y") || strings.EqualFold(remote, "yes")
+	if err := maintenance.Reset(ctx, cfg, st, maintenance.ResetOptions{
+		PurgeLocalOriginals:  true,
+		PurgeRemoteOriginals: purgeRemote,
+	}); err != nil {
+		return err
+	}
+	fmt.Println("已恢复初始状态，请重新启动服务完成初始化。")
+	return nil
+}
+
+func runResetAccess(ctx context.Context, st *store.Store) error {
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Println("该操作会把管理员重置为 admin/admin123，并注销所有管理会话，其他数据保留。")
+	confirm, err := readPrompt(reader, "继续？[y/N]：")
+	if err != nil {
+		return err
+	}
+	if !strings.EqualFold(confirm, "y") && !strings.EqualFold(confirm, "yes") {
+		return errors.New("reset access cancelled")
+	}
+	if err := maintenance.ResetAccess(ctx, st); err != nil {
+		return err
+	}
+	fmt.Println("管理员已重置为 admin/admin123，请登录后立即修改密码。")
 	return nil
 }
 
