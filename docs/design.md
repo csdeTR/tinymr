@@ -37,7 +37,7 @@ tinymr/
     store/       SQLite 打开、迁移、事务
     catalog/     资料库目录与音频元数据
     library/     音频与目录的物理文件联动、批量删除与移动
-    transcode/   ffmpeg 调用、任务状态机与原件管理
+    transcode/   ffmpeg 调用、任务状态机与音频源文件管理
     timeline/    全局播放头与队列，纯逻辑
     settings/    设置结构与校验
     remote/      远端存储接口与 s3、webdav 实现
@@ -64,12 +64,12 @@ CREATE TABLE tracks (
   bitrate       INTEGER NOT NULL,
   sample_rate   INTEGER NOT NULL,
   channels      INTEGER NOT NULL,
-  source_sha256 TEXT,                    -- 原件校验值，保留原件时才有
+  source_sha256 TEXT,                    -- 音频源文件校验值，保存音频源文件时才有
   original_path  TEXT NOT NULL DEFAULT '',
   original_kept INTEGER NOT NULL DEFAULT 0,
   remote_synced INTEGER NOT NULL DEFAULT 0,
   size_bytes         INTEGER NOT NULL DEFAULT 0,  -- HLS 文件总大小
-  original_size_bytes INTEGER NOT NULL DEFAULT 0, -- 原始文件大小
+  original_size_bytes INTEGER NOT NULL DEFAULT 0, -- 音频源文件大小
   original_storage   TEXT NOT NULL DEFAULT 'local',
   original_key       TEXT NOT NULL DEFAULT '',     -- 远端对象键
   original_name      TEXT NOT NULL DEFAULT '',
@@ -94,7 +94,7 @@ CREATE TABLE playlists (
   created_at INTEGER NOT NULL
 );
 
--- 同一音频在一个播放列表内不可重复
+-- 同一音频可重复出现在一个播放列表内，是否跳过重复由请求参数决定
 CREATE TABLE playlist_items (
   id            INTEGER PRIMARY KEY,
   playlist_id   INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
@@ -105,8 +105,7 @@ CREATE TABLE playlist_items (
   alias_album   TEXT,
   show_title    INTEGER NOT NULL DEFAULT 1,
   show_artist   INTEGER NOT NULL DEFAULT 1,
-  show_album    INTEGER NOT NULL DEFAULT 0,
-  UNIQUE (playlist_id, track_id)
+  show_album    INTEGER NOT NULL DEFAULT 0
 );
 
 -- 待播队列，当前曲目不在其中
@@ -149,7 +148,7 @@ CREATE TABLE sessions (
   user_agent TEXT
 );
 
--- 转码任务。dir_id 为空时回退默认目录
+-- 转码任务。dir_id 为空时回退默认目录，目录删除时由外键置空
 CREATE TABLE import_jobs (
   id            TEXT PRIMARY KEY,
   source_path   TEXT NOT NULL,
@@ -158,7 +157,7 @@ CREATE TABLE import_jobs (
   progress      REAL NOT NULL DEFAULT 0,
   size_bytes    INTEGER NOT NULL DEFAULT 0,
   track_id      TEXT,
-  dir_id        INTEGER REFERENCES dirs(id),
+  dir_id        INTEGER REFERENCES dirs(id) ON DELETE SET NULL,
   metadata_json TEXT NOT NULL DEFAULT '',
   cancel_requested INTEGER NOT NULL DEFAULT 0,
   error         TEXT NOT NULL DEFAULT '',
@@ -166,7 +165,7 @@ CREATE TABLE import_jobs (
   updated_at    INTEGER NOT NULL
 );
 
--- 更换原件时的待提交文件，24 小时后清理
+-- 更换音频源文件时的待提交文件，24 小时后清理
 CREATE TABLE originals_staging (
   token         TEXT PRIMARY KEY,
   track_id      TEXT NOT NULL,
@@ -179,7 +178,9 @@ CREATE TABLE originals_staging (
 );
 ```
 
-`settings` 至少包含：默认码率、缓存流时长（60 到 3600，默认 180）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、是否保留原件、保留原件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、界面语言、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）。
+迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。
+
+`settings` 至少包含：默认码率、缓存流时长（60 到 3600，默认 180）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、是否保存音频源文件、音频源文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、界面语言、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）。
 
 底栏设置分为活跃状态与隐藏状态。两种状态各自包含背景不透明度、整体不透明度与显示尺寸；隐藏状态另有下移距离。原型默认活跃状态为 0.72、1、1，隐藏状态为 0.34、0.55、0.88，下移 12px。隐藏状态以底边为基准缩放并下移，不再围绕中心缩放。
 
@@ -199,16 +200,16 @@ data/
         index.m3u8
     A/
     A/2024/                 多层嵌套对应真实目录
-  originals/                保存到本机时的原件
+  originals/                保存到本机时的音频源文件
   assets/                   上传的字体与背景
   tmp/
-    orig/                   更换原件的待提交文件
+    orig/                   更换音频源文件的待提交文件
     trash/                  删除与恢复出厂的待清理文件
   tinymr.db
   config.json               权限 0600
 ```
 
-选择远端存储保存原件时，本机不留副本，对象键为 `originals/<uuid>/original.<ext>`；重新转码时临时下载到 `tmp/`，结束后删除。恢复出厂的本地文件先移入 `.reset-trash-<id>`，数据库清空成功后再删除。
+选择远端存储保存音频源文件时，本机不留副本，对象键为 `originals/<uuid>/original.<ext>`；重新转码时临时下载到 `tmp/`，结束后删除。恢复出厂的本地文件先移入 `.reset-trash-<id>`，数据库清空成功后再删除。
 
 以数据库为准，禁止手工改动文件系统。启动时与资料库页打开时各执行一次核对，磁盘多出或数据库缺失的条目仅报告，不自动删除。
 
@@ -225,13 +226,14 @@ pending -> probing -> transcoding -> ready
   paused <- failed       paused
 ```
 
-1. 文件出现在 `incoming/`，管理页点击「开始转码」后选择目标目录，再扫描整个收件目录；任务记录目标目录，目录被删除时任务失败。
+1. 文件出现在 `incoming/`，管理页点击「开始转码」后选择目标目录，再扫描整个收件目录。任务记录目标目录；目录被删除时，活跃任务置为失败并写入提示，已完成任务仅清空目标目录引用。
 2. 生成 uuid，ffprobe 取标题、艺人、专辑、时长、采样率、声道。请求 `format_tags` 与 `stream_tags`，标签名不区分大小写，兼容 FLAC、Ogg Vorbis 与 MP3。
-3. 保留原件开启时计算 SHA-256，按设置存入 `originals/<uuid>/` 或上传到远端存储；远端上传失败时任务失败，不写入音频记录。
+3. 保存音频源文件开启时计算 SHA-256，按设置存入 `originals/<uuid>/` 或上传到远端存储；远端上传失败时任务失败，不写入音频记录。
 4. ffmpeg 转 128k AAC（码率可配）并切 fMP4 分片到 `library/<目录>/<uuid>/`。
-5. 写数据库，状态置 `ready`，删除收件目录中的原文件；记录 HLS 总大小与原件大小。
+5. 写数据库，状态置 `ready`，删除收件目录中的源文件；记录 HLS 总大小与音频源文件大小。
 6. 失败时记录原因，文件名添加 `.failed` 后缀并保留在收件目录，其余文件继续处理。管理页列出失败项，可重试。
 7. 暂停支持等待当前文件完成与立即中断两种模式；立即中断会终止 ffmpeg、清理临时目录并把任务置 `paused`，恢复后从头转码。删除任务时已完成项只删记录，未完成项可选回收到收件目录或连同源文件删除。
+8. 收件目录可多选删除磁盘文件。删除拒绝绝对路径、`..`、符号链接、非音频文件以及仍被任务引用的文件；扫描与删除共用互斥锁，避免并发插入任务。
 
 中途崩溃可恢复：`transcoding` 状态的记录在启动时重扫，目录不完整则删除重来；`paused` 状态保持不变。
 
@@ -241,9 +243,9 @@ pending -> probing -> transcoding -> ready
 
 ### 5.3 重转
 
-管理页支持单曲与按目录批量重转，任务串行执行并显示进度。修改默认码率仅影响新导入。重转依赖原件，原件未保留时按钮置灰并提示原因。原件在本机时直接读取，在远端时临时下载。重转前读取原件元数据，与当前曲目不同时并排展示两套值，可一键采用或手工修改，最终值写入任务并按值转码。
+管理页支持单曲与按目录批量重转，任务串行执行并显示进度。修改默认码率仅影响新导入。重转依赖音频源文件，未保存时按钮置灰并提示原因。音频源文件在本机时直接读取，在远端时临时下载。重转前读取音频源文件元数据，与当前曲目不同时并排展示两套值，可一键采用或手工修改，最终值写入任务并按值转码。
 
-每个曲目的原件信息包括校验值、大小、存放存储与对象键。资料库「更多」可查看这些字段，也可补充、更换或移除原件。更换先写入 `tmp/orig/` 并计算新校验值，与当前值不同时要求二次确认；提交失败时保留原状。移除原件先删远端再删本机，远端失败时中止。删除音频与删除目录时原件随音频一起删除。
+每个曲目的音频源文件信息包括校验值、大小、存放存储与对象键。资料库「更多」可查看这些字段，也可补充、更换或移除音频源文件。更换先写入 `tmp/orig/` 并计算新校验值，与当前值不同时要求二次确认；提交失败时保留原状。移除音频源文件先删远端再删本机，远端失败时中止。删除音频与删除目录时音频源文件随音频一起删除。
 
 ## 6 播放时间线
 
@@ -291,7 +293,7 @@ pending -> probing -> transcoding -> ready
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| POST | /api/admin/setup | 首次设置管理员、存储与原件保存方式，一次事务写入 |
+| POST | /api/admin/setup | 首次设置管理员、存储与音频源文件保存方式，一次事务写入 |
 | GET | /api/setup/env | 初始化阶段检测 ffmpeg 与 ffprobe，可传绝对路径 |
 | POST | /api/setup/storage/test | 初始化阶段测试远端存储连接，限流 |
 | POST | /api/admin/login | 登录，下发会话 cookie |
@@ -302,13 +304,14 @@ pending -> probing -> transcoding -> ready
 | GET | /api/admin/tracks | 分页、按目录、搜索 |
 | PATCH/DELETE | /api/admin/tracks/{id} | 改标题、删除（有引用时返回引用清单） |
 | POST | /api/admin/tracks/batch-delete | 批量删除，未确认引用时返回 409 与引用清单 |
-| GET/DELETE | /api/admin/tracks/{id}/original | 原件信息与移除 |
-| POST | /api/admin/tracks/{id}/original/prepare | 上传待替换原件到 staging |
-| POST | /api/admin/tracks/{id}/original/commit | 提交 staging 原件 |
-| GET | /api/admin/tracks/{id}/original/metadata | 读取原件标题、艺人与专辑 |
+| GET/DELETE | /api/admin/tracks/{id}/original | 音频源文件信息与移除 |
+| POST | /api/admin/tracks/{id}/original/prepare | 上传待替换音频源文件到 staging |
+| POST | /api/admin/tracks/{id}/original/commit | 提交 staging 音频源文件 |
+| GET | /api/admin/tracks/{id}/original/metadata | 读取音频源文件标题、艺人与专辑 |
 | POST | /api/admin/import/scan | 选择目标目录并扫描收件目录转码 |
 | GET | /api/admin/import/status | 任务进度与失败项 |
 | GET | /api/admin/import/incoming | 收件目录中尚未生成任务的音频文件 |
+| POST | /api/admin/import/incoming/delete | 多选删除收件目录文件，活跃任务返回 409 |
 | POST | /api/admin/import/pause | 批量暂停，可选立即中断当前 ffmpeg |
 | POST | /api/admin/import/resume | 批量恢复暂停任务 |
 | POST | /api/admin/import/delete | 批量删除任务，mode=recycle/discard |
@@ -317,18 +320,18 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/dirs/{id}/retranscode | 目录批量重转 |
 | POST | /api/admin/upload | 浏览器上传到收件目录 |
 | GET/POST | /api/admin/storages | 存储列表与新增，密钥字段返回时脱敏 |
-| PATCH/DELETE | /api/admin/storages/{id} | 编辑或删除存储，id 不可改；被原件引用时拒绝删除 |
+| PATCH/DELETE | /api/admin/storages/{id} | 编辑或删除存储，id 不可改；被音频源文件引用时拒绝删除 |
 | POST | /api/admin/storages/{id}/test | 测试远端连通性 |
-| POST | /api/admin/storages/{id}/sync | 同步保留原件到远端 |
-| GET | /api/admin/storages/{id}/list | 列出远端原件 |
+| POST | /api/admin/storages/{id}/sync | 同步保存的音频源文件到远端 |
+| GET | /api/admin/storages/{id}/list | 列出远端音频源文件 |
 | POST | /api/admin/assets/{kind} | 上传字体或背景，kind 为 font、bg-dark、bg-light |
 | GET | /media/{kind}/{name} | 同源分发上传素材 |
 | GET/POST | /api/admin/playlists | 列表与新建 |
 | PATCH/DELETE | /api/admin/playlists/{id} | 重命名、删除 |
-| GET/POST | /api/admin/playlists/{id}/items | 条目与追加（支持按目录批量） |
+| GET/POST | /api/admin/playlists/{id}/items | 条目与追加，追加支持 skipDuplicates |
 | PATCH/DELETE | /api/admin/playlists/{id}/items/{itemId} | 改别名、移除、排序 |
 | POST | /api/admin/playlists/{id}/items/remove | 批量移除条目 |
-| POST | /api/admin/playlists/{id}/items/copy | 批量复制或移动到另一播放列表 |
+| POST | /api/admin/playlists/{id}/items/copy | 批量复制或移动到另一播放列表，支持 skipDuplicates |
 | GET | /api/admin/queue | 当前队列与播放头 |
 | POST | /api/admin/queue/append | 追加音频或播放列表 |
 | POST | /api/admin/queue/shuffle | 打乱剩余队列 |
@@ -354,6 +357,10 @@ pending -> probing -> transcoding -> ready
 | GET | /api/stream/{mode}.m3u8 | 实时流或缓存流播放列表 |
 | GET | /api/segment/{trackId}/{name} | 分片文件 |
 
+播放列表追加与复制移动接口接受 `skipDuplicates`，缺省为真。开启时目标列表已有的曲目跳过；关闭时按请求真实插入重复行。例如目标已有 bcde，从来源移入 adef，开启跳过得到 bcdeaf 六首，关闭得到 bcdeadef 八首。移动在两种情况下都会删除来源条目并重排。
+
+删除目录的接口在事务内把活跃任务置为失败并写入提示，再把子树内所有任务的 `dir_id` 置空。迁移中的 `ON DELETE SET NULL` 作为第二道防线，避免外键错误中断目录删除。
+
 ## 8 前端
 
 两个页面，同一套静态资源，无前端构建步骤。生产前端位于 `web/` 并由 `go:embed` 打包进二进制；纯静态交互原型保留在 `prototype/` 供视觉对照。前端 CSS 不使用任何渐变色。
@@ -372,21 +379,21 @@ pending -> probing -> transcoding -> ready
 
 ### 8.2 管理页
 
-- 首次访问为五步初始化：语言选择、环境检测、品牌与管理员、远端存储、原件保存。第 3 步只暂存表单，最后一步一次提交；存储步骤可添加多个远端并单个测试连接，也可返回上一步保留已填内容。顶部只显示「初始化」，不显示品牌。环境检测展示 ffmpeg 与 ffprobe 版本并允许指定绝对路径重测，最低 7.0。
+- 首次访问为五步初始化：语言选择、环境检测、品牌与管理员、远端存储、音频源文件保存。第 3 步只暂存表单，最后一步一次提交；存储步骤可添加多个远端并单个测试连接，也可返回上一步保留已填内容。顶部只显示「初始化」，不显示品牌。环境检测展示 ffmpeg 与 ffprobe 版本并允许指定绝对路径重测，最低 7.0。
 - 未完成初始化时，访问首页或播放页会跳转至 `#/admin/setup`；初始化完成后访问设置路由会回到队列页。
-- 左侧可调宽侧栏，顺序为队列、播放列表、资料库、导入、设置，队列为默认页。
+- 左侧可调宽侧栏，顺序为队列、播放列表、资料库、导入、设置，队列为默认页。资料库的目录面板与播放列表的列表面板在 981px 以上可隐藏，状态按页面写入 localStorage；窄屏保持原有堆叠或抽屉布局。
 - 窄屏时侧栏变为覆盖式抽屉，点击导航后自动关闭。正文不再被管理页背景遮罩覆盖。
 - 队列：当前曲目单独显示，不列入待播列表。队列页提供播放与暂停，暂停时保留曲目内进度。停止播放需二次确认，停止后当前曲目立即回到待播队列末尾。待播列表支持拖拽、上下移动与移除。
 - 缓存流可用方式在设置页选择。延迟可用显示准备倒计时，立即可用开始播放时前移播放头并立即启用缓存流。缓存流可用时，队列页显示当前加缓存时长后的预取边界。
-- 播放列表行左侧显示 1 至 n 的序号，整行仍可拖动。每条音频的「更多」单独控制标题、作曲家、专辑的显示与三个别名。追加至队列时复制别名。行首复选框支持多选，多选后拖动任一项会整组移动，拖拽结束按新顺序提交；批量条提供移到另一播放列表、复制到另一播放列表与从当前列表移除。
-- 资料库：多层目录，页头提供刷新。目录与音频均支持多选，批量条固定在视口底部，提供加入播放列表、加入队列与移除音频。「更多」可修改标题、作曲家、专辑并直接写入数据库，也可查看与管理原件。目录行右侧「更多」提供重命名、移动父目录、新建子目录与删除；删除显示目录数与音频数，可删除全部音频或把音频移入目标目录，目标可当场新建。点击目录行任意位置选中目录，左侧箭头仅负责展开或收起。
-- 删除音频时弹窗显示当前播放、待播队列与播放列表中的引用，可就地移除。批量删除前检查引用，确认后先清理远端原件，再以可回滚顺序删除文件与数据库记录；当前播放曲目被删时清空播放头并重载时间线。
-- 导入页将收件目录原始文件与转码任务分开展示，文件列表提供刷新按钮。点击「开始转码」先选择目标目录，可当场新建，然后扫描收件目录。网页上传逐个文件显示进度；文件数超过 100 个或总体积超过 325 MiB 时提示改用 FTP 或 SFTP，仍可通过网页继续上传。任务支持复选框与全选，批量暂停会按是否有运行中任务选择等待完成或立即中断，另可恢复、清除已完成与批量删除。
-- 原件与重转：资料库「更多」显示时长、HLS 总大小、原始大小、SHA-256 与存放存储，提供补充、更换与移除原件。更换时新校验值不同会二次确认；重新转码读取原件元数据，与当前值不同时并排展示两套值，可选用或手工修改。
+- 播放列表行左侧显示 1 至 n 的序号，整行仍可拖动。每条音频的「更多」单独控制标题、作曲家、专辑的显示与三个别名。追加至队列时复制别名。批量选择开启后，点击行选择单项，Shift 点击选中可见区间，选中多项后可整组拖拽排序；批量条固定在视口底部，提供移到另一播放列表、复制到另一播放列表与从当前列表移除。目标弹窗可当场新建列表，并提供跳过目标已有音频的开关；关闭后允许真实重复条目。
+- 资料库：多层目录，页头提供刷新。音频支持批量选择，行与表头不再显示复选框，改用页头「批量选择」按钮进入或退出；批量条固定在视口底部，提供全选、反选、清除、加入播放列表、加入队列与移除音频。「更多」可修改标题、作曲家、专辑并直接写入数据库，也可查看与管理音频源文件。目录行右侧「更多」提供重命名、移动父目录、新建子目录与删除；删除显示目录数与音频数，可删除全部音频或把音频移入目标目录，目标可当场新建。点击目录行任意位置选中目录，左侧箭头仅负责展开或收起。
+- 删除音频时弹窗显示当前播放、待播队列与播放列表中的引用，可就地移除。批量删除前检查引用，确认后先清理远端音频源文件，再以可回滚顺序删除文件与数据库记录；当前播放曲目被删时清空播放头并重载时间线。
+- 导入页分为收件目录与转码任务两个标签页，切换时淡入上移，轮询重绘不重复播放动画。收件目录列出磁盘文件，可刷新与多选永久删除；转码任务列出进度与失败项。点击「开始转码」先选择目标目录，可当场新建，然后扫描收件目录。网页上传逐个文件显示进度；文件数超过 100 个或总体积超过 325 MiB 时提示改用 FTP 或 SFTP，仍可通过网页继续上传。任务批量条固定在底部，支持暂停、恢复、清除已完成与批量删除，暂停按是否有运行中任务选择等待完成或立即中断。
+- 音频源文件与重转：资料库「更多」显示时长、HLS 总大小、音频源文件大小、SHA-256 与存放存储，提供补充、更换与移除音频源文件。更换时新校验值不同会二次确认；重新转码读取音频源文件元数据，与当前值不同时并排展示两套值，可选用或手工修改。
 - 队列、播放列表、资料库与导入四类列表使用紧凑行距，桌面行高约 49px，手机行高约 53px。
-- 账号页的当前在线按在线时长从长到短排列，显示序号、设备、IP、流模式与进入时间。最多显示 5 条，超过 5 条提供「查看更多」，弹窗展示全部。账号页另提供恢复初始状态，需当前密码与 RESET 文本，可选清理本机与远端原件，成功后清空 cookie 并回到初始化。
+- 账号页的当前在线按在线时长从长到短排列，显示序号、设备、IP、流模式与进入时间。最多显示 5 条，超过 5 条提供「查看更多」，弹窗展示全部。账号页另提供恢复初始状态，需当前密码与 RESET 文本，可选清理本机与远端音频源文件，成功后清空 cookie 并回到初始化。
 - 管理入口关闭后，播放页底栏不再显示管理图标，仅可通过网址后添加 `/admin` 进入。正式服务应在该路径返回前端入口或重定向至带路由 hash 的地址。
-- 设置页分为外观、播放、转码、存储、账号、关于六个子标签。外观页包含品牌、页面信息、语言、深浅模式、两套主题色、四个背景槽位、字体、底栏双态参数、管理入口、指针移动唤醒阈值与动画；播放页包含四种显示顺序、缓存时长与方式、密码、自动打乱；存储页包含存储列表与原件存放位置；关于页显示仓库地址与技术栈，技术栈不列界面字体。
+- 设置页分为外观、播放、转码、存储、账号、关于六个子标签，切换时淡入上移。外观页先显示双语「语言 / Language」区块，再依次为品牌、页面信息、深浅模式、两套主题色、四个背景槽位、字体、底栏双态参数、管理入口、指针移动唤醒阈值与动画；播放页包含四种显示顺序、缓存时长与方式、密码、自动打乱；存储页包含存储列表与音频源文件存放位置；关于页显示仓库地址与技术栈，技术栈不列界面字体。即时缓存模式下，队列与收听设置只显示「缓存流立即可用」。
 
 ### 8.3 外观与字体
 
@@ -428,9 +435,9 @@ type Remote interface {
 - WebDAV 使用标准库实现 PUT、GET、PROPFIND、DELETE；列目录按深度逐层递归，最多 32 层，兼容对象存储式与文件系统式服务。
 - 存储改为列表配置，始终包含不可删除的本机存储。每项包含 id、显示名称、类型与连接配置。
 - id 仅可使用小写英文字母与下划线，创建后不可修改；名称可留空，界面显示时回退至 id。
-- 每个曲目的原件记录存放存储与对象键，可分别位于本机或任一无状态存储。删除仍被原件引用的存储会被拒绝，需要先移除原件或迁移。
+- 每个曲目的音频源文件记录存放存储与对象键，可分别位于本机或任一无状态存储。删除仍被音频源文件引用的存储会被拒绝，需要先移除音频源文件或迁移。
 - 密钥存于 SQLite。数据库备份将包含明文密钥，文档需注明。
-- 原件同步按曲目进行。远端列表通过 `GET /api/admin/storages/{id}/list` 读取，恢复出厂时可递归清理 `originals/` 前缀。
+- 音频源文件同步按曲目进行。远端列表通过 `GET /api/admin/storages/{id}/list` 读取，恢复出厂时可递归清理 `originals/` 前缀。
 
 ## 11 构建与部署
 
@@ -441,6 +448,12 @@ Go 版本固定为 1.27.4。若系统未安装，可在 `go.mod` 写入 `toolcha
 ```
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 ```
+
+- 根目录 `start.sh` 读取同目录 `config.conf`。解析器只接受 `GO_BIN`、`LISTEN_ADDR`、`LISTEN_PORT`、`CONFIG_JSON` 四类键，不执行文件内容；端口默认 6044，IPv6 地址自动加方括号。
+- 启动前请求 `/api/health`。同一地址已有本服务时提示后退出 0；端口被其它程序占用时错误退出。每次构建先写临时文件，再替换 `.build/tinymr`，失败时保留旧二进制。构建成功后导出 `TINYMR_LISTEN` 并 `exec` 新二进制。
+- `--reset` 与 `--reset-access` 在服务运行或端口被占用时拒绝执行。服务停止后由二进制读取配置、调用 `maintenance.CheckStopped`、打开数据库并完成交互确认，不自动重启。
+- `internal/maintenance` 提供恢复出厂、重置管理员与停止状态检测。网页恢复出厂与 CLI 共用同一套实现；CLI 的 reset-access 写入 `admin/admin123` 的 Argon2id 哈希并删除全部管理会话，其他数据保留。
+- `.build/` 加入 `.gitignore` 与 `.dockerignore`，`config.conf` 进入版本管理且不含密钥。
 
 - 依赖锁定：`go.mod` 记录上表全部版本，`go.sum` 一并提交，构建可复现。
 - Linux（Debian、Alpine）、Windows、macOS 交叉编译同一份代码。
@@ -495,7 +508,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 
 ## 14 恢复出厂
 
-账号页的恢复初始状态等价于回到首次初始化，会删除管理员、会话、设置、存储配置与全部内容。请求需当前密码与 `RESET` 文本，可选是否清理本机原件与远端原件。
+账号页的恢复初始状态等价于回到首次初始化，会删除管理员、会话、设置、存储配置与全部内容。请求需当前密码与 `RESET` 文本，可选是否清理本机与远端音频源文件。
 
 执行顺序固定，任一前置步骤失败都不改动数据库：
 
@@ -507,4 +520,6 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 6. 删除待清理目录并重建空数据目录，按原状态重启服务。
 7. 清除管理 cookie，前端清除本地缓存并进入初始化。
 
-未选择清理远端时，存储配置仍会被删除，远端原件将成为孤儿，界面会明确警告。远端删除失败时不做本地清理，避免数据库与远端状态分叉。
+未选择清理远端时，存储配置仍会被删除，远端音频源文件将成为孤儿，界面会明确警告。远端删除失败时不做本地清理，避免数据库与远端状态分叉。
+
+服务停止后也可执行 `./start.sh --reset`，走同一套清理实现，本机音频源文件默认清理，远端清理交互选择。`./start.sh --reset-access` 只重置管理员凭据并删除会话，不修改其他数据。
