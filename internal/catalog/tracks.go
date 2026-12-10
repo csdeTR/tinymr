@@ -276,7 +276,7 @@ func (c *Catalog) Refs(ctx context.Context, id string) (TrackRefs, error) {
 	}
 
 	rows, err = c.store.DB.QueryContext(ctx, `SELECT p.name FROM playlist_items i JOIN playlists p ON p.id = i.playlist_id
-		WHERE i.track_id = ? ORDER BY p.name COLLATE NOCASE`, id)
+		WHERE i.track_id = ? GROUP BY p.id ORDER BY p.name COLLATE NOCASE`, id)
 	if err != nil {
 		return TrackRefs{}, err
 	}

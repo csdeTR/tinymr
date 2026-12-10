@@ -245,6 +245,9 @@ func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs
 			return false, err
 		}
 	}
+	if err := clearImportJobDirRefs(ctx, tx, dirIDs); err != nil {
+		return false, err
+	}
 	for _, dirID := range dirIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM dirs WHERE id = ?`, dirID); err != nil {
 			return false, err
@@ -254,6 +257,34 @@ func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs
 		return false, err
 	}
 	return playheadCleared, nil
+}
+
+func clearImportJobDirRefs(ctx context.Context, tx *sql.Tx, dirIDs []int64) error {
+	if len(dirIDs) == 0 {
+		return nil
+	}
+	args := make([]any, 0, len(dirIDs)+1)
+	args = append(args, time.Now().UnixMilli())
+	for _, id := range dirIDs {
+		args = append(args, id)
+	}
+	where := `dir_id IN (` + placeholders(len(dirIDs)) + `)`
+	if _, err := tx.ExecContext(ctx, `UPDATE import_jobs SET status = 'failed', error = '目标目录已删除', updated_at = ?
+		WHERE `+where+` AND status IN ('pending', 'paused', 'probing', 'transcoding')`, args...); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE import_jobs SET dir_id = NULL WHERE `+where, intArgs(dirIDs)...); err != nil {
+		return err
+	}
+	return nil
+}
+
+func intArgs(values []int64) []any {
+	args := make([]any, len(values))
+	for i, value := range values {
+		args[i] = value
+	}
+	return args
 }
 
 func playlistIDs(ctx context.Context, tx *sql.Tx, trackIDs []string) ([]int64, error) {
@@ -534,6 +565,10 @@ func (m *Manager) mergeInto(ctx context.Context, tracks []catalog.Track, target 
 			rollback()
 			return 0, false, err
 		}
+	}
+	if err := clearImportJobDirRefs(ctx, tx, dirIDs); err != nil {
+		rollback()
+		return 0, false, err
 	}
 	for _, dirID := range dirIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM dirs WHERE id = ?`, dirID); err != nil {

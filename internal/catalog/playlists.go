@@ -139,7 +139,7 @@ func (c *Catalog) PlaylistItems(ctx context.Context, playlistID int64) ([]Playli
 	return items, rows.Err()
 }
 
-func (c *Catalog) AddPlaylistItems(ctx context.Context, playlistID int64, trackIDs []string) (int, int, error) {
+func (c *Catalog) AddPlaylistItems(ctx context.Context, playlistID int64, trackIDs []string, skipDuplicates bool) (int, int, error) {
 	tx, err := c.store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, 0, err
@@ -157,6 +157,26 @@ func (c *Catalog) AddPlaylistItems(ctx context.Context, playlistID int64, trackI
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?`, playlistID).Scan(&next); err != nil {
 		return 0, 0, err
 	}
+	existing := make(map[string]bool)
+	if skipDuplicates {
+		rows, err := tx.QueryContext(ctx, `SELECT track_id FROM playlist_items WHERE playlist_id = ?`, playlistID)
+		if err != nil {
+			return 0, 0, err
+		}
+		for rows.Next() {
+			var trackID string
+			if err := rows.Scan(&trackID); err != nil {
+				rows.Close()
+				return 0, 0, err
+			}
+			existing[trackID] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		rows.Close()
+	}
 
 	added, skipped := 0, 0
 	for _, trackID := range trackIDs {
@@ -167,16 +187,15 @@ func (c *Catalog) AddPlaylistItems(ctx context.Context, playlistID int64, trackI
 		if trackExists == 0 {
 			return 0, 0, ErrNotFound
 		}
-		res, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO playlist_items (playlist_id, track_id, position) VALUES (?, ?, ?)`,
-			playlistID, trackID, next)
-		if err != nil {
-			return 0, 0, err
-		}
-		affected, _ := res.RowsAffected()
-		if affected == 0 {
+		if skipDuplicates && existing[trackID] {
 			skipped++
 			continue
 		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (?, ?, ?)`,
+			playlistID, trackID, next); err != nil {
+			return 0, 0, err
+		}
+		existing[trackID] = true
 		added++
 		next++
 	}
@@ -245,7 +264,7 @@ func (c *Catalog) RemovePlaylistItems(ctx context.Context, playlistID int64, ite
 	return removed, nil
 }
 
-func (c *Catalog) CopyPlaylistItems(ctx context.Context, sourceID, targetID int64, itemIDs []int64, move bool) (int, int, int, error) {
+func (c *Catalog) CopyPlaylistItems(ctx context.Context, sourceID, targetID int64, itemIDs []int64, move, skipDuplicates bool) (int, int, int, error) {
 	if sourceID == targetID {
 		return 0, 0, 0, errors.New("target playlist must be different")
 	}
@@ -273,16 +292,33 @@ func (c *Catalog) CopyPlaylistItems(ctx context.Context, sourceID, targetID int6
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(position), -1) + 1 FROM playlist_items WHERE playlist_id = ?`, targetID).Scan(&next); err != nil {
 		return 0, 0, 0, err
 	}
+	existing := make(map[string]bool)
+	if skipDuplicates {
+		rows, err := tx.QueryContext(ctx, `SELECT track_id FROM playlist_items WHERE playlist_id = ?`, targetID)
+		if err != nil {
+			return 0, 0, 0, err
+		}
+		for rows.Next() {
+			var trackID string
+			if err := rows.Scan(&trackID); err != nil {
+				rows.Close()
+				return 0, 0, 0, err
+			}
+			existing[trackID] = true
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return 0, 0, 0, err
+		}
+		rows.Close()
+	}
+
 	added, skipped, removed := 0, 0, 0
 	for _, item := range items {
 		if !selected[item.ID] {
 			continue
 		}
-		var targetExists int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM playlist_items WHERE playlist_id = ? AND track_id = ?`, targetID, item.TrackID).Scan(&targetExists); err != nil {
-			return 0, 0, 0, err
-		}
-		if targetExists > 0 {
+		if skipDuplicates && existing[item.TrackID] {
 			skipped++
 		} else {
 			if _, err := tx.ExecContext(ctx, `INSERT INTO playlist_items
@@ -292,6 +328,7 @@ func (c *Catalog) CopyPlaylistItems(ctx context.Context, sourceID, targetID int6
 				boolInt(item.ShowTitle), boolInt(item.ShowArtist), boolInt(item.ShowAlbum)); err != nil {
 				return 0, 0, 0, err
 			}
+			existing[item.TrackID] = true
 			next++
 			added++
 		}

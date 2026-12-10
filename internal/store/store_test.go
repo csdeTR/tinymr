@@ -2,8 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"testing"
+
+	"github.com/csdeTR/tinymr/migrations"
 )
 
 func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
@@ -34,8 +37,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 2 {
-		t.Fatalf("applied migrations = %d, want 2", migrations)
+	if migrations != 4 {
+		t.Fatalf("applied migrations = %d, want 4", migrations)
 	}
 	var dirColumn int
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name = 'dir_id'`).Scan(&dirColumn); err != nil {
@@ -43,5 +46,93 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	if dirColumn != 1 {
 		t.Fatal("import_jobs.dir_id missing after migration")
+	}
+}
+
+func TestMigratePlaylistDuplicatesAndImportJobDir(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "old.db")
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, name := range []string{"0001_init.sql", "0002_library_originals_jobs.sql"} {
+		body, err := migrations.FS.ReadFile(name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.ExecContext(ctx, string(body)); err != nil {
+			t.Fatalf("apply %s: %v", name, err)
+		}
+	}
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (1, 0), (2, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO dirs (id, name) VALUES (1, 'default'), (2, 'jobdir')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO tracks
+		(id, dir_id, title, duration_ms, bitrate, sample_rate, channels, segments_json, segment_count, library_path, created_at, updated_at)
+		VALUES ('t', 1, 't', 4000, 128, 48000, 2, '[]', 0, 'default/t', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO playlists (id, name, created_at) VALUES (1, 'p', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (1, 't', 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, dir_id, created_at, updated_at)
+		VALUES ('j', '/tmp/incoming/t.mp3', 't.mp3', 'ready', 2, 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Migrate(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO playlist_items (playlist_id, track_id, position) VALUES (1, 't', 1)`); err != nil {
+		t.Fatalf("duplicate playlist item rejected: %v", err)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM playlist_items WHERE playlist_id = 1 AND track_id = 't'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 2 {
+		t.Fatalf("playlist items = %d, want 2", count)
+	}
+	var onDelete string
+	rows, err := db.QueryContext(ctx, `PRAGMA foreign_key_list('import_jobs')`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var id, seq int
+		var table, from, to, onUpdate, onDeleteValue, match string
+		if err := rows.Scan(&id, &seq, &table, &from, &to, &onUpdate, &onDeleteValue, &match); err != nil {
+			rows.Close()
+			t.Fatal(err)
+		}
+		if from == "dir_id" {
+			onDelete = onDeleteValue
+		}
+	}
+	rows.Close()
+	if onDelete != "SET NULL" {
+		t.Fatalf("import_jobs.dir_id ON DELETE = %q, want SET NULL", onDelete)
+	}
+	if _, err := db.ExecContext(ctx, `DELETE FROM dirs WHERE id = 2`); err != nil {
+		t.Fatalf("delete directory with import job: %v", err)
+	}
+	var dirID sql.NullInt64
+	if err := db.QueryRowContext(ctx, `SELECT dir_id FROM import_jobs WHERE id = 'j'`).Scan(&dirID); err != nil {
+		t.Fatal(err)
+	}
+	if dirID.Valid {
+		t.Fatalf("import job dir_id = %d, want NULL", dirID.Int64)
 	}
 }

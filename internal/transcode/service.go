@@ -29,6 +29,8 @@ var (
 	ErrOriginalUnavailable = errors.New("original file is not available")
 	ErrTrackPlaying        = errors.New("track is currently playing")
 	ErrAlreadyTranscoding  = errors.New("track is already being transcoded")
+	ErrIncomingUnsafePath  = errors.New("incoming path is not allowed")
+	ErrIncomingInUse       = errors.New("incoming file is in use")
 )
 
 const (
@@ -68,8 +70,9 @@ type Service struct {
 	catalog *catalog.Catalog
 	notify  chan struct{}
 
-	mu      sync.Mutex
-	running map[string]*runState
+	mu         sync.Mutex
+	running    map[string]*runState
+	incomingMu sync.Mutex
 
 	lifeMu        sync.Mutex
 	serviceCancel context.CancelFunc
@@ -219,6 +222,8 @@ func (s *Service) cancelRunning(id string) {
 }
 
 func (s *Service) Scan(ctx context.Context, dirID *int64) (int, error) {
+	s.incomingMu.Lock()
+	defer s.incomingMu.Unlock()
 	if dirID != nil {
 		if _, err := s.catalog.Dir(ctx, *dirID); err != nil {
 			return 0, err
@@ -336,6 +341,108 @@ func (s *Service) IncomingFiles(ctx context.Context) ([]IncomingFile, error) {
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 	return files, nil
+}
+
+func (s *Service) DeleteIncomingFiles(ctx context.Context, relPaths []string) (int, int, error) {
+	s.incomingMu.Lock()
+	defer s.incomingMu.Unlock()
+
+	root := filepath.Join(s.cfg.DataDir, "incoming")
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return 0, 0, err
+	}
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT source_path FROM import_jobs
+		WHERE status IN (?, ?, ?, ?, ?)`, StatusPending, StatusPaused, StatusProbing, StatusTranscoding, StatusFailed)
+	if err != nil {
+		return 0, 0, err
+	}
+	busy := make(map[string]bool)
+	for rows.Next() {
+		var source string
+		if err := rows.Scan(&source); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		if abs, err := filepath.Abs(source); err == nil {
+			busy[filepath.Clean(abs)] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, err
+	}
+	rows.Close()
+
+	seen := make(map[string]bool)
+	var targets []string
+	missing := 0
+	for _, rel := range relPaths {
+		rel = strings.TrimSpace(rel)
+		if rel == "" || filepath.IsAbs(rel) || strings.ContainsRune(rel, 0) || strings.Contains(rel, "\\") {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		clean := filepath.Clean(filepath.FromSlash(rel))
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(filepath.Separator)) {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		target := filepath.Join(root, clean)
+		abs, err := filepath.Abs(target)
+		if err != nil {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		relToRoot, err := filepath.Rel(rootAbs, abs)
+		if err != nil || relToRoot == ".." || strings.HasPrefix(relToRoot, ".."+string(filepath.Separator)) {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		if busy[filepath.Clean(abs)] {
+			return 0, 0, ErrIncomingInUse
+		}
+		info, err := os.Lstat(target)
+		if errors.Is(err, os.ErrNotExist) {
+			missing++
+			continue
+		}
+		if err != nil {
+			return 0, 0, err
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !IsAudioFile(info.Name()) {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		real, err := filepath.EvalSymlinks(target)
+		if err != nil {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		realAbs, err := filepath.Abs(real)
+		if err != nil {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		relReal, err := filepath.Rel(rootAbs, realAbs)
+		if err != nil || relReal == ".." || strings.HasPrefix(relReal, ".."+string(filepath.Separator)) {
+			return 0, 0, ErrIncomingUnsafePath
+		}
+		if busy[filepath.Clean(realAbs)] {
+			return 0, 0, ErrIncomingInUse
+		}
+		if seen[abs] {
+			continue
+		}
+		seen[abs] = true
+		targets = append(targets, target)
+	}
+
+	removed := 0
+	for _, target := range targets {
+		if err := os.Remove(target); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				missing++
+				continue
+			}
+			return removed, missing, err
+		}
+		removed++
+	}
+	return removed, missing, nil
 }
 
 func (s *Service) Jobs(ctx context.Context) ([]Job, error) {

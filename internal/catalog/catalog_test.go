@@ -97,6 +97,55 @@ func TestDirsAndTracks(t *testing.T) {
 	}
 }
 
+func TestPlaylistDuplicateItemsWhenSkipDisabled(t *testing.T) {
+	ctx := context.Background()
+	cat, _ := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	for _, id := range []string{"a", "b"} {
+		track := catalog.Track{
+			ID: id, DirID: dir.ID, Title: id, DurationMS: 4000, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: 1,
+			Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 4000}},
+			LibraryPath: "default/" + id, CreatedAt: now, UpdatedAt: now,
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	source, err := cat.CreatePlaylist(ctx, "Source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := cat.CreatePlaylist(ctx, "Target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added, skipped, err := cat.AddPlaylistItems(ctx, target.ID, []string{"a", "b"}, true); err != nil || added != 2 || skipped != 0 {
+		t.Fatalf("seed target = %d/%d/%v", added, skipped, err)
+	}
+	if added, skipped, err := cat.AddPlaylistItems(ctx, source.ID, []string{"a", "a"}, false); err != nil || added != 2 || skipped != 0 {
+		t.Fatalf("duplicate add = %d/%d/%v", added, skipped, err)
+	}
+	if added, skipped, err := cat.AddPlaylistItems(ctx, source.ID, []string{"a"}, true); err != nil || added != 0 || skipped != 1 {
+		t.Fatalf("skip add = %d/%d/%v", added, skipped, err)
+	}
+	_, items, err := cat.Playlist(ctx, source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemIDs := []int64{items[0].ID, items[1].ID}
+	if added, skipped, removed, err := cat.CopyPlaylistItems(ctx, source.ID, target.ID, itemIDs, false, false); err != nil || added != 2 || skipped != 0 || removed != 0 {
+		t.Fatalf("duplicate copy = %d/%d/%d/%v", added, skipped, removed, err)
+	}
+	if added, skipped, removed, err := cat.CopyPlaylistItems(ctx, source.ID, target.ID, itemIDs, false, true); err != nil || added != 0 || skipped != 2 || removed != 0 {
+		t.Fatalf("skip copy = %d/%d/%d/%v", added, skipped, removed, err)
+	}
+}
+
 func TestPlaylistOperations(t *testing.T) {
 	ctx := context.Background()
 	cat, _ := newCatalog(t)
@@ -120,7 +169,7 @@ func TestPlaylistOperations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, skipped, err := cat.AddPlaylistItems(ctx, playlist.ID, []string{"a", "b", "c", "a"})
+	added, skipped, err := cat.AddPlaylistItems(ctx, playlist.ID, []string{"a", "b", "c", "a"}, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -159,7 +208,7 @@ func TestPlaylistOperations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	added, skipped, removed, err := cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID, items[1].ID}, false)
+	added, skipped, removed, err := cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID, items[1].ID}, false, true)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +229,7 @@ func TestPlaylistOperations(t *testing.T) {
 	if removedCount != 2 {
 		t.Fatalf("removed = %d", removedCount)
 	}
-	added, skipped, removed, err = cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID}, true)
+	added, skipped, removed, err = cat.CopyPlaylistItems(ctx, playlist.ID, target.ID, []int64{items[0].ID}, true, true)
 	if err != nil {
 		t.Fatal(err)
 	}

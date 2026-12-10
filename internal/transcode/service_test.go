@@ -109,6 +109,59 @@ func TestTagValueIsCaseInsensitive(t *testing.T) {
 	}
 }
 
+func TestDeleteIncomingFiles(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := New(Config{DataDir: dataDir}, st, catalog.New(st))
+	incoming := filepath.Join(dataDir, "incoming")
+	if err := os.MkdirAll(incoming, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.mp3", "b.mp3", "active.mp3", "link.mp3"} {
+		if err := os.WriteFile(filepath.Join(incoming, name), []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Symlink(filepath.Join(incoming, "a.mp3"), filepath.Join(incoming, "sym.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.DeleteIncomingFiles(ctx, []string{"../a.mp3"}); !errors.Is(err, ErrIncomingUnsafePath) {
+		t.Fatalf("traversal error = %v", err)
+	}
+	if _, _, err := svc.DeleteIncomingFiles(ctx, []string{filepath.Join(incoming, "a.mp3")}); !errors.Is(err, ErrIncomingUnsafePath) {
+		t.Fatalf("absolute error = %v", err)
+	}
+	if _, _, err := svc.DeleteIncomingFiles(ctx, []string{"sym.mp3"}); !errors.Is(err, ErrIncomingUnsafePath) {
+		t.Fatalf("symlink error = %v", err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, created_at, updated_at)
+		VALUES ('active', ?, 'active.mp3', 'pending', 0, 0)`, filepath.Join(incoming, "active.mp3")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.DeleteIncomingFiles(ctx, []string{"active.mp3"}); !errors.Is(err, ErrIncomingInUse) {
+		t.Fatalf("in-use error = %v", err)
+	}
+	removed, missing, err := svc.DeleteIncomingFiles(ctx, []string{"missing.mp3"})
+	if err != nil || removed != 0 || missing != 1 {
+		t.Fatalf("missing = %d/%d/%v", removed, missing, err)
+	}
+	removed, missing, err = svc.DeleteIncomingFiles(ctx, []string{"a.mp3", "b.mp3"})
+	if err != nil || removed != 2 || missing != 0 {
+		t.Fatalf("delete = %d/%d/%v", removed, missing, err)
+	}
+	for _, name := range []string{"a.mp3", "b.mp3"} {
+		if _, err := os.Stat(filepath.Join(incoming, name)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("%s still exists: %v", name, err)
+		}
+	}
+}
+
 func TestScanTargetDirAndTaskControls(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()

@@ -114,6 +114,57 @@ func TestMoveAndMergeDirectories(t *testing.T) {
 	}
 }
 
+func TestDeleteDirClearsImportJobs(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, _ := setupLibrary(t)
+	delDir, err := cat.CreateDir(ctx, nil, "DeleteMe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeDir, err := cat.CreateDir(ctx, nil, "MergeMe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, err := cat.CreateDir(ctx, nil, "Target")
+	if err != nil {
+		t.Fatal(err)
+	}
+	insertJob := func(status string, dirID int64) string {
+		t.Helper()
+		id := catalog.NewID()
+		if _, err := manager.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
+			(id, source_path, original_name, status, dir_id, created_at, updated_at)
+			VALUES (?, ?, 'a.mp3', ?, ?, 0, 0)`, id, "/tmp/"+id+".mp3", status, dirID); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	pendingDelete := insertJob("pending", delDir.ID)
+	readyDelete := insertJob("ready", delDir.ID)
+	pendingMerge := insertJob("pending", mergeDir.ID)
+
+	if _, _, err := manager.DeleteDir(ctx, delDir.ID, "delete", nil); err != nil {
+		t.Fatalf("delete dir: %v", err)
+	}
+	if _, _, err := manager.DeleteDir(ctx, mergeDir.ID, "merge", &target.ID); err != nil {
+		t.Fatalf("merge dir: %v", err)
+	}
+	check := func(id, status string, wantDir int64) {
+		t.Helper()
+		var gotStatus string
+		var gotDir int64
+		if err := manager.store.DB.QueryRowContext(ctx, `SELECT status, COALESCE(dir_id, 0) FROM import_jobs WHERE id = ?`, id).Scan(&gotStatus, &gotDir); err != nil {
+			t.Fatal(err)
+		}
+		if gotStatus != status || gotDir != wantDir {
+			t.Fatalf("%s = %s/%d, want %s/%d", id, gotStatus, gotDir, status, wantDir)
+		}
+	}
+	check(pendingDelete, "failed", 0)
+	check(readyDelete, "ready", 0)
+	check(pendingMerge, "failed", 0)
+}
+
 func TestDeleteTracksClearsReferences(t *testing.T) {
 	ctx := context.Background()
 	manager, cat, dataDir := setupLibrary(t)
@@ -126,7 +177,7 @@ func TestDeleteTracksClearsReferences(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := cat.AddPlaylistItems(ctx, pl.ID, []string{track.ID}); err != nil {
+	if _, _, err := cat.AddPlaylistItems(ctx, pl.ID, []string{track.ID}, true); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := manager.store.DB.ExecContext(ctx, `INSERT INTO queue_items (position, track_id) VALUES (0, ?)`, track.ID); err != nil {

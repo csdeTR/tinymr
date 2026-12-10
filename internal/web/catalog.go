@@ -237,7 +237,7 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 		if err := s.transcode.Retranscode(ctx, id, body.Metadata); err != nil {
 			switch {
 			case errors.Is(err, transcode.ErrOriginalUnavailable):
-				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保留原件，无法重新转码。")
+				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保存音频源文件，无法重新转码。")
 			case errors.Is(err, transcode.ErrTrackPlaying):
 				writeError(w, http.StatusConflict, "track_playing", "该音频正在播放，无法重新转码。")
 			case errors.Is(err, transcode.ErrAlreadyTranscoding):
@@ -405,12 +405,13 @@ func (s *Server) handlePlaylists(w http.ResponseWriter, r *http.Request, parts [
 			writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		case http.MethodPost:
 			var body struct {
-				TrackIDs []string `json:"trackIds"`
+				TrackIDs       []string `json:"trackIds"`
+				SkipDuplicates *bool    `json:"skipDuplicates"`
 			}
 			if !decodeJSON(w, r, &body) {
 				return
 			}
-			added, skipped, err := s.catalog.AddPlaylistItems(ctx, playlistID, body.TrackIDs)
+			added, skipped, err := s.catalog.AddPlaylistItems(ctx, playlistID, body.TrackIDs, boolDefaultTrue(body.SkipDuplicates))
 			if err != nil {
 				s.dataError(w, err)
 				return
@@ -457,11 +458,12 @@ func (s *Server) handlePlaylists(w http.ResponseWriter, r *http.Request, parts [
 			ItemIDs          []int64 `json:"itemIds"`
 			TargetPlaylistID int64   `json:"targetPlaylistId"`
 			Move             bool    `json:"move"`
+			SkipDuplicates   *bool   `json:"skipDuplicates"`
 		}
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		added, skipped, removed, err := s.catalog.CopyPlaylistItems(ctx, playlistID, body.TargetPlaylistID, body.ItemIDs, body.Move)
+		added, skipped, removed, err := s.catalog.CopyPlaylistItems(ctx, playlistID, body.TargetPlaylistID, body.ItemIDs, body.Move, boolDefaultTrue(body.SkipDuplicates))
 		if err != nil {
 			s.dataError(w, err)
 			return
@@ -634,6 +636,21 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 		}
 		return
 	}
+	if len(parts) == 2 && parts[0] == "incoming" && parts[1] == "delete" && r.Method == http.MethodPost {
+		var body struct {
+			Paths []string `json:"paths"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		removed, missing, err := s.transcode.DeleteIncomingFiles(ctx, body.Paths)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "missing": missing})
+		return
+	}
 	if len(parts) == 2 && parts[1] == "retry" && r.Method == http.MethodPost {
 		if err := s.transcode.Retry(ctx, parts[0]); err != nil {
 			s.dataError(w, err)
@@ -643,6 +660,10 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+}
+
+func boolDefaultTrue(v *bool) bool {
+	return v == nil || *v
 }
 
 func (s *Server) dataError(w http.ResponseWriter, err error) {
@@ -664,9 +685,13 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 	case errors.Is(err, library.ErrInvalidMode):
 		writeError(w, http.StatusBadRequest, "invalid_mode", "目录删除方式无效。")
 	case errors.Is(err, library.ErrStorageMissing):
-		writeError(w, http.StatusConflict, "storage_missing", "原件所在的远端存储不存在。")
+		writeError(w, http.StatusConflict, "storage_missing", "音频源文件所在的远端存储不存在。")
 	case errors.Is(err, transcode.ErrOriginalUnavailable):
-		writeError(w, http.StatusConflict, "original_unavailable", "音频原件不可用。")
+		writeError(w, http.StatusConflict, "original_unavailable", "音频源文件不可用。")
+	case errors.Is(err, transcode.ErrIncomingUnsafePath):
+		writeError(w, http.StatusBadRequest, "invalid_path", "文件路径无效。")
+	case errors.Is(err, transcode.ErrIncomingInUse):
+		writeError(w, http.StatusConflict, "file_in_use", "文件正在转码或已有任务，无法删除。")
 	default:
 		slog.Error("admin data error", "error", err)
 		writeError(w, http.StatusInternalServerError, "internal", "操作失败。")

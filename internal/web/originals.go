@@ -82,7 +82,7 @@ func (s *Server) handleTrackOriginal(w http.ResponseWriter, r *http.Request, tra
 				s.dataError(w, err)
 				return
 			}
-			writeError(w, http.StatusBadRequest, "original_invalid", "原件处理失败："+err.Error())
+			writeError(w, http.StatusBadRequest, "original_invalid", "源文件处理失败："+err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, prepared)
