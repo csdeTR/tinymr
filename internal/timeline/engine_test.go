@@ -3,6 +3,7 @@ package timeline
 import (
 	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -228,4 +229,108 @@ func TestEngineShutdownRestart(t *testing.T) {
 		t.Fatalf("state not reloaded after restart: %+v", status)
 	}
 	e.Shutdown()
+}
+
+func setupDurationEngine(t *testing.T, cacheMode string, cacheSeconds int, durations map[string]int64) (*Engine, *time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1_800_000_000, 0)
+	for _, id := range []string{"a", "b", "c"} {
+		duration := durations[id]
+		if duration == 0 {
+			continue
+		}
+		var segments []catalog.Segment
+		for left := duration; left > 0; {
+			part := int64(4000)
+			if left < part {
+				part = left
+			}
+			segments = append(segments, catalog.Segment{Name: fmt.Sprintf("seg_%05d.m4s", len(segments)), DurationMS: part})
+			left -= part
+		}
+		track := catalog.Track{
+			ID: id, DirID: dir.ID, Title: id, DurationMS: duration, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: len(segments), Segments: segments,
+			LibraryPath: "default/" + id, CreatedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(),
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cfg := settings.Default()
+	cfg.CacheMode = cacheMode
+	cfg.CacheSeconds = cacheSeconds
+	cfg.AutoShuffle = false
+	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	e := New(st.DB, cat)
+	e.now = func() time.Time { return now }
+	return e, &now
+}
+
+func TestDeferredCacheMediaDelay(t *testing.T) {
+	ctx := context.Background()
+	e, clock := setupDurationEngine(t, "deferred", 60, map[string]int64{"a": 150000, "b": 120000})
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(70 * time.Second)
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "a" || status.Current.PositionMS < 69000 || status.Current.PositionMS > 71000 {
+		t.Fatalf("current = %+v", status.Current)
+	}
+	if status.Cache.Position == nil || status.Cache.Position.TrackID != "a" || status.Cache.Position.OffsetMS < 9000 || status.Cache.Position.OffsetMS > 11000 {
+		t.Fatalf("cache = %+v", status.Cache)
+	}
+
+	*clock = clock.Add(110 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "b" || status.Current.PositionMS < 29000 || status.Current.PositionMS > 31000 {
+		t.Fatalf("current after switch = %+v", status.Current)
+	}
+	if status.Cache.Position == nil || status.Cache.Position.TrackID != "a" || status.Cache.Position.OffsetMS < 119000 || status.Cache.Position.OffsetMS > 121000 {
+		t.Fatalf("cache after switch = %+v", status.Cache)
+	}
+}
+
+func TestImmediateCacheStartsAfterSkippedTrack(t *testing.T) {
+	ctx := context.Background()
+	e, _ := setupDurationEngine(t, "immediate", 60, map[string]int64{"a": 150000, "b": 120000, "c": 30000})
+	if _, err := e.AppendTracks(ctx, []string{"c", "a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "a" || status.Current.PositionMS < 29000 || status.Current.PositionMS > 31000 {
+		t.Fatalf("immediate current = %+v", status.Current)
+	}
+	if status.Cache.Position == nil || status.Cache.Position.TrackID != "c" || status.Cache.Position.OffsetMS > 1000 {
+		t.Fatalf("immediate cache = %+v", status.Cache)
+	}
 }
