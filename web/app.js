@@ -26,7 +26,7 @@
     } catch (e) { return 'live'; }
   }
 
-  var player = { playing: false, hls: null, mode: storedPlayerMode(), unlocked: false, loading: false, lastTrackId: '' };
+  var player = { playing: false, hls: null, mode: storedPlayerMode(), unlocked: false, loading: false, lastTrackId: '', offlineNotified: false };
   var audioEl = null;
   var UPLOAD_WARN_FILES = 100;
   var UPLOAD_WARN_BYTES = 325 * 1024 * 1024;
@@ -86,7 +86,6 @@
     }
     if (!s.dock) s.dock = { alwaysActive: false, active: { bgAlpha: 0.72, alpha: 1, scale: 1 }, hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 } };
     if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
-    if (!s.libraryDisplay) s.libraryDisplay = { artist: true, album: false, bitrate: false, duration: true, added: false, version: 1 };
     state.settings = s;
   }
 
@@ -103,12 +102,22 @@
     if (audioEl) return;
     audioEl = document.createElement('audio');
     audioEl.preload = 'none';
+    audioEl.setAttribute('playsinline', '');
     audioEl.id = 'tmr-audio';
     audioEl.addEventListener('error', function () {
       var code = audioEl && audioEl.error ? audioEl.error.code : 0;
       console.error('[tmr] audio element error', code);
     });
+    audioEl.addEventListener('play', updateMediaSession);
+    audioEl.addEventListener('pause', updateMediaSession);
     document.body.appendChild(audioEl);
+    if ('mediaSession' in navigator) {
+      try {
+        navigator.mediaSession.setActionHandler('play', resumeAudio);
+        navigator.mediaSession.setActionHandler('pause', pauseAudio);
+        navigator.mediaSession.setActionHandler('stop', pauseAudio);
+      } catch (e) { /* 浏览器不支持 */ }
+    }
   }
 
   function updatePlayButton() {
@@ -129,6 +138,22 @@
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m022') + '</button><button class="btn btn-primary" data-action="play-unlock">' + tr('play.m023') + '</button></div>'
     );
+  }
+
+  function resumeAudio() {
+    if (!state.current || !state.current.trackId) return;
+    if (!audioEl) { startAudio(); return; }
+    if (player.hls) {
+      try { player.hls.startLoad(); } catch (e) { /* 忽略 */ }
+    }
+    audioEl.play().catch(function () {
+      player.playing = false;
+      updatePlayButton();
+      updateMediaSession();
+    });
+    player.playing = true;
+    updatePlayButton();
+    updateMediaSession();
   }
 
   function destroyPlayer() {
@@ -161,6 +186,7 @@
 
   function teardownPlayer() {
     destroyPlayer();
+    clearMediaSession();
     clearTimeout(ui.idleTimer);
     ui.idleTimer = null;
     ui.idleHidden = false;
@@ -190,13 +216,16 @@
       destroyPlayer();
       ensureAudio();
       player.loading = true;
+      player.offlineNotified = false;
       var url = '/api/stream/' + mode + '.m3u8';
+      var cacheSeconds = Math.max(60, Number(state.settings.cacheSeconds) || 180);
+      var cacheBuffer = Math.min(cacheSeconds + 30, 3660);
       if (window.Hls && window.Hls.isSupported()) {
         var hls = new Hls(mode === 'cache' ? {
           startPosition: 0,
-          liveSyncDurationCount: 1,
-          liveMaxLatencyDurationCount: 6,
-          maxBufferLength: 30,
+          liveSyncDurationCount: segmentCount + 2,
+          maxBufferLength: cacheBuffer,
+          maxMaxBufferLength: cacheBuffer + 120,
           backBufferLength: 30,
           enableWorker: true
         } : {
@@ -215,6 +244,14 @@
         });
         hls.on(Hls.Events.ERROR, function (_, data) {
           if (!data || !data.fatal || player.hls !== hls) return;
+          if (mode === 'cache' && data.type === Hls.ErrorTypes.NETWORK_ERROR && audioEl && !audioEl.paused) {
+            if (!player.offlineNotified) {
+              player.offlineNotified = true;
+              toast(tr('play.m056'));
+            }
+            console.warn('[tmr] cache stream offline, playing from buffer', data.details);
+            return;
+          }
           console.error('[tmr] hls fatal', data.type, data.details, data.response && data.response.code, data.error && data.error.message);
           player.playing = false;
           player.loading = false;
@@ -231,13 +268,25 @@
       player.playing = true;
       player.loading = false;
       updatePlayButton();
+      updateMediaSession();
     } catch (e) {
       player.loading = false;
       player.playing = false;
       updatePlayButton();
+      updateMediaSession();
       toast(e.message || tr('play.m052'));
     }
   }
+
+  window.addEventListener('online', function () {
+    player.offlineNotified = false;
+    if (player.hls) {
+      try { player.hls.startLoad(); } catch (e) { /* 忽略 */ }
+    }
+    if (audioEl && player.playing && audioEl.paused) {
+      audioEl.play().catch(function () { /* 等待用户手势 */ });
+    }
+  });
 
   function pauseAudio() {
     if (audioEl) {
@@ -248,19 +297,23 @@
     }
     player.playing = false;
     updatePlayButton();
+    updateMediaSession();
   }
 
   async function pingPlay() {
     try {
-      var data = await api('/api/listen/ping', { method: 'POST', body: { mode: player.mode, tabId: TAB_ID } });
+      var oldCacheID = state.cacheInfo && state.cacheInfo.position ? state.cacheInfo.position.trackId : '';
       var oldID = state.current && state.current.trackId;
+      var data = await api('/api/listen/ping', { method: 'POST', body: { mode: player.mode, tabId: TAB_ID } });
       state.current = adaptCurrent(data.current);
       state.cacheInfo = data.cache || null;
       state.listenersCount = Number(data.listeners) || 0;
       player.unlocked = true;
       var globe = $('.online-globe b');
       if (globe) globe.textContent = state.listenersCount;
-      if (oldID !== state.current.trackId && routeName() === 'play') renderPlay();
+      var newCacheID = state.cacheInfo && state.cacheInfo.position ? state.cacheInfo.position.trackId : '';
+      if ((oldID !== state.current.trackId || oldCacheID !== newCacheID) && routeName() === 'play') renderPlay();
+      updateMediaSession();
       var cacheStatus = $('#cache-status');
       if (cacheStatus) cacheStatus.textContent = cacheHint();
     } catch (e) {
@@ -334,6 +387,7 @@
     globe: '<circle cx="12" cy="12" r="9"/><path d="M3 12h18"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/>',
     folder: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/>',
     list: '<path d="M8 6h13M8 12h13M8 18h13"/><circle cx="4" cy="6" r="1"/><circle cx="4" cy="12" r="1"/><circle cx="4" cy="18" r="1"/>',
+    'panel-left': '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/>',
     layers: '<path d="M12 3 3 8l9 5 9-5-9-5z"/><path d="m3 13 9 5 9-5"/>',
     upload: '<path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M4 20h16"/>',
     logout: '<path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/>',
@@ -768,6 +822,37 @@
     if (!state.current || !state.current.trackId) return null;
     return { title: state.current.title, artist: state.current.artist, album: state.current.album, track: { duration: (Number(state.current.durationMs) || 0) / 1000 } };
   }
+  function playMeta() {
+    if (player.mode === 'cache' && state.cacheInfo && state.cacheInfo.position) {
+      var pos = state.cacheInfo.position;
+      return { title: pos.title || '', artist: pos.artist || '', album: pos.album || '' };
+    }
+    var m = currentMeta();
+    if (!m) return null;
+    return { title: m.title, artist: m.artist, album: m.album };
+  }
+  function updateMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    var meta = playMeta();
+    if (!meta || !meta.title) {
+      navigator.mediaSession.metadata = null;
+      navigator.mediaSession.playbackState = 'none';
+      return;
+    }
+    if (window.MediaMetadata) {
+      navigator.mediaSession.metadata = new MediaMetadata({
+        title: meta.title,
+        artist: meta.artist || '',
+        album: meta.album || ''
+      });
+    }
+    navigator.mediaSession.playbackState = player.playing ? 'playing' : 'paused';
+  }
+  function clearMediaSession() {
+    if (!('mediaSession' in navigator)) return;
+    navigator.mediaSession.metadata = null;
+    navigator.mediaSession.playbackState = 'none';
+  }
 
   var LISTENERS = [];
 
@@ -775,7 +860,6 @@
     selected: {},
     libraryDir: 'default',
     search: '',
-    openDirs: { A: true },
     playlistId: state.playlists[0] ? state.playlists[0].id : null,
     plSelected: {},
     plBatchMove: false,
@@ -821,7 +905,6 @@
     importTimer: null,
     importSelected: {},
     incomingSelected: {},
-    dirSelected: {},
     librarySort: 'added-desc',
     searchResults: null,
     searchTimer: null,
@@ -830,15 +913,15 @@
     importTab: 'incoming',
     settingsTabAnim: false,
     importTabAnim: false,
-    batchMode: { lib: false, pl: false, jobs: false, incoming: false, dirs: false },
-    selAnchor: { lib: null, pl: null, jobs: null, incoming: null, dirs: null },
-    sidePanels: { lib: false, pl: false },
+    batchMode: { lib: false, pl: false, jobs: false, incoming: false },
+    selAnchor: { lib: null, pl: null, jobs: null, incoming: null },
+    sidePanels: { pl: false },
     tickTimer: null,
+    queueCacheOriginal: 0,
     upload: null
   };
   try {
     var sideState = JSON.parse(localStorage.getItem('tmr.sidePanels') || '{}');
-    ui.sidePanels.lib = !!sideState.lib;
     ui.sidePanels.pl = !!sideState.pl;
   } catch (e) {}
 
@@ -860,7 +943,6 @@
     if (key === 'lib') return ui.selected;
     if (key === 'pl') return ui.plSelected;
     if (key === 'jobs') return ui.importSelected;
-    if (key === 'dirs') return ui.dirSelected;
     return ui.incomingSelected;
   }
   function selIds(key) {
@@ -899,10 +981,6 @@
       actions = '<button class="btn btn-sm" data-action="import-pause"' + dis + '>' + icon('pause') + tr('import.m058') + '</button>' +
         '<button class="btn btn-sm" data-action="import-resume"' + dis + '>' + icon('play') + tr('import.m059') + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="import-delete"' + dis + '>' + icon('trash') + tr('import.m060') + '</button>';
-    } else if (key === 'dirs') {
-      countText = tr('select.m006') + ' ' + count + ' ' + tr('library.m149');
-      actions = '<button class="btn btn-sm" data-action="dirs-batch-move"' + dis + '>' + icon('move') + tr('library.m150') + '</button>' +
-        '<button class="btn btn-sm btn-danger" data-action="dirs-batch-delete"' + dis + '>' + icon('trash') + tr('library.m151') + '</button>';
     } else {
       countText = tr('select.m006') + ' ' + count + ' ' + tr('import.m087');
       actions = '<button class="btn btn-sm btn-danger" data-action="incoming-delete"' + dis + '>' + icon('trash') + tr('import.m090') + '</button>';
@@ -938,7 +1016,7 @@
       var id = row.getAttribute('data-sel-id');
       var on = !!map[id];
       row.classList.toggle('selected', on);
-      if (key === 'pl') row.classList.toggle('pl-selected', on);
+      if (key === 'pl' || key === 'lib') row.classList.toggle('pl-selected', on);
       row.setAttribute('aria-selected', on ? 'true' : 'false');
       var cb = row.querySelector('[data-sel-check]');
       if (cb) cb.checked = on;
@@ -1052,19 +1130,46 @@
     if (key) setBatchMode(key, false);
   });
 
+  function modalLayerHTML(inner, wide) {
+    return '<div class="veil" data-veil><div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' + inner + '</div></div>';
+  }
   function openModal(inner, wide) {
     ui.modalToken += 1;
-    $('#veil-root').innerHTML = '<div class="veil" data-veil><div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' + inner + '</div></div>';
+    $('#veil-root').innerHTML = modalLayerHTML(inner, wide);
     var first = $('#veil-root .modal input, #veil-root .modal button, #veil-root .modal select');
     if (first) setTimeout(function () { first.focus(); }, 30);
+  }
+  function pushModal(inner, wide) {
+    ui.modalToken += 1;
+    var root = $('#veil-root');
+    var layers = $$('#veil-root .veil');
+    var under = layers[layers.length - 1];
+    if (under) {
+      under.classList.add('stacked-under');
+      under.setAttribute('inert', '');
+    }
+    root.insertAdjacentHTML('beforeend', modalLayerHTML(inner, wide));
+    var modals = $$('#veil-root .modal');
+    var top = modals[modals.length - 1];
+    var first = top && top.querySelector('input, button, select');
+    if (first) setTimeout(function () { first.focus(); }, 30);
+  }
+  function restoreModalStack() {
+    var layers = $$('#veil-root .veil');
+    if (!layers.length) { $('#veil-root').innerHTML = ''; return; }
+    var top = layers[layers.length - 1];
+    top.classList.remove('stacked-under');
+    top.removeAttribute('inert');
   }
   function closeModal() {
     var cb = ui.confirmCb;
     ui.confirmCb = null;
-    var veil = $('#veil-root .veil');
-    if (!veil) { if (cb) cb(false); return; }
+    var layers = $$('#veil-root .veil');
+    if (!layers.length) { if (cb) cb(false); return; }
+    var veil = layers[layers.length - 1];
     if (state.settings.motion === false) {
-      $('#veil-root').innerHTML = '';
+      veil.remove();
+      restoreModalStack();
       if (cb) cb(false);
       return;
     }
@@ -1072,7 +1177,8 @@
     veil.classList.add('leaving');
     setTimeout(function () {
       if (ui.modalToken !== token) return;
-      $('#veil-root').innerHTML = '';
+      veil.remove();
+      restoreModalStack();
     }, 180);
     if (cb) cb(false);
   }
@@ -1215,7 +1321,11 @@
   /* ---------- 播放状态 ---------- */
 
   function currentTrack() { return state.current.trackId ? trackById(state.current.trackId) : null; }
-  function currentDuration() { var t = currentTrack(); return t ? t.duration : 0; }
+  function currentDuration() {
+    var t = currentTrack();
+    if (t) return t.duration;
+    return (Number(state.current.durationMs) || 0) / 1000;
+  }
   function elapsedSec() {
     if (!state.current.trackId) return 0;
     var base = Number(state.current.offsetSec) || 0;
@@ -1402,7 +1512,7 @@
     }
     if (r.indexOf('admin') !== 0 || !state.loggedIn) return;
     if (r === 'admin/queue') {
-      await refreshStatus();
+      await Promise.all([refreshStatus(), refreshTracks()]);
       return;
     }
     if (r === 'admin/library') {
@@ -1476,7 +1586,7 @@
   /* ---------- 播放页 ---------- */
 
   function nowDisplay() {
-    var m = currentMeta();
+    var m = playMeta();
     if (!m) return { title: tr('play.m001'), artist: '' };
     return { title: m.title, artist: m.artist };
   }
@@ -1502,7 +1612,7 @@
   function renderPlay() {
     var playing = !!player.playing;
     var dock = state.settings.dock;
-    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="#/admin" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
+    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="/admin#/admin/queue" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
     $('#app').innerHTML =
       '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
       '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
@@ -1717,6 +1827,7 @@
     player.mode = mode === 'cache' ? 'cache' : 'live';
     state.playMode = player.mode;
     try { localStorage.setItem(PLAYER_MODE_KEY, player.mode); } catch (e) {}
+    updateMediaSession();
     closeModal();
     toast(player.mode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
     if (wasPlaying) startAudio();
@@ -2011,7 +2122,7 @@
     $('#app').innerHTML =
       '<div class="admin" style="--sidebar-w:' + width + 'px">' +
       '<aside class="side" id="side">' +
-      '<a class="side-brand" href="#/play"><b>' + esc(state.brand) + '</b><em>' + tr('admin.m001') + '</em></a>' +
+      '<a class="side-brand" href="/#/play"><b>' + esc(state.brand) + '</b><em>' + tr('admin.m001') + '</em></a>' +
       navItem('queue', tr('admin.m002'), 'layers', sub === 'queue') +
       navItem('playlists', tr('admin.m003'), 'list', sub === 'playlists') +
       navItem('library', tr('admin.m004'), 'folder', sub === 'library') +
@@ -2025,7 +2136,7 @@
       '<span class="brand-label">' + esc(state.brand) + '</span>' +
       '<div class="topbar-right">' +
       '<span class="online">' + (state.listenersCount || 0) + ' ' + tr('admin.m010') + '</span>' +
-      '<a class="btn btn-ghost btn-sm" href="#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
+      '<a class="btn btn-ghost btn-sm" href="/#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
       '<button class="btn btn-ghost btn-sm" data-action="logout">' + icon('logout') + '<span class="lbl">' + tr('admin.m012') + '</span></button>' +
       '</div></header>' +
       '<main class="main"><div class="main-inner">' + content + '</div></main>' +
@@ -2083,12 +2194,13 @@
     var pct = 0, elapsed = 0;
     if (cur) {
       elapsed = elapsedSec();
-      pct = Math.min(100, elapsed / currentDuration() * 100);
+      var dur = currentDuration();
+      pct = dur > 0 ? Math.min(100, elapsed / dur * 100) : 0;
     }
     var rows = state.queue.map(function (e, idx) {
       var m = entryMeta(e);
       if (!m) return '';
-      return '<div class="queue-row" draggable="true" data-idx="' + idx + '">' +
+      return '<div class="queue-row" data-idx="' + idx + '">' +
         '<span class="pos">' + (idx + 1) + '</span>' +
         '<div class="info"><b>' + esc(m.title) + '</b><span>' + esc(m.artist) + (m.album ? '，' + esc(m.album) : '') + '</span></div>' +
         '<span class="num dur">' + fmtDur(m.track.duration) + '</span>' +
@@ -2226,7 +2338,7 @@
       var lines = ['<b>' + esc(it.aliasTitle || t.title) + '</b>'];
       if (pl.showArtist && (it.aliasArtist || t.artist)) lines.push('<span class="line">' + esc(it.aliasArtist || t.artist) + '</span>');
       if (pl.showAlbum && (it.aliasAlbum || t.album)) lines.push('<span class="line">' + esc(it.aliasAlbum || t.album) + '</span>');
-      return '<div class="pl-row' + (sel ? ' pl-selected' : '') + '" draggable="true" data-idx="' + idx + '" data-item-id="' + it.id + '" data-sel-key="pl" data-sel-id="' + it.id + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
+      return '<div class="pl-row' + (sel ? ' pl-selected' : '') + '" data-idx="' + idx + '" data-item-id="' + it.id + '" data-sel-key="pl" data-sel-id="' + it.id + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
         '<label class="sel-box"><input type="checkbox" data-sel-check="pl" data-sel-id="' + it.id + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
         '<span class="grip" title="' + tr('playlists.m001') + '">' + (idx + 1) + '</span>' +
         '<div class="info">' + lines.join('') + '</div>' +
@@ -2239,8 +2351,9 @@
 
     var content =
       '<div class="page-head">' +
-      '<div><h1>' + tr('playlists.m005') + '</h1><div class="sub">' + tr('playlists.m006') + '</div></div>' +
-      '<div class="actions"><div class="common-tools">' + sideToggleHTML('pl') + batchToggleHTML('pl') +
+      '<div class="page-head-lead">' + sideToggleHTML('pl') +
+      '<div><h1>' + tr('playlists.m005') + '</h1><div class="sub">' + tr('playlists.m006') + '</div></div></div>' +
+      '<div class="actions"><div class="common-tools">' + batchToggleHTML('pl') +
       '<button class="btn btn-sm" data-action="pl-refresh">' + icon('refresh') + tr('playlists.m060') + '</button></div>' +
       '<div class="page-actions"><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div></div>' +
       '</div>' +
@@ -2518,23 +2631,6 @@
     return state.tracks.filter(function (t) { return t.dir === dir; }).length;
   }
 
-  function treeHTML(parent, depth) {
-    return dirChildren(parent).map(function (d) {
-      var kids = dirChildren(d.id);
-      var count = dirTrackCount(d.id);
-      var dirKey = String(d.dirId);
-      var dirSel = !!ui.dirSelected[dirKey];
-      var selectable = !d.system;
-      return '<div class="tree-row"' + (selectable ? ' data-sel-key="dirs" data-sel-id="' + dirKey + '" data-sel-index="' + dirKey + '"' : '') + ' style="padding-left:' + (depth * 12) + 'px">' +
-        '<label class="sel-box"><input type="checkbox"' + (selectable ? ' data-sel-check="dirs" data-sel-id="' + dirKey + '"' + (dirSel ? ' checked' : '') : ' disabled') + ' aria-label="' + tr('select.m001') + '"></label>' +
-        (kids.length ? '<button class="tree-toggle' + (ui.openDirs[d.id] ? ' open' : '') + '" data-action="lib-toggle" data-dir="' + esc(d.id) + '" aria-label="' + tr('library.m001') + '">' + icon('chevron') + '</button>' : '<span class="tree-toggle"></span>') +
-        '<button class="tree-item' + (ui.libraryDir === d.id ? ' active' : '') + '" data-action="lib-select-dir" data-dir="' + esc(d.id) + '" style="flex:1">' + icon('folder') + '<span class="name">' + esc(d.name) + '</span><span class="count">' + count + '</span></button>' +
-        '<button class="btn-icon tree-more" data-action="dir-more" data-dir="' + esc(d.id) + '" title="' + tr('library.m071') + '">' + icon('more') + '</button>' +
-        '</div>' +
-        (kids.length && ui.openDirs[d.id] ? treeHTML(d.id, depth + 1) : '');
-    }).join('');
-  }
-
   function librarySort(list) {
     var out = list.slice();
     var key = ui.librarySort || 'added-desc';
@@ -2557,132 +2653,61 @@
     return librarySort(list);
   }
 
-  function libraryDisplayState() {
-    var d = state.settings.libraryDisplay || {};
-    return {
-      artist: d.artist === undefined ? true : !!d.artist,
-      album: !!d.album,
-      bitrate: !!d.bitrate,
-      duration: d.duration === undefined ? true : !!d.duration,
-      added: !!d.added
-    };
+  function parentDirPath(path) {
+    var i = String(path || '').lastIndexOf('/');
+    return i < 0 ? null : path.slice(0, i);
   }
 
-  function libraryColWidths() {
-    var widths = { title: 240, bitrate: 76, duration: 72, added: 90 };
-    try {
-      var saved = JSON.parse(localStorage.getItem('tmr.libraryCols') || 'null');
-      if (saved) {
-        ['title', 'bitrate', 'duration', 'added'].forEach(function (key) {
-          var n = Number(saved[key]);
-          if (isFinite(n)) widths[key] = Math.round(n);
-        });
-      }
-    } catch (e) { /* 忽略 */ }
-    widths.title = Math.max(140, Math.min(640, widths.title));
-    ['bitrate', 'duration', 'added'].forEach(function (key) {
-      widths[key] = Math.max(56, Math.min(220, widths[key]));
-    });
-    return widths;
+  function libraryFolderRow(d) {
+    var count = dirTrackCount(d.id);
+    return '<div class="pl-row lib-folder-row">' +
+      '<label class="sel-box"></label>' +
+      '<button class="lib-folder-main" data-action="lib-select-dir" data-dir="' + esc(d.id) + '">' + icon('folder') +
+      '<span class="info"><b>' + esc(d.name) + '</b><span class="line">' + count + ' ' + tr('library.m026') + '</span></span></button>' +
+      '<div class="ops"><button class="btn-icon" data-action="dir-more" data-dir="' + esc(d.id) + '" title="' + tr('library.m071') + '">' + icon('more') + '</button></div>' +
+      '</div>';
   }
 
-  function libraryColTemplate(batch, widths) {
-    var d = libraryDisplayState();
-    widths = widths || libraryColWidths();
+  function libraryTrackRow(t, idx) {
+    var sel = !!ui.selected[t.id];
     var parts = [];
-    if (batch) parts.push('22px');
-    parts.push('minmax(' + widths.title + 'px,1fr)');
-    if (d.bitrate) parts.push(widths.bitrate + 'px');
-    if (d.duration) parts.push(widths.duration + 'px');
-    if (d.added) parts.push(widths.added + 'px');
-    parts.push('104px');
-    return parts.join(' ');
+    if (t.artist) parts.push(t.artist);
+    if (t.album) parts.push(t.album);
+    if (t.bitrate) parts.push(t.bitrate + ' kbps');
+    if (t.duration) parts.push(fmtDur(t.duration));
+    var lines = [];
+    if (parts.length) lines.push('<span class="line">' + esc(parts.join(' / ')) + '</span>');
+    if (ui.search.trim()) lines.push('<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>');
+    var remoteOps = t.remoteState === 'failed' ? '<button class="btn-icon warn" data-action="track-retry-upload" data-id="' + esc(t.id) + '" title="' + tr('library.m159') + '">' + icon('upload') + '</button>' : '';
+    return '<div class="pl-row lib-track-row' + (sel ? ' pl-selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
+      '<label class="sel-box"><input type="checkbox" data-sel-check="lib" data-sel-id="' + esc(t.id) + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
+      '<span class="grip lib-icon">' + icon('music') + '</span>' +
+      '<div class="info"><b>' + esc(t.title) + '</b>' + lines.join('') + '</div>' +
+      '<div class="ops">' + remoteOps +
+      '<button class="btn-icon" data-action="track-queue" data-id="' + esc(t.id) + '" title="' + tr('library.m005') + '">' + icon('layers') + '</button>' +
+      '<button class="btn-icon" data-action="lib-more" data-id="' + esc(t.id) + '" title="' + tr('library.m006') + '">' + icon('more') + '</button>' +
+      '</div></div>';
   }
 
-  function applyLibraryColVars(widths) {
-    var tbl = document.querySelector('[data-lib-table]');
-    if (!tbl) return;
-    widths = widths || libraryColWidths();
-    tbl.style.setProperty('--lib-cols', libraryColTemplate(false, widths));
-    tbl.style.setProperty('--lib-cols-batch', libraryColTemplate(true, widths));
-  }
-
-  function libraryHeadHTML() {
-    var d = libraryDisplayState();
-    var out = '<div class="lib-col" data-col="title">' + tr('library.m016') + '<span class="col-grip" data-col="title"></span></div>';
-    if (d.bitrate) out += '<div class="lib-col num-head" data-col="bitrate">' + tr('library.m017') + '<span class="col-grip" data-col="bitrate"></span></div>';
-    if (d.duration) out += '<div class="lib-col num-head" data-col="duration">' + tr('library.m018') + '<span class="col-grip" data-col="duration"></span></div>';
-    if (d.added) out += '<div class="lib-col num-head" data-col="added">' + tr('library.m019') + '<span class="col-grip" data-col="added"></span></div>';
-    out += '<div class="lib-col ops-head" data-col="ops">' + tr('library.m020') + '</div>';
+  function libraryListHTML() {
+    var searching = !!ui.search.trim();
+    var folders = searching ? [] : dirChildren(ui.libraryDir);
+    var tracks = libraryVisibleTracks();
+    if (!folders.length && !tracks.length) {
+      return '<div class="empty"><strong>' + tr('library.m002') + '</strong>' + tr('library.m003') + '</div>';
+    }
+    var out = '';
+    var parent = searching ? null : parentDirPath(ui.libraryDir);
+    if (parent !== null) {
+      out += '<div class="pl-row lib-folder-row">' +
+        '<label class="sel-box"></label>' +
+        '<button class="lib-folder-main" data-action="lib-breadcrumb" data-dir="' + esc(parent) + '"><span class="lib-up-icon">' + icon('up') + '</span>' +
+        '<span class="info"><b>' + tr('library.m063') + '</b></span></button>' +
+        '<div class="ops"></div></div>';
+    }
+    out += folders.map(libraryFolderRow).join('');
+    out += tracks.map(libraryTrackRow).join('');
     return out;
-  }
-
-  function bindLibraryColResize() {
-    var tbl = document.querySelector('[data-lib-table]');
-    if (!tbl || window.matchMedia('(max-width: 860px)').matches) return;
-    Array.prototype.forEach.call(tbl.querySelectorAll('.col-grip'), function (grip) {
-      grip.addEventListener('pointerdown', function (e) {
-        e.preventDefault();
-        e.stopPropagation();
-        var key = grip.getAttribute('data-col');
-        var cell = grip.parentElement;
-        var widths = libraryColWidths();
-        var startX = e.clientX;
-        var startWidth = cell.getBoundingClientRect().width;
-        if (key === 'title') widths.title = Math.round(startWidth);
-        else widths[key] = Math.round(startWidth);
-        grip.setPointerCapture(e.pointerId);
-        var move = function (ev) {
-          var min = key === 'title' ? 140 : 56;
-          var max = key === 'title' ? 640 : 220;
-          var next = Math.max(min, Math.min(max, startWidth + ev.clientX - startX));
-          if (key === 'title') widths.title = Math.round(next);
-          else widths[key] = Math.round(next);
-          applyLibraryColVars(widths);
-        };
-        var up = function () {
-          grip.removeEventListener('pointermove', move);
-          grip.removeEventListener('pointerup', up);
-          grip.removeEventListener('pointercancel', up);
-          try { localStorage.setItem('tmr.libraryCols', JSON.stringify(widths)); } catch (err) { /* 忽略 */ }
-        };
-        grip.addEventListener('pointermove', move);
-        grip.addEventListener('pointerup', up);
-        grip.addEventListener('pointercancel', up);
-      });
-    });
-  }
-
-  function tracksHTML() {
-    var list = libraryVisibleTracks();
-    if (!list.length) return '<div class="empty"><strong>' + tr('library.m002') + '</strong>' + tr('library.m003') + '</div>';
-    var display = libraryDisplayState();
-    return list.map(function (t, idx) {
-      var sel = !!ui.selected[t.id];
-      var lines = [];
-      if (display.artist && t.artist) lines.push('<span class="line">' + esc(t.artist) + '</span>');
-      if (display.album && t.album) lines.push('<span class="line">' + esc(t.album) + '</span>');
-      if (ui.search.trim()) lines.push('<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>');
-      var nums = '';
-      if (display.bitrate) nums += '<div class="num">' + t.bitrate + ' kbps</div>';
-      if (display.duration) nums += '<div class="num">' + fmtDur(t.duration) + '</div>';
-      if (display.added) nums += '<div class="num">' + fmtAgo(t.addedAt) + '</div>';
-      var meta = [];
-      if (display.bitrate) meta.push('<span>' + t.bitrate + ' kbps</span>');
-      if (display.duration) meta.push('<span>' + fmtDur(t.duration) + '</span>');
-      if (display.added) meta.push('<span>' + fmtAgo(t.addedAt) + '</span>');
-      var remoteOps = t.remoteState === 'failed' ? '<button class="btn-icon warn" data-action="track-retry-upload" data-id="' + esc(t.id) + '" title="' + tr('library.m159') + '">' + icon('upload') + '</button>' : '';
-      return '<div class="tbl-row' + (sel ? ' selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
-        '<label class="sel-box"><input type="checkbox" data-sel-check="lib" data-sel-id="' + esc(t.id) + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
-        '<div class="t-title"><b>' + esc(t.title) + '</b>' + lines.join('') + '</div>' +
-        nums +
-        '<div class="ops">' + remoteOps +
-        '<button class="btn-icon" data-action="track-queue" data-id="' + esc(t.id) + '" title="' + tr('library.m005') + '">' + icon('layers') + '</button>' +
-        '<button class="btn-icon" data-action="lib-more" data-id="' + esc(t.id) + '" title="' + tr('library.m006') + '">' + icon('more') + '</button>' +
-        '</div>' +
-        '<div class="meta-mobile">' + meta.join('') + '</div>' +
-        '</div>';
-    }).join('');
   }
 
   function libraryBreadcrumb() {
@@ -2697,10 +2722,6 @@
     return out + '</div>';
   }
 
-  function libraryBatchbarHTML() {
-    return batchbarHTML('lib');
-  }
-
   function batchToggleHTML(key, label) {
     return '<button class="btn btn-sm batch-toggle' + (ui.batchMode[key] ? ' active' : '') + '" data-action="batch-mode" data-key="' + key + '" aria-pressed="' + (ui.batchMode[key] ? 'true' : 'false') + '">' + icon('list') + (label || tr('select.m001')) + '</button>';
   }
@@ -2710,7 +2731,7 @@
     var title = key === 'pl'
       ? tr(hidden ? 'playlists.m089' : 'playlists.m088')
       : tr(hidden ? 'library.m148' : 'library.m147');
-    return '<button class="btn btn-sm side-toggle' + (hidden ? ' active' : '') + '" data-action="toggle-side-panel" data-key="' + key + '" aria-pressed="' + (hidden ? 'true' : 'false') + '" title="' + title + '" aria-label="' + title + '">' + icon('list') + '</button>';
+    return '<button class="btn btn-sm side-toggle' + (hidden ? ' active' : '') + '" data-action="toggle-side-panel" data-key="' + key + '" aria-pressed="' + (hidden ? 'true' : 'false') + '" title="' + title + '" aria-label="' + title + '">' + icon('panel-left') + '</button>';
   }
 
   function renderLibrary() {
@@ -2727,41 +2748,33 @@
       '<div class="page-head">' +
       '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + state.tracks.length + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div></div>' +
       '<div class="actions"><div class="common-tools">' +
-      sideToggleHTML('lib') + batchToggleHTML('lib') +
+      batchToggleHTML('lib') +
       '<button class="btn btn-sm" data-action="lib-refresh">' + icon('refresh') + tr('library.m083') + '</button>' +
       '</div><div class="page-actions">' +
-      '<button class="btn btn-sm" data-action="lib-settings">' + icon('settings') + tr('settings.m168') + '</button>' +
       '<button class="btn btn-sm" data-action="new-dir">' + icon('plus') + tr('library.m010') + '</button>' +
       '<button class="btn btn-sm" data-action="lib-upload">' + icon('upload') + tr('library.m011') + '</button>' +
       '</div></div></div>' +
-      '<div class="split' + (ui.sidePanels.lib ? ' side-hidden' : '') + '">' +
-      '<aside class="card panel tree-panel" data-side-panel="lib">' +
-      '<div class="panel-head tree-head"><div class="section-title">' + tr('library.m012') + '</div>' + batchToggleHTML('dirs', tr('library.m191')) + '</div>' +
-      '<div class="tree">' + treeHTML(null, 0) + '</div></aside>' +
-      '<section class="card" style="overflow:hidden">' +
-      '<div class="lib-crumb-row">' + libraryBreadcrumb() + '</div>' +
+      '<section class="card lib-card">' +
+      '<div class="lib-crumb-row">' + libraryBreadcrumb() +
+      '<button class="btn-icon lib-dir-more" data-action="dir-more" data-dir="' + esc(ui.libraryDir) + '" title="' + tr('library.m071') + '">' + icon('more') + '</button>' +
+      '</div>' +
       '<div class="panel-head" style="gap:12px;flex-wrap:wrap">' +
       '<div class="search grow" style="max-width:300px">' + icon('search') + '<input class="input" id="lib-search" placeholder="' + tr('library.m169') + '" value="' + esc(ui.search) + '"></div>' +
       '<select class="select" id="lib-sort" style="max-width:170px">' + sortOpts + '</select>' +
       '<span class="dim" style="font-size:12.5px" id="lib-visible-count">' + libraryVisibleTracks().length + ' ' + tr('library.m026') + '</span>' +
       '</div>' +
-      '<div class="tbl" data-lib-table>' +
-      '<div class="tbl-head"><div class="sel-head"></div>' + libraryHeadHTML() + '</div>' +
-      '<div id="lib-rows">' + tracksHTML() + '</div>' +
-      '</div>' +
-      '</section></div>' +
-      batchbarSlot('lib') + batchbarSlot('dirs');
+      '<div class="lib-list" id="lib-rows">' + libraryListHTML() + '</div>' +
+      '</section>' +
+      batchbarSlot('lib');
     adminShell('library', content);
-    applyLibraryColVars();
-    bindLibraryColResize();
   }
 
   function refreshLibraryRows() {
     var box = $('#lib-rows');
     if (!box) { renderLibrary(); return; }
-    box.innerHTML = tracksHTML();
+    box.innerHTML = libraryListHTML();
     var count = $('#lib-visible-count');
-    if (count) count.textContent = $$('#lib-rows .tbl-row').length + ' ' + tr('library.m026');
+    if (count) count.textContent = libraryVisibleTracks().length + ' ' + tr('library.m026');
     syncSelectionUI('lib');
   }
 
@@ -2781,39 +2794,6 @@
       ui.searchResults = (res.tracks || []).map(adaptTrack);
       refreshLibraryRows();
     }).catch(function (e) { toast(e.message); });
-  }
-
-  function openLibrarySettings() {
-    var display = state.settings.libraryDisplay || {};
-    var on = function (value, fallback) { return value === undefined ? fallback : !!value; };
-    openModal(
-      modalHead(tr('library.m171'), tr('library.m172')) +
-      '<div class="modal-body">' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m173') + '</b><span>' + tr('library.m154') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-artist"' + (on(display.artist, true) ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m174') + '</b><span>' + tr('library.m156') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-album"' + (on(display.album, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m017') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-bitrate"' + (on(display.bitrate, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m018') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-duration"' + (on(display.duration, true) ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m019') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-added"' + (on(display.added, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button><button class="btn btn-primary" data-action="lib-settings-save">' + tr('library.m146') + '</button></div>'
-    );
-  }
-
-  async function saveLibrarySettings() {
-    state.settings.libraryDisplay = {
-      artist: !!($('#lib-set-artist') || {}).checked,
-      album: !!($('#lib-set-album') || {}).checked,
-      bitrate: !!($('#lib-set-bitrate') || {}).checked,
-      duration: !!($('#lib-set-duration') || {}).checked,
-      added: !!($('#lib-set-added') || {}).checked,
-      version: 1
-    };
-    try {
-      var ok = await persistSettingsNow();
-      if (!ok) return;
-      closeModal();
-      render();
-    } catch (e) { toast(e.message); }
   }
 
   function openLibTarget(move) {
@@ -2864,7 +2844,7 @@
     var ids = Object.keys(ui.selected);
     if (!ids.length) return;
     openModal(
-      modalHead(tr('library.m153'), tr('library.m175', { n: ids.length })) +
+      retranscodeHead(tr('library.m175', { n: ids.length })) +
       '<div class="modal-body"><div class="field"><label for="lib-retrans-rate">' + tr('library.m179') + '</label><select class="select" id="lib-retrans-rate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select></div>' +
       '<p class="hint">' + tr('library.m180') + '</p><p class="hint" id="lib-retrans-error" style="color:var(--danger);min-height:16px"></p></div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-ok">' + tr('library.m181') + '</button></div>'
@@ -2895,59 +2875,6 @@
       toast(tr('library.m183'));
       render();
     } catch (e) { toast(e.message); }
-  }
-
-  function openDirsTarget() {
-    var ids = Object.keys(ui.dirSelected).map(Number).filter(function (n) { return !isNaN(n); });
-    if (!ids.length) return;
-    var opts = '<option value="">' + tr('library.m190') + '</option>' + state.dirs.map(function (d) {
-      return '<option value="' + d.dirId + '">' + esc(d.id) + '</option>';
-    }).join('');
-    openModal(
-      modalHead(tr('library.m150'), tr('library.m184', { n: ids.length })) +
-      '<div class="modal-body"><div class="field"><label for="dirs-target">' + tr('library.m176') + '</label><select class="select" id="dirs-target">' + opts + '</select></div>' +
-      '<p class="hint" id="dirs-target-error" style="color:var(--danger);min-height:16px"></p></div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="dirs-target-ok">' + tr('library.m146') + '</button></div>'
-    );
-  }
-
-  async function doDirsTarget() {
-    var ids = Object.keys(ui.dirSelected).map(Number).filter(function (n) { return !isNaN(n); });
-    var raw = ($('#dirs-target') || {}).value || '';
-    var target = raw ? Number(raw) : null;
-    if (!ids.length || (raw && isNaN(target))) return;
-    try {
-      var res = await api('/api/admin/dirs/batch-move', { method: 'POST', body: { ids: ids, parentId: target } });
-      var failed = (res.results || []).filter(function (r) { return !r.ok; }).length;
-      var moved = (res.results || []).length - failed;
-      ui.dirSelected = {};
-      ui.batchMode.dirs = false;
-      await Promise.all([refreshDirs(), refreshTracks()]);
-      closeModal();
-      toast(tr('library.m185', { n: moved, failed: failed }));
-      render();
-    } catch (e) {
-      var err = $('#dirs-target-error');
-      if (err) err.textContent = e.message;
-    }
-  }
-
-  function openDirsBatchDelete() {
-    var ids = Object.keys(ui.dirSelected).map(Number).filter(function (n) { return !isNaN(n); });
-    if (!ids.length) return;
-    confirmBox(tr('library.m151'), tr('library.m186', { n: ids.length }), tr('library.m105'), true, async function (ok) {
-      if (!ok) return;
-      try {
-        var res = await api('/api/admin/dirs/batch-delete', { method: 'POST', body: { ids: ids, mode: 'delete' } });
-        var failed = (res.results || []).filter(function (r) { return !r.ok; }).length;
-        var done = (res.results || []).length - failed;
-        ui.dirSelected = {};
-        ui.batchMode.dirs = false;
-        await refreshAdmin();
-        toast(tr('library.m187', { n: done, failed: failed }));
-        render();
-      } catch (e) { toast(e.message); }
-    });
   }
 
   function libraryUpload() {
@@ -3248,7 +3175,6 @@
     var id = parent ? parent + '/' + name : name;
     if (state.dirs.some(function (d) { return d.id === id; })) { $('#de').textContent = tr('library.m069'); return; }
     state.dirs.push({ id: id, name: name, parent: parent || null });
-    if (parent) ui.openDirs[parent] = true;
     ui.libraryDir = id;
     save();
     closeModal();
@@ -3300,10 +3226,10 @@
       chooseOriginalUpload(id);
       return;
     }
-    openModal(
+    pushModal(
       modalHead(tr('library.m109'), esc(track.title)) +
       '<div class="modal-body">' + originalInfoHTML(ui.originalInfo) + '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="lib-original-back" data-id="' + id + '">' + tr('library.m194') + '</button><button class="btn btn-primary" data-action="modal-close">' + tr('library.m079') + '</button></div>',
+      '<div class="modal-foot"><button class="btn btn-primary" data-action="modal-close">' + tr('library.m079') + '</button></div>',
       true
     );
   }
@@ -3637,7 +3563,8 @@
     return '<div class="card settings-section">' + playSettingsBlocks() + '</div>';
   }
 
-  function openQueueSettings() {
+  function openQueueSettings(keepCacheSnapshot) {
+    if (!keepCacheSnapshot) ui.queueCacheOriginal = state.settings.cacheSeconds;
     openModal(
       modalHead(tr('queue.m050'), tr('queue.m051')) +
       '<div class="modal-body">' + playSettingsBlocks() + '</div>' +
@@ -3646,7 +3573,23 @@
     );
   }
 
+  function confirmLargeCache() {
+    var seconds = Number(state.settings.cacheSeconds) || 180;
+    if (seconds <= 150) return Promise.resolve(true);
+    return new Promise(function (resolve) {
+      confirmBox(tr('queue.m053'), tr('queue.m054'), tr('queue.m055'), false, function (ok) {
+        resolve(!!ok);
+      });
+    });
+  }
+
   async function saveQueueSettings() {
+    clearTimeout(adminState.settingsTimer);
+    if (!(await confirmLargeCache())) {
+      state.settings.cacheSeconds = ui.queueCacheOriginal;
+      openQueueSettings();
+      return;
+    }
     var ok = await persistSettingsNow();
     if (!ok) return;
     closeModal();
@@ -4063,13 +4006,13 @@
       case 'queue-play-toggle': queuePlayToggle(); break;
       case 'cache-mode-setting':
         state.settings.cacheMode = el.getAttribute('data-mode') === 'immediate' ? 'immediate' : 'deferred';
-        persistSettingsNow();
         if ($('#veil-root .modal')) {
-          if (routeName() === 'admin/queue') openQueueSettings();
+          if (routeName() === 'admin/queue') openQueueSettings(true);
           else if (routeName() === 'admin/import') openImportSettings();
-        } else {
-          render();
+          break;
         }
+        persistSettingsNow();
+        render();
         toast(state.settings.cacheMode === 'immediate' ? tr('events.m001') : tr('events.m002'));
         break;
       case 'copy-repo':
@@ -4163,11 +4106,6 @@
         ui.selAnchor.lib = null;
         render();
         break;
-      case 'lib-toggle':
-        var d = el.getAttribute('data-dir');
-        ui.openDirs[d] = !ui.openDirs[d];
-        render();
-        break;
       case 'toggle-side-panel':
         var panelKey = el.getAttribute('data-key');
         ui.sidePanels[panelKey] = !ui.sidePanels[panelKey];
@@ -4199,9 +4137,6 @@
       case 'batch-retranscode': openLibRetranscode(); break;
       case 'lib-target-ok': doLibTarget(); break;
       case 'lib-retrans-ok': doLibRetranscode(); break;
-      case 'dirs-batch-move': openDirsTarget(); break;
-      case 'dirs-target-ok': doDirsTarget(); break;
-      case 'dirs-batch-delete': openDirsBatchDelete(); break;
       case 'track-retry-upload': retryTrackUpload(id); break;
       case 'track-queue':
         queueAdd([{ trackId: id }]);
@@ -4209,7 +4144,6 @@
         break;
       case 'lib-more': openLibMore(id); break;
       case 'lib-original-open': openOriginalSourceModal(id); break;
-      case 'lib-original-back': openLibMore(id); break;
       case 'lib-save-meta': saveLibMeta(id); break;
       case 'lib-more-playlist':
         closeModal(); openPlaylistPicker([id]);
@@ -4256,8 +4190,6 @@
           toast(tr('library.m084'));
         }).catch(function (e) { toast(e.message); });
         break;
-      case 'lib-settings': openLibrarySettings(); break;
-      case 'lib-settings-save': saveLibrarySettings(); break;
       case 'lib-breadcrumb':
         ui.libraryDir = el.getAttribute('data-dir') || '';
         ui.search = '';
@@ -4815,7 +4747,6 @@
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
       displayOrder: s.displayOrder, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
       idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
-      libraryDisplay: s.libraryDisplay || { artist: true, album: false, bitrate: false, duration: true, added: false, version: 1 },
       appearance: {
         mode: s.appearance.mode,
         font: {
@@ -4877,6 +4808,7 @@
     if (!t || !t.hasAttribute) return;
     if (t.hasAttribute('data-setting')) {
       var key = t.getAttribute('data-setting');
+      if (key === 'cacheSeconds' && $('#veil-root .veil')) return;
       if (key === 'playPassword') {
         savePlayPassword(t.value);
         t.value = '';
@@ -4985,6 +4917,9 @@
       animation: 150,
       draggable: '.queue-row',
       filter: 'button',
+      delay: 260,
+      delayOnTouchOnly: true,
+      touchStartThreshold: 4,
       onEnd: function (evt) {
         if (evt.oldIndex === evt.newIndex) return;
         var items = state.queue.slice();
@@ -5186,6 +5121,9 @@
       animation: 150,
       draggable: '.pl-row',
       filter: 'button, input, label',
+      delay: 260,
+      delayOnTouchOnly: true,
+      touchStartThreshold: 4,
       multiDrag: !!ui.batchMode.pl,
       selectedClass: 'pl-selected',
       onSelect: function (evt) {
@@ -5241,7 +5179,6 @@
     try {
       var res = await api('/api/admin/dirs', { method: 'POST', body: { name: name, parentId: parent ? parent.dirId : null } });
       state.dirs = adaptDirs((await api('/api/admin/dirs')).dirs || []);
-      if (parentPath) ui.openDirs[parentPath] = true;
       ui.libraryDir = res.dir ? res.dir.path : name;
       closeModal();
       toast(tr('library.m070') + ' ' + ui.libraryDir);
@@ -5289,7 +5226,6 @@
     try {
       var res = await api('/api/admin/dirs/' + dir.dirId, { method: 'PATCH', body: { name: name, parentId: parent ? parent.dirId : null } });
       await Promise.all([refreshDirs(), refreshTracks()]);
-      if (parentPath) ui.openDirs[parentPath] = true;
       ui.libraryDir = res.dir ? res.dir.path : path;
       closeModal();
       toast(tr('library.m096'));
@@ -5456,6 +5392,10 @@
       String(a.album || '').trim() === String(b.album || '').trim();
   }
 
+  function retranscodeHead(sub) {
+    return modalHead(tr('library.m153'), sub || tr('library.m180'));
+  }
+
   async function retranscodeTrack(id) {
     var track = trackById(id);
     if (!track) return;
@@ -5473,7 +5413,11 @@
     var current = { title: track.title, artist: track.artist, album: track.album };
     var conflict = !!original && !sameMetadata(current, original);
     ui.retransMeta = { id: id, current: current, original: original };
-    var body = '<div class="field"><label for="rt-bitrate">' + tr('library.m179') + '</label><select class="select" id="rt-bitrate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select><span class="hint">' + tr('library.m180') + '</span></div>';
+    var body = '';
+    if (conflict) {
+      body += '<div class="set-block"><h3>' + tr('library.m136') + '</h3><p class="hint">' + tr('library.m137') + '</p></div>';
+    }
+    body += '<div class="field"><label for="rt-bitrate">' + tr('library.m179') + '</label><select class="select" id="rt-bitrate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select></div>';
     if (conflict) {
       body += '<div class="kv-list">' +
         '<div class="kv-row"><span>' + tr('library.m138') + '</span><b>' + esc(current.title || '-') + '</b></div>' +
@@ -5489,7 +5433,7 @@
         '<div class="field"><label for="rt-album">' + tr('library.m074') + '</label><input class="input" id="rt-album" value="' + esc(current.album) + '"></div>';
     }
     openModal(
-      modalHead(tr('library.m136'), tr('library.m137')) +
+      retranscodeHead() +
       '<div class="modal-body">' + body + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-start">' + tr('library.m077') + '</button></div>',
       true
@@ -6318,9 +6262,16 @@
 
   function startPoller() {
     var playCounter = 0;
+    ui.tickTimer = setInterval(tick, 1000);
     setInterval(function () {
-      if (document.hidden) return;
       var r = routeName();
+      if (document.hidden) {
+        if (r === 'play') {
+          playCounter += 1;
+          if (playCounter % 15 === 0) pingPlay();
+        }
+        return;
+      }
       if (r === 'play') {
         playCounter += 1;
         if (playCounter % 2 === 0) pingPlay();
@@ -6329,6 +6280,18 @@
       }
     }, 1000);
   }
+
+  document.addEventListener('visibilitychange', function () {
+    if (document.hidden) return;
+    if (routeName() === 'play') pingPlay();
+    updateMediaSession();
+  });
+
+  window.addEventListener('pageshow', function (e) {
+    if (!e.persisted || routeName() !== 'play') return;
+    destroyPlayer();
+    pingPlay();
+  });
 
   window.addEventListener('pagehide', leavePresence);
   boot();

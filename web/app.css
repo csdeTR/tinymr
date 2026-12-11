@@ -532,6 +532,7 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .page-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 18px; flex-wrap: wrap; margin-bottom: 20px; }
 .page-head h1 { font-size: 22px; font-weight: 600; }
 .page-head .sub { margin-top: 5px; color: var(--muted); font-size: 13px; }
+.page-head-lead { display: flex; align-items: flex-start; gap: 10px; min-width: 0; }
 .page-head .actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 .common-tools, .page-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .page-actions { padding-left: 10px; border-left: 1px solid var(--line); }
@@ -687,6 +688,7 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
   border-bottom: 1px solid var(--line);
   font-size: 13.5px;
   cursor: grab;
+  -webkit-touch-callout: none;
 }
 .pl-row:hover { background: var(--panel); }
 .pl-row:active { cursor: grabbing; }
@@ -699,6 +701,13 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .pl-row .info b { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pl-row .info .line { font-size: 12.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.2; }
 .pl-row .ops { display: flex; justify-content: flex-end; gap: 1px; }
+.lib-card { overflow: hidden; }
+.lib-folder-row { cursor: default; }
+.lib-folder-main { grid-column: 2 / -2; display: flex; align-items: center; gap: 10px; min-width: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; cursor: pointer; padding: 0; }
+.lib-folder-main > svg, .lib-up-icon svg, .lib-icon svg { width: 17px; height: 17px; flex: none; color: var(--muted); }
+.lib-folder-main .info b { font-weight: 500; }
+.lib-up-icon { display: inline-flex; align-items: center; }
+.lib-dir-more { margin-left: auto; }
 .batch-active .pl-row { grid-template-columns: 22px 26px minmax(0, 1fr) 96px; }
 
 /* ---------- 队列 ---------- */
@@ -723,7 +732,10 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
   padding: 8px 14px;
   border-bottom: 1px solid var(--line);
   font-size: 13.5px;
+  cursor: grab;
+  -webkit-touch-callout: none;
 }
+.queue-row:active { cursor: grabbing; }
 .queue-row:hover { background: var(--panel); }
 .queue-row .pos { font-family: var(--mono); font-size: 12px; color: var(--text-2); }
 .queue-row .info { display: flex; flex-direction: column; gap: 0; min-width: 0; line-height: 1.25; }
@@ -892,6 +904,7 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 
 .veil { position: fixed; inset: 0; z-index: 60; display: grid; place-items: center; padding: 20px; background: rgba(4, 4, 8, 0.62); animation: tmr-veil-in 0.18s ease both; }
 .modal { width: 100%; max-width: 480px; max-height: 86dvh; overflow: auto; border-radius: 16px; border: 1px solid var(--line-strong); background: var(--modal-bg); box-shadow: var(--shadow); animation: tmr-modal-in 0.2s ease both; }
+.veil.stacked-under { background: rgba(4, 4, 8, 0.35); pointer-events: none; }
 .veil.leaving { animation: tmr-veil-out 0.18s ease both; }
 .veil.leaving .modal { animation: tmr-modal-out 0.18s ease both; }
 .modal.wide { max-width: 620px; }

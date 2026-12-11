@@ -6,7 +6,7 @@ import (
 	"time"
 )
 
-const presenceTTL = 30 * time.Second
+const presenceTTL = 90 * time.Second
 
 type Listener struct {
 	ID        string `json:"id"`
