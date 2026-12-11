@@ -164,6 +164,47 @@ func TestSettingsPartialPatchKeepsFields(t *testing.T) {
 	}
 }
 
+func TestSettingsCacheExtended(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+
+	patch := func(body string) *httptest.ResponseRecorder {
+		req := jsonRequest("PATCH", "/api/admin/settings", []byte(body), admin)
+		res := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(res, req)
+		return res
+	}
+	res := patch(`{"cacheSeconds":3601,"cacheExtended":true}`)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("3601 status = %d body=%s", res.Code, res.Body.String())
+	}
+	res = patch(`{"cacheSeconds":601,"cacheExtended":true}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("601 with extended status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings settings.Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Settings.CacheSeconds != 601 || !payload.Settings.CacheExtended {
+		t.Fatalf("extended cache not saved: %+v", payload.Settings)
+	}
+
+	// 旧页面只会发送 cacheSeconds，超过 600 时按扩展窗口兼容。
+	res = patch(`{"cacheSeconds":1800}`)
+	if res.Code != http.StatusOK {
+		t.Fatalf("legacy cache payload status = %d body=%s", res.Code, res.Body.String())
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload.Settings.CacheSeconds != 1800 || !payload.Settings.CacheExtended {
+		t.Fatalf("legacy cache payload not accepted: %+v", payload.Settings)
+	}
+}
+
 func TestPingTracksListeners(t *testing.T) {
 	srv := newTestServer(t)
 	admin := setupAdmin(t, srv)

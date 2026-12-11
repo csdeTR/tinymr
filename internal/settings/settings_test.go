@@ -49,6 +49,48 @@ func TestLoadSave(t *testing.T) {
 	}
 }
 
+func TestCacheExtendedValidation(t *testing.T) {
+	s := settings.Default()
+	if s.CacheExtended {
+		t.Fatal("cache extended should default to false")
+	}
+	s.CacheSeconds = 600
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s.CacheSeconds = 601
+	if err := s.Validate(); err == nil {
+		t.Fatal("cache window above 600 without extended was accepted")
+	}
+	s.CacheExtended = true
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s.CacheSeconds = 3601
+	if err := s.Validate(); err == nil {
+		t.Fatal("cache window above 3600 was accepted")
+	}
+}
+
+func TestLoadMigratesExtendedCache(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, settings.Key, `{"cacheSeconds":1800}`); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.CacheSeconds != 1800 || !loaded.CacheExtended {
+		t.Fatalf("legacy cache window not migrated: %+v", loaded)
+	}
+}
+
 func TestValidationRanges(t *testing.T) {
 	cases := []func(*settings.Settings){
 		func(s *settings.Settings) { s.CacheSeconds = 10 },

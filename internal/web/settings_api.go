@@ -26,6 +26,10 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &next) {
 			return
 		}
+		// 旧页面没有 cacheExtended，超过 600 秒的请求按扩展窗口处理，避免升级后保存失败。
+		if next.CacheSeconds > 600 && !next.CacheExtended {
+			next.CacheExtended = true
+		}
 		preserveSecrets(&next, current)
 		fallbackKeepStorage(&next)
 		hash, hashErr := s.store.Setting(ctx, store.KeyPlayPasswordHash)

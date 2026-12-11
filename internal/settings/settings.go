@@ -67,6 +67,7 @@ type Settings struct {
 	Language            string     `json:"language"`
 	Bitrate             int        `json:"bitrate"`
 	CacheSeconds        int        `json:"cacheSeconds"`
+	CacheExtended       bool       `json:"cacheExtended"`
 	CacheMode           string     `json:"cacheMode"`
 	PlayPasswordOn      bool       `json:"playPasswordOn"`
 	AutoShuffle         bool       `json:"autoShuffle"`
@@ -147,6 +148,10 @@ func Load(ctx context.Context, db *sql.DB) (Settings, error) {
 	}
 	if err := json.Unmarshal([]byte(raw), &s); err != nil {
 		return Settings{}, fmt.Errorf("parse settings: %w", err)
+	}
+	// 旧数据没有 cacheExtended，超过 600 秒的窗口在升级后自动获得扩展权限。
+	if s.CacheSeconds > 600 {
+		s.CacheExtended = true
 	}
 	s.normalize()
 	return s, nil
@@ -251,6 +256,9 @@ func (s Settings) Validate() error {
 	}
 	if s.CacheSeconds < 60 || s.CacheSeconds > 3600 {
 		return errors.New("cache_seconds must be between 60 and 3600")
+	}
+	if !s.CacheExtended && s.CacheSeconds > 600 {
+		return errors.New("cache_seconds above 600 requires cache_extended")
 	}
 	if s.CacheMode != "deferred" && s.CacheMode != "immediate" {
 		return errors.New("cache_mode must be deferred or immediate")
