@@ -600,7 +600,7 @@
       "settings.m147": "重置演示数据",
       "settings.m148": "清空本机保存的全部状态",
       "settings.m149": "重置",
-      "settings.m150": "持续在线电台的形态参考",
+      "settings.m150": "项目大部分功能与交互的基础",
       "settings.m151": "浏览器",
       "settings.m152": "播放",
       "settings.m153": "拖拽排序",
