@@ -293,6 +293,28 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .np-sub { font-size: 12.5px; line-height: 1.15; color: rgba(255, 255, 255, 0.82); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .np-line { font-size: 16px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 
+.play-state {
+  position: absolute;
+  top: 92px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  max-width: min(90vw, 560px);
+  padding: 9px 15px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 180, 107, 0.45);
+  background: rgba(28, 20, 12, 0.8);
+  color: #fff;
+  font-size: 12.5px;
+  line-height: 1.55;
+  text-align: center;
+  backdrop-filter: blur(12px);
+  pointer-events: none;
+}
+.play-state[hidden] { display: none; }
+.play-state.crit { border-color: rgba(255, 110, 110, 0.55); background: rgba(38, 12, 12, 0.84); }
+.play.idle .play-state { opacity: 0.32; }
+
 .online-globe {
   position: absolute;
   top: 20px;
@@ -1027,6 +1049,7 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
   .batch-active .import-row .fops { grid-column: 2 / 4; }
   .modal { max-width: 100%; }
   .play-top { top: 18px; max-width: 62vw; }
+  .play-state { top: 74px; max-width: 92vw; padding: 8px 12px; font-size: 12px; }
   .np-title { font-size: 15px; }
   .np-sub { font-size: 12px; }
   .np-line { font-size: 14px; }

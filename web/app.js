@@ -26,10 +26,36 @@
     } catch (e) { return 'live'; }
   }
 
-  var player = { playing: false, hls: null, mode: storedPlayerMode(), unlocked: false, loading: false, lastTrackId: '', offlineNotified: false };
+  var player = {
+    playing: false, hls: null, mode: storedPlayerMode(), unlocked: false, loading: false,
+    lastTrackId: '', offlineNotified: false, wantPlay: false, conn: 'ok',
+    offlineSince: 0, lastProgressAt: 0, lastTime: 0, stalledSince: 0,
+    reconnectBusy: false, nextProbeAt: 0, probeFailures: 0, pingFailures: 0, rebuildAt: 0, lastFragSN: 0,
+    cacheSession: false
+  };
   var audioEl = null;
   var UPLOAD_WARN_FILES = 100;
   var UPLOAD_WARN_BYTES = 325 * 1024 * 1024;
+
+  var LOCAL_CACHE_KEY = 'tmr.localCache';
+  var PLAY_TABS_KEY = 'tmr.playTabs';
+  var CACHE_CLEAR_PENDING = 'tmr.cache.clearPending';
+  var CACHE_CLEAR_TOKEN = 'tmr.cache.clearToken';
+  var CACHE_DB_NAME = 'tmr-cache';
+  var CACHE_DB_VERSION = 1;
+  var CACHE_MAX_BYTES = 256 * 1024 * 1024;
+  var CACHE_TAB_TTL = 90 * 1000;
+  var localCache = {
+    enabled: false, memorySeconds: 60, supported: true, dbPromise: null,
+    gen: 0, active: false, prefetch: null, state: null, stats: { bytes: 0, stored: 0, total: 0, degraded: false },
+    clearToken: 0
+  };
+  var playTabs = { timer: null, registered: false, restore: false };
+  var cacheClear = { timer: null, deadline: 0 };
+  var cachePruneAt = 0;
+  var cacheWindowPruneAt = 0;
+  var cacheStatsAt = 0;
+
 
   async function api(path, options) {
     options = options || {};
@@ -81,6 +107,7 @@
     state.brand = pub.brand || DEFAULT_BRAND;
     var s = pub;
     s.aboutMarkdown = pub.pageInfo || '';
+    if (typeof s.cacheExtended !== 'boolean') s.cacheExtended = false;
     if (!s.storages || !s.storages.length) {
       s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }];
     }
@@ -110,6 +137,18 @@
     });
     audioEl.addEventListener('play', updateMediaSession);
     audioEl.addEventListener('pause', updateMediaSession);
+    audioEl.addEventListener('playing', function () {
+      player.lastProgressAt = Date.now();
+      player.stalledSince = 0;
+      updatePlayState();
+    });
+    audioEl.addEventListener('timeupdate', function () {
+      player.lastProgressAt = Date.now();
+      if (player.conn !== 'ok') updatePlayState();
+    });
+    audioEl.addEventListener('waiting', function () {
+      if (player.wantPlay && !player.stalledSince) player.stalledSince = Date.now();
+    });
     document.body.appendChild(audioEl);
     if ('mediaSession' in navigator) {
       try {
@@ -142,25 +181,33 @@
 
   function resumeAudio() {
     if (!state.current || !state.current.trackId) return;
-    if (!audioEl) { startAudio(); return; }
+    if (!audioEl || !player.hls) { startAudio(); return; }
+    player.wantPlay = true;
+    cancelCacheClear();
     if (player.hls) {
       try { player.hls.startLoad(); } catch (e) { /* 忽略 */ }
     }
+    if (player.mode === 'cache') {
+      cacheResumePrefetch();
+      if (player.conn !== 'ok') player.nextProbeAt = 0;
+    }
     audioEl.play().catch(function () {
       player.playing = false;
+      player.wantPlay = false;
       updatePlayButton();
       updateMediaSession();
     });
     player.playing = true;
     updatePlayButton();
     updateMediaSession();
+    updatePlayState();
   }
 
   function destroyPlayer() {
-    if (player.hls) {
-      try { player.hls.destroy(); } catch (e) { /* 忽略 */ }
-      player.hls = null;
-    }
+    destroyHlsOnly();
+    cancelCacheClear();
+    cacheStopPrefetch();
+    player.wantPlay = false;
     if (audioEl) {
       try { audioEl.pause(); } catch (e) { /* 忽略 */ }
       audioEl.removeAttribute('src');
@@ -191,7 +238,809 @@
     ui.idleTimer = null;
     ui.idleHidden = false;
     ui.dockActive = false;
+    playTabUnregister();
     leavePresence();
+  }
+
+  /* ---------- 浏览器本地缓存 ---------- */
+
+  function readLocalCacheSettings() {
+    try {
+      var raw = JSON.parse(localStorage.getItem(LOCAL_CACHE_KEY) || '{}');
+      localCache.enabled = !!raw.enabled;
+      localCache.memorySeconds = Math.max(30, Math.min(60, Number(raw.memorySeconds) || 60));
+    } catch (e) {
+      localCache.enabled = false;
+      localCache.memorySeconds = 60;
+    }
+  }
+
+  function writeLocalCacheSettings() {
+    try {
+      localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify({ enabled: localCache.enabled, memorySeconds: localCache.memorySeconds }));
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function cacheMemorySeconds() {
+    return localCache.enabled ? localCache.memorySeconds : 60;
+  }
+
+  function cacheOpenDB() {
+    if (!window.indexedDB) {
+      localCache.supported = false;
+      return Promise.reject(new Error('indexeddb unavailable'));
+    }
+    if (localCache.dbPromise) return localCache.dbPromise;
+    localCache.dbPromise = new Promise(function (resolve, reject) {
+      var req = indexedDB.open(CACHE_DB_NAME, CACHE_DB_VERSION);
+      req.onupgradeneeded = function () {
+        var db = req.result;
+        if (!db.objectStoreNames.contains('files')) db.createObjectStore('files', { keyPath: 'url' });
+        if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta', { keyPath: 'k' });
+      };
+      req.onsuccess = function () { resolve(req.result); };
+      req.onerror = function () {
+        localCache.dbPromise = null;
+        localCache.supported = false;
+        reject(req.error || new Error('indexeddb open failed'));
+      };
+    });
+    return localCache.dbPromise;
+  }
+
+  function cacheFileGet(url) {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('files', 'readonly').objectStore('files').get(url);
+        req.onsuccess = function () { resolve(req.result || null); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function cacheFilePut(rec) {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('files', 'readwrite');
+        tx.objectStore('files').put(rec);
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+        tx.onabort = function () { reject(tx.error || new Error('indexeddb abort')); };
+      });
+    });
+  }
+
+  function cacheAllFiles() {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('files', 'readonly').objectStore('files').getAll();
+        req.onsuccess = function () { resolve(req.result || []); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function cacheDeleteUrls(urls) {
+    if (!urls.length) return Promise.resolve();
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('files', 'readwrite');
+        var store = tx.objectStore('files');
+        urls.forEach(function (url) { store.delete(url); });
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  function cacheMetaGet(k) {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var req = db.transaction('meta', 'readonly').objectStore('meta').get(k);
+        req.onsuccess = function () { resolve(req.result ? req.result.v : null); };
+        req.onerror = function () { reject(req.error); };
+      });
+    });
+  }
+
+  function cacheMetaPut(k, v) {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction('meta', 'readwrite');
+        tx.objectStore('meta').put({ k: k, v: v });
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  function cacheClearStores() {
+    return cacheOpenDB().then(function (db) {
+      return new Promise(function (resolve, reject) {
+        var tx = db.transaction(['files', 'meta'], 'readwrite');
+        tx.objectStore('files').clear();
+        tx.objectStore('meta').clear();
+        tx.oncomplete = function () { resolve(); };
+        tx.onerror = function () { reject(tx.error); };
+      });
+    });
+  }
+
+  function cacheKey(url) {
+    try { return new URL(url, location.href).href; } catch (e) { return String(url || ''); }
+  }
+
+  function cacheTrackFromURL(url) {
+    var match = String(url || '').match(/\/api\/segment\/([^/]+)\//);
+    return match ? match[1] : '';
+  }
+
+  function cacheParseManifest(text, manifestUrl) {
+    var lines = String(text || '').split(/\r?\n/);
+    var seq = 0;
+    var entries = [];
+    var initUrls = [];
+    var currentInit = '';
+    var pendingDur = 0;
+    var pendingDisc = false;
+    var base = new URL(manifestUrl || '/api/stream/cache.m3u8', location.href).href;
+    lines.forEach(function (line) {
+      line = line.trim();
+      if (!line) return;
+      if (line.indexOf('#EXT-X-MEDIA-SEQUENCE:') === 0) {
+        seq = Number(line.slice(line.indexOf(':') + 1)) || 0;
+        return;
+      }
+      var mapMatch = line.match(/^#EXT-X-MAP:.*URI="([^"]+)"/);
+      if (mapMatch) {
+        currentInit = new URL(mapMatch[1], base).href;
+        if (initUrls.indexOf(currentInit) < 0) initUrls.push(currentInit);
+        return;
+      }
+      if (line === '#EXT-X-DISCONTINUITY') {
+        pendingDisc = true;
+        return;
+      }
+      if (line.indexOf('#EXTINF:') === 0) {
+        pendingDur = Number(line.slice(8).split(',')[0]) || 0;
+        return;
+      }
+      if (line.charAt(0) === '#') return;
+      var url = new URL(line, base).href;
+      entries.push({
+        url: url, sn: seq, dur: pendingDur, initUrl: currentInit,
+        trackId: cacheTrackFromURL(url), discontinuity: pendingDisc
+      });
+      seq += 1;
+      pendingDur = 0;
+      pendingDisc = false;
+    });
+    var totalSec = 0;
+    entries.forEach(function (entry) { totalSec += entry.dur; });
+    return {
+      url: base, text: String(text || ''), firstSeq: entries.length ? entries[0].sn : 0,
+      lastSeq: entries.length ? entries[entries.length - 1].sn : 0,
+      entries: entries, initUrls: initUrls, totalSec: totalSec
+    };
+  }
+
+  function cacheEntryForURL(url) {
+    var state = localCache.state;
+    if (!state) return null;
+    var key = cacheKey(url);
+    for (var i = 0; i < state.entries.length; i++) {
+      if (state.entries[i].url === key) return state.entries[i];
+    }
+    return null;
+  }
+
+  function cacheStatsWrite() {
+    localCache.stats.stored = localCache.stats.stored || 0;
+    cacheMetaPut('stats', localCache.stats).catch(function () {});
+  }
+
+  function cacheRecountStats() {
+    var now = Date.now();
+    if (now - cacheStatsAt < 1500) return;
+    cacheStatsAt = now;
+    cacheAllFiles().then(function (files) {
+      localCache.stats.stored = files.length;
+      localCache.stats.bytes = files.reduce(function (sum, f) { return sum + (Number(f.bytes) || 0); }, 0);
+      cacheStatsWrite();
+      updateLocalCacheUI();
+    }).catch(function () {});
+  }
+
+  function cacheQuotaCheck() {
+    if (!navigator.storage || !navigator.storage.estimate) return Promise.resolve(true);
+    return navigator.storage.estimate().then(function (est) {
+      var quota = Number(est.quota) || 0;
+      var usage = Number(est.usage) || 0;
+      var cap = quota ? Math.min(quota * 0.6, CACHE_MAX_BYTES) : CACHE_MAX_BYTES;
+      if (usage >= cap) {
+        localCache.stats.degraded = true;
+        cacheStopPrefetch();
+        updateLocalCacheUI();
+        return false;
+      }
+      return true;
+    }).catch(function () { return true; });
+  }
+
+  function cacheAcceptManifest(parsed) {
+    localCache.state = {
+      url: parsed.url, firstSeq: parsed.firstSeq, lastSeq: parsed.lastSeq,
+      entries: parsed.entries, initUrls: parsed.initUrls, totalSec: parsed.totalSec, updatedAt: Date.now()
+    };
+    localCache.stats.total = parsed.entries.length + parsed.initUrls.length;
+    cacheMetaPut('manifest', { url: parsed.url, text: parsed.text, at: Date.now() }).catch(function () {});
+    cacheMetaPut('state', localCache.state).catch(function () {});
+    cachePruneWindow(parsed);
+    cacheEnqueueManifest(parsed);
+    updateLocalCacheUI();
+  }
+
+  function cacheManifestArrived(text, url) {
+    if (!localCache.enabled || !localCache.supported) return;
+    var parsed = cacheParseManifest(text, url);
+    if (!parsed.entries.length) return;
+    cacheAcceptManifest(parsed);
+  }
+
+  function cachePruneWindow(parsed) {
+    var now = Date.now();
+    if (now - cacheWindowPruneAt < 8000) return;
+    cacheWindowPruneAt = now;
+    var keep = {};
+    parsed.entries.forEach(function (entry) { keep[entry.url] = true; });
+    parsed.initUrls.forEach(function (url) { keep[url] = true; });
+    if (localCache.prefetch) {
+      localCache.prefetch.queue = localCache.prefetch.queue.filter(function (item) { return keep[item.url]; });
+      var queued = {};
+      localCache.prefetch.queue.forEach(function (item) { queued[item.url] = true; });
+      localCache.prefetch.queued = queued;
+    }
+    cacheAllFiles().then(function (files) {
+      var dropped = files.filter(function (f) { return !keep[f.url]; });
+      var drop = dropped.map(function (f) { return f.url; });
+      if (drop.length) {
+        var bytes = dropped.reduce(function (sum, f) { return sum + (Number(f.bytes) || 0); }, 0);
+        cacheDeleteUrls(drop).then(function () {
+          localCache.stats.stored = Math.max(0, (localCache.stats.stored || 0) - drop.length);
+          localCache.stats.bytes = Math.max(0, (localCache.stats.bytes || 0) - bytes);
+          cacheStatsWrite();
+          updateLocalCacheUI();
+        }).catch(function () {});
+      }
+    }).catch(function () {});
+  }
+
+  function cachePrunePlayed(sn) {
+    if (!sn) return;
+    var now = Date.now();
+    if (now - cachePruneAt < 30000) return;
+    cachePruneAt = now;
+    cacheAllFiles().then(function (files) {
+      var drop = [];
+      var redo = [];
+      var liveTracks = {};
+      files.forEach(function (f) {
+        if (f.kind === 'seg' && Number(f.seq) < sn - 2) { drop.push(f.url); redo.push(f); return; }
+        if (f.kind === 'seg') liveTracks[f.trackId] = true;
+      });
+      files.forEach(function (f) {
+        if (f.kind === 'init' && !liveTracks[f.trackId]) { drop.push(f.url); redo.push(f); }
+      });
+      if (drop.length) {
+        var bytes = redo.reduce(function (sum, f) { return sum + (Number(f.bytes) || 0); }, 0);
+        cacheDeleteUrls(drop).then(function () {
+          localCache.stats.stored = Math.max(0, (localCache.stats.stored || 0) - drop.length);
+          localCache.stats.bytes = Math.max(0, (localCache.stats.bytes || 0) - bytes);
+          cacheStatsWrite();
+          updateLocalCacheUI();
+        }).catch(function () {});
+      }
+    }).catch(function () {});
+  }
+
+  function cacheEnqueueManifest(parsed) {
+    if (!localCache.enabled || !localCache.supported || !parsed || localCache.stats.degraded) return;
+    if (!localCache.prefetch) {
+      localCache.prefetch = { queue: [], queued: {}, running: false, generation: localCache.gen };
+    }
+    var pf = localCache.prefetch;
+    var seen = {};
+    function push(url, kind, entry) {
+      if (!url || seen[url] || pf.queued[url]) return;
+      seen[url] = true;
+      pf.queued[url] = true;
+      pf.queue.push({
+        url: url, kind: kind, trackId: entry ? entry.trackId : cacheTrackFromURL(url),
+        seq: entry ? entry.sn : 0, dur: entry ? entry.dur : 0
+      });
+    }
+    parsed.initUrls.forEach(function (url) { push(url, 'init', null); });
+    parsed.entries.forEach(function (entry) { push(entry.url, 'seg', entry); });
+    localCache.active = true;
+    cacheRunPrefetch();
+  }
+
+  function cacheRunPrefetch() {
+    var pf = localCache.prefetch;
+    if (!pf || pf.running || !localCache.active || !localCache.enabled) return;
+    pf.running = true;
+    pf.generation = localCache.gen;
+    var gen = localCache.gen;
+    var workers = [];
+    for (var w = 0; w < 3; w++) workers.push(cachePrefetchWorker(gen));
+    Promise.all(workers).then(function () {
+      if (pf.generation === gen) pf.running = false;
+      if (localCache.active && pf.queue.length && pf.generation === gen) cacheRunPrefetch();
+    }).catch(function () {
+      if (pf.generation === gen) pf.running = false;
+    });
+  }
+
+  async function cachePrefetchWorker(gen) {
+    var pf = localCache.prefetch;
+    while (pf && pf.generation === gen && localCache.gen === gen && localCache.active && localCache.enabled && pf.queue.length) {
+      var item = pf.queue.shift();
+      if (!item) break;
+      try {
+        var existing = await cacheFileGet(cacheKey(item.url));
+        if (!existing) {
+          var res = await fetch(item.url, { credentials: 'same-origin' });
+          if (!res.ok) throw new Error('segment ' + res.status);
+          var blob = await res.blob();
+          if (localCache.gen !== gen || !localCache.active) return;
+          var rec = {
+            url: item.url, trackId: item.trackId, kind: item.kind, seq: item.seq,
+            dur: item.dur, blob: blob, bytes: blob.size, fetchedAt: Date.now()
+          };
+          await cacheFilePut(rec);
+          if (localCache.gen !== gen || !localCache.active) {
+            cacheDeleteUrls([rec.url]).catch(function () {});
+            return;
+          }
+          cacheRecountStats();
+          if (localCache.stats.stored % 20 === 0) {
+            cacheStatsWrite();
+            updateLocalCacheUI();
+            if (!(await cacheQuotaCheck())) return;
+          }
+        }
+      } catch (e) {
+        localCache.stats.lastErr = String(e && e.message || e);
+        if (e && (e.name === 'QuotaExceededError' || /quota/i.test(String(e.message || '')))) {
+          localCache.stats.degraded = true;
+          cacheStopPrefetch();
+          updateLocalCacheUI();
+        }
+      }
+      delete pf.queued[item.url];
+    }
+    cacheStatsWrite();
+    updateLocalCacheUI();
+  }
+
+  function cacheStopPrefetch() {
+    localCache.active = false;
+    localCache.gen += 1;
+    if (localCache.prefetch) {
+      localCache.prefetch.queue = [];
+      localCache.prefetch.queued = {};
+      localCache.prefetch.running = false;
+    }
+  }
+
+  function cacheResumePrefetch() {
+    if (!localCache.enabled || !localCache.supported || !localCache.state) return;
+    localCache.active = true;
+    localCache.gen += 1;
+    cacheEnqueueManifest(localCache.state);
+  }
+
+  function cacheStoredRemainingSec() {
+    var st = localCache.state;
+    if (!st || !st.entries || !st.entries.length) return 0;
+    var sn = Number(player.lastFragSN) || 0;
+    var total = 0;
+    var found = false;
+    for (var i = 0; i < st.entries.length; i++) {
+      var entry = st.entries[i];
+      if (!sn || entry.sn >= sn) {
+        total += Number(entry.dur) || 0;
+        found = true;
+      }
+    }
+    return found ? Math.ceil(total) : Math.ceil(Number(st.totalSec) || 0);
+  }
+
+  function cacheBufferedAhead() {
+    if (!audioEl || !audioEl.buffered || !audioEl.buffered.length) return 0;
+    try {
+      var t = audioEl.currentTime;
+      for (var i = audioEl.buffered.length - 1; i >= 0; i--) {
+        if (audioEl.buffered.start(i) <= t + 0.25 && audioEl.buffered.end(i) >= t) {
+          return Math.max(0, audioEl.buffered.end(i) - t);
+        }
+      }
+    } catch (e) { /* 忽略 */ }
+    return 0;
+  }
+
+  function cacheUpdateFromFrag(frag) {
+    if (!frag) return;
+    if (frag.sn !== undefined) player.lastFragSN = Number(frag.sn) || player.lastFragSN;
+    if (localCache.enabled && localCache.state) cachePrunePlayed(player.lastFragSN);
+  }
+
+  function cacheLoaderStats() {
+    return {
+      aborted: false, loaded: 0, retry: 0, total: 0, chunkCount: 0, bwEstimate: 2000000,
+      loading: { start: 0, first: 0, end: 0 },
+      parsing: { start: 0, end: 0 }, buffering: { start: 0, first: 0, end: 0 }
+    };
+  }
+
+  function cacheMarkStats(stats, bytes, fromCache) {
+    var now = performance.now();
+    stats.loaded = bytes || 0;
+    stats.total = bytes || 0;
+    stats.chunkCount = 1;
+    stats.loading.start = stats.loading.start || now;
+    stats.loading.first = now;
+    stats.loading.end = now;
+    if (!fromCache) stats.bwEstimate = Math.max(200000, (bytes || 1) * 8);
+  }
+
+  function cacheLoaderError(callbacks, context, stats, code, text) {
+    stats.loading.end = performance.now();
+    callbacks.onError({ url: context.url, code: code || 0, text: text || 'network error' }, context, null, stats);
+  }
+
+  function CachePlaylistLoader(config) {
+    this.config = config || {};
+    this.context = null;
+    this.stats = cacheLoaderStats();
+    this.dead = false;
+    this.ctrl = null;
+  }
+  CachePlaylistLoader.prototype.load = function (context, config, callbacks) {
+    var self = this;
+    self.context = context;
+    self.dead = false;
+    self.stats = cacheLoaderStats();
+    self.stats.loading.start = performance.now();
+    if (self.ctrl) { try { self.ctrl.abort(); } catch (e) {} }
+    self.ctrl = window.AbortController ? new AbortController() : null;
+    function fromCache() {
+      return cacheMetaGet('manifest').then(function (rec) {
+        if (self.dead) return;
+        if (!rec || !rec.text) return cacheLoaderError(callbacks, context, self.stats, 0, 'offline');
+        cacheMarkStats(self.stats, rec.text.length, true);
+        callbacks.onSuccess({ url: context.url, data: rec.text, code: 200 }, self.stats, context, null);
+      }).catch(function () {
+        if (!self.dead) cacheLoaderError(callbacks, context, self.stats, 0, 'offline');
+      });
+    }
+    if (player.conn === 'offline' || navigator.onLine === false) {
+      fromCache();
+      return;
+    }
+    fetch(context.url, { credentials: 'same-origin', cache: 'no-store', signal: self.ctrl ? self.ctrl.signal : undefined })
+      .then(function (res) {
+        if (!res.ok) throw new Error('manifest ' + res.status);
+        return res.text();
+      })
+      .then(function (text) {
+        if (self.dead) return;
+        cacheMarkStats(self.stats, text.length, false);
+        cacheManifestArrived(text, context.url);
+        callbacks.onSuccess({ url: context.url, data: text, code: 200 }, self.stats, context, null);
+      })
+      .catch(function (e) {
+        if (self.dead || (e && e.name === 'AbortError')) return;
+        if (e && e.name === 'TypeError') markOffline('manifest');
+        fromCache();
+      });
+  };
+  CachePlaylistLoader.prototype.abort = function () {
+    this.dead = true;
+    if (this.ctrl) { try { this.ctrl.abort(); } catch (e) {} }
+  };
+  CachePlaylistLoader.prototype.destroy = function () { this.abort(); };
+  CachePlaylistLoader.prototype.getCacheAge = function () { return null; };
+  CachePlaylistLoader.prototype.getResponseHeader = function () { return null; };
+
+  function CacheFragmentLoader(config) {
+    this.config = config || {};
+    this.context = null;
+    this.stats = cacheLoaderStats();
+    this.dead = false;
+    this.ctrl = null;
+  }
+  CacheFragmentLoader.prototype.load = function (context, config, callbacks) {
+    var self = this;
+    self.context = context;
+    self.dead = false;
+    self.stats = cacheLoaderStats();
+    self.stats.loading.start = performance.now();
+    if (self.ctrl) { try { self.ctrl.abort(); } catch (e) {} }
+    self.ctrl = window.AbortController ? new AbortController() : null;
+    function deliverFromCache() {
+      return cacheFileGet(cacheKey(context.url)).then(function (rec) {
+        if (self.dead || !rec || !rec.blob) return false;
+        return rec.blob.arrayBuffer().then(function (buf) {
+          if (self.dead) return true;
+          cacheMarkStats(self.stats, buf.byteLength, true);
+          callbacks.onSuccess({ url: context.url, data: buf, code: 200 }, self.stats, context, null);
+          return true;
+        });
+      }).catch(function () { return false; });
+    }
+    function network() {
+      return fetch(context.url, { credentials: 'same-origin', signal: self.ctrl ? self.ctrl.signal : undefined })
+        .then(function (res) {
+          if (!res.ok) throw new Error('segment ' + res.status);
+          return res.arrayBuffer();
+        })
+        .then(function (buf) {
+          if (self.dead) return;
+          if (localCache.enabled && localCache.active) {
+            var entry = cacheEntryForURL(context.url);
+            var kind = /\/init\.mp4$/.test(context.url) ? 'init' : 'seg';
+            if (entry || kind === 'init') {
+              var copy = buf.slice(0);
+              cacheFilePut({
+                url: cacheKey(context.url), trackId: cacheTrackFromURL(context.url), kind: kind,
+                seq: entry ? entry.sn : 0, dur: entry ? entry.dur : 0,
+                blob: new Blob([copy]), bytes: copy.byteLength, fetchedAt: Date.now()
+              }).then(cacheRecountStats).catch(function () {});
+            }
+          }
+          cacheMarkStats(self.stats, buf.byteLength, false);
+          callbacks.onSuccess({ url: context.url, data: buf, code: 200 }, self.stats, context, null);
+        })
+        .catch(function (e) {
+          if (self.dead || (e && e.name === 'AbortError')) return;
+          if (e && e.name === 'TypeError') markOffline('fragment');
+          return deliverFromCache().then(function (hit) {
+            if (!hit && !self.dead) cacheLoaderError(callbacks, context, self.stats, 0, e && e.message || 'offline');
+          });
+        });
+    }
+    if (player.conn === 'offline' || navigator.onLine === false) {
+      deliverFromCache().then(function (hit) {
+        if (!hit && !self.dead) cacheLoaderError(callbacks, context, self.stats, 0, 'offline');
+      });
+      return;
+    }
+    network();
+  };
+  CacheFragmentLoader.prototype.abort = function () {
+    this.dead = true;
+    if (this.ctrl) { try { this.ctrl.abort(); } catch (e) {} }
+  };
+  CacheFragmentLoader.prototype.destroy = function () { this.abort(); };
+  CacheFragmentLoader.prototype.getCacheAge = function () { return null; };
+  CacheFragmentLoader.prototype.getResponseHeader = function () { return null; };
+
+  /* ---------- 播放页 tab 注册与本地缓存清空 ---------- */
+
+  function playTabRead() {
+    var tabs = {};
+    try { tabs = JSON.parse(localStorage.getItem(PLAY_TABS_KEY) || '{}') || {}; } catch (e) { tabs = {}; }
+    var now = Date.now();
+    Object.keys(tabs).forEach(function (id) {
+      if (now - (Number(tabs[id]) || 0) > CACHE_TAB_TTL) delete tabs[id];
+    });
+    return tabs;
+  }
+
+  function playTabWrite(tabs) {
+    try { localStorage.setItem(PLAY_TABS_KEY, JSON.stringify(tabs)); } catch (e) { /* 忽略 */ }
+  }
+
+  function otherPlayTabs() {
+    var tabs = playTabRead();
+    delete tabs[TAB_ID];
+    return Object.keys(tabs).length;
+  }
+
+  function playTabRegister() {
+    var tabs = playTabRead();
+    delete tabs[TAB_ID];
+    var hadOthers = Object.keys(tabs).length > 0;
+    tabs[TAB_ID] = Date.now();
+    playTabWrite(tabs);
+    playTabs.registered = true;
+    if (!playTabs.timer) {
+      playTabs.timer = setInterval(function () {
+        if (routeName() !== 'play') return;
+        var current = playTabRead();
+        current[TAB_ID] = Date.now();
+        playTabWrite(current);
+      }, 5000);
+    }
+    return hadOthers;
+  }
+
+  function playTabUnregister() {
+    var tabs = playTabRead();
+    delete tabs[TAB_ID];
+    playTabWrite(tabs);
+    playTabs.registered = false;
+    if (playTabs.timer) { clearInterval(playTabs.timer); playTabs.timer = null; }
+    return Object.keys(tabs).length;
+  }
+
+  function cacheBroadcastClear() {
+    try {
+      localCache.clearToken = Date.now();
+      localStorage.setItem(CACHE_CLEAR_TOKEN, String(localCache.clearToken));
+    } catch (e) { /* 忽略 */ }
+  }
+
+  function cancelCacheClear() {
+    if (cacheClear.timer) { clearInterval(cacheClear.timer); cacheClear.timer = null; }
+    cacheClear.deadline = 0;
+  }
+
+  function scheduleCacheClear() {
+    if (!localCache.enabled || !localCache.state || !(localCache.stats.stored > 0)) return;
+    if (otherPlayTabs() > 0) return;
+    cancelCacheClear();
+    cacheClear.deadline = Date.now() + 15000;
+    cacheClear.timer = setInterval(function () {
+      if (!cacheClear.deadline) return;
+      if (otherPlayTabs() > 0) {
+        cancelCacheClear();
+        updatePlayState();
+        return;
+      }
+      if (Date.now() >= cacheClear.deadline) {
+        cancelCacheClear();
+        clearLocalCache('pause-timeout');
+        updatePlayState();
+      } else {
+        updatePlayState();
+      }
+    }, 500);
+  }
+
+  function clearLocalCache(reason) {
+    cancelCacheClear();
+    cacheStopPrefetch();
+    localCache.state = null;
+    localCache.stats = { bytes: 0, stored: 0, total: 0, degraded: false };
+    updateLocalCacheUI();
+    cacheClearStores().then(function () { updateLocalCacheUI(); }).catch(function () {});
+    if (reason !== 'tab' && reason !== 'pagehide') cacheBroadcastClear();
+  }
+
+  function playTabEnter() {
+    if (playTabs.registered) {
+      playTabs.restore = false;
+      return;
+    }
+    var hadOthers = playTabRegister();
+    if (!hadOthers && !playTabs.restore) clearLocalCache('open-single');
+    playTabs.restore = false;
+  }
+
+  function cacheHandleBoot() {
+    readLocalCacheSettings();
+    var pending = false;
+    try {
+      pending = localStorage.getItem(CACHE_CLEAR_PENDING) === '1';
+    } catch (e) { /* 忽略 */ }
+    var ready = pending ? cacheClearStores().then(function () {
+      try { localStorage.removeItem(CACHE_CLEAR_PENDING); } catch (e) { /* 忽略 */ }
+    }).catch(function () {}) : Promise.resolve();
+    ready.then(function () {
+      return cacheMetaGet('state');
+    }).then(function (state) {
+      if (state && state.entries) {
+        localCache.state = state;
+        localCache.stats.total = state.entries.length;
+        updateLocalCacheUI();
+      }
+    }).catch(function () {});
+    cacheMetaGet('stats').then(function (stats) {
+      if (stats) {
+        localCache.stats = stats;
+        updateLocalCacheUI();
+      }
+    }).catch(function () {
+      localCache.supported = false;
+      updateLocalCacheUI();
+    });
+  }
+
+  window.addEventListener('storage', function (e) {
+    if (e.key === CACHE_CLEAR_TOKEN && e.newValue) {
+      cacheStopPrefetch();
+      localCache.state = null;
+      localCache.stats = { bytes: 0, stored: 0, total: 0, degraded: false };
+      updateLocalCacheUI();
+    }
+    if (e.key === PLAY_TABS_KEY) playTabRead();
+  });
+
+  function destroyHlsOnly() {
+    if (player.hls) {
+      try { player.hls.destroy(); } catch (e) { /* 忽略 */ }
+      player.hls = null;
+    }
+  }
+
+  function attachHls(mode, url, segmentCount) {
+    if (!window.Hls || !Hls.isSupported()) {
+      audioEl.src = url;
+      return null;
+    }
+    var memory = cacheMemorySeconds();
+    var cfg;
+    if (mode === 'cache') {
+      cfg = {
+        startPosition: 0,
+        liveSyncDurationCount: segmentCount + 2,
+        maxBufferLength: memory + 15,
+        maxMaxBufferLength: memory + 60,
+        backBufferLength: 15,
+        enableWorker: true,
+        manifestLoadingMaxRetry: 6,
+        levelLoadingMaxRetry: 6,
+        fragLoadingMaxRetry: 8,
+        manifestLoadingMaxRetryTimeout: 8000,
+        fragLoadingMaxRetryTimeout: 8000
+      };
+      if (localCache.enabled && localCache.supported) {
+        cfg.pLoader = CachePlaylistLoader;
+        cfg.fLoader = CacheFragmentLoader;
+      }
+    } else {
+      cfg = {
+        liveSyncDurationCount: segmentCount,
+        liveMaxLatencyDurationCount: segmentCount + 2,
+        maxBufferLength: 30,
+        backBufferLength: 30,
+        enableWorker: true
+      };
+    }
+    var hls = new Hls(cfg);
+    hls.on(Hls.Events.MANIFEST_PARSED, function () {
+      if (!audioEl) return;
+      audioEl.play().catch(function () {
+        player.playing = false;
+        player.wantPlay = false;
+        updatePlayButton();
+        updateMediaSession();
+      });
+    });
+    hls.on(Hls.Events.FRAG_CHANGED, function (_, data) {
+      cacheUpdateFromFrag(data && data.frag);
+    });
+    hls.on(Hls.Events.ERROR, function (_, data) {
+      if (!data || !data.fatal || player.hls !== hls) return;
+      if (mode === 'cache' && data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+        markOffline(data.details || 'network');
+        console.warn('[tmr] cache stream network error, keeping player', data.details);
+        return;
+      }
+      console.error('[tmr] hls fatal', data.type, data.details, data.response && data.response.code, data.error && data.error.message);
+      player.playing = false;
+      player.wantPlay = false;
+      player.loading = false;
+      updatePlayButton();
+      updateMediaSession();
+      toast(tr('play.m052'));
+    });
+    hls.attachMedia(audioEl);
+    hls.loadSource(url);
+    player.hls = hls;
+    return hls;
   }
 
   async function startAudio() {
@@ -199,12 +1048,15 @@
     if (!state.current || !state.current.trackId) { toast(tr('play.m051')); return; }
     if (player.loading) return;
     player.loading = true;
+    player.wantPlay = true;
+    cancelCacheClear();
     var mode = player.mode === 'cache' ? 'cache' : 'live';
     try {
       if (mode === 'cache' && !cacheIsReady()) throw new Error(tr('play.m044'));
       var head = await fetch('/api/stream/' + mode + '.m3u8', { method: 'HEAD', credentials: 'same-origin' });
       if (head.status === 401) {
         player.loading = false;
+        player.wantPlay = false;
         player.unlocked = false;
         passwordPrompt();
         return;
@@ -216,76 +1068,177 @@
       destroyPlayer();
       ensureAudio();
       player.loading = true;
+      player.wantPlay = true;
       player.offlineNotified = false;
+      player.conn = navigator.onLine === false ? 'offline' : 'ok';
+      player.offlineSince = player.conn === 'offline' ? Date.now() : 0;
+      player.lastFragSN = 0;
+      player.rebuildAt = 0;
+      player.cacheSession = mode === 'cache' && localCache.enabled;
       var url = '/api/stream/' + mode + '.m3u8';
-      var cacheSeconds = Math.max(60, Number(state.settings.cacheSeconds) || 180);
-      var cacheBuffer = Math.min(cacheSeconds + 30, 3660);
-      if (window.Hls && window.Hls.isSupported()) {
-        var hls = new Hls(mode === 'cache' ? {
-          startPosition: 0,
-          liveSyncDurationCount: segmentCount + 2,
-          maxBufferLength: cacheBuffer,
-          maxMaxBufferLength: cacheBuffer + 120,
-          backBufferLength: 30,
-          enableWorker: true
-        } : {
-          liveSyncDurationCount: segmentCount,
-          liveMaxLatencyDurationCount: segmentCount + 2,
-          maxBufferLength: 30,
-          backBufferLength: 30,
-          enableWorker: true
-        });
-        hls.on(Hls.Events.MANIFEST_PARSED, function () {
-          if (!audioEl) return;
-          audioEl.play().catch(function () {
-            player.playing = false;
-            updatePlayButton();
-          });
-        });
-        hls.on(Hls.Events.ERROR, function (_, data) {
-          if (!data || !data.fatal || player.hls !== hls) return;
-          if (mode === 'cache' && data.type === Hls.ErrorTypes.NETWORK_ERROR && audioEl && !audioEl.paused) {
-            if (!player.offlineNotified) {
-              player.offlineNotified = true;
-              toast(tr('play.m056'));
-            }
-            console.warn('[tmr] cache stream offline, playing from buffer', data.details);
-            return;
-          }
-          console.error('[tmr] hls fatal', data.type, data.details, data.response && data.response.code, data.error && data.error.message);
+      attachHls(mode, url, segmentCount);
+      if (!player.hls) {
+        audioEl.play().catch(function () {
           player.playing = false;
-          player.loading = false;
+          player.wantPlay = false;
           updatePlayButton();
-          toast(tr('play.m052'));
         });
-        hls.attachMedia(audioEl);
-        hls.loadSource(url);
-        player.hls = hls;
-      } else {
-        audioEl.src = url;
-        await audioEl.play();
       }
       player.playing = true;
       player.loading = false;
       updatePlayButton();
       updateMediaSession();
+      updatePlayState();
+      if (mode === 'cache' && localCache.enabled) cacheResumePrefetch();
     } catch (e) {
       player.loading = false;
       player.playing = false;
+      player.wantPlay = false;
       updatePlayButton();
       updateMediaSession();
       toast(e.message || tr('play.m052'));
     }
   }
 
-  window.addEventListener('online', function () {
-    player.offlineNotified = false;
+  function markOffline(reason) {
+    if (player.mode !== 'cache') return;
+    if (player.conn !== 'offline') {
+      player.conn = 'offline';
+      if (!player.offlineSince) player.offlineSince = Date.now();
+      player.nextProbeAt = 0;
+      updatePlayState();
+    }
+    if (!player.offlineNotified) {
+      player.offlineNotified = true;
+      toast(tr('play.m056'));
+    }
+    if (!player.playing && player.wantPlay) {
+      player.playing = true;
+      updatePlayButton();
+      updateMediaSession();
+    }
+    console.warn('[tmr] cache stream offline', reason || '');
+  }
+
+  function markOnline() {
+    if (player.conn !== 'ok') {
+      player.conn = 'ok';
+      player.offlineSince = 0;
+      player.nextProbeAt = 0;
+      player.offlineNotified = false;
+      updatePlayState();
+    }
+  }
+
+  function probeStream() {
+    if (player.mode !== 'cache' || !player.wantPlay || player.loading) return;
+    var ctrl = window.AbortController ? new AbortController() : null;
+    var timer = setTimeout(function () { if (ctrl) ctrl.abort(); }, 3000);
+    fetch('/api/stream/cache.m3u8', {
+      method: 'HEAD', credentials: 'same-origin', cache: 'no-store',
+      signal: ctrl ? ctrl.signal : undefined
+    }).then(function (res) {
+      clearTimeout(timer);
+      if (res.ok) {
+        player.probeFailures = 0;
+        markOnline();
+        recoverStream();
+      } else {
+        player.probeFailures += 1;
+        markOffline('probe ' + res.status);
+      }
+    }).catch(function () {
+      clearTimeout(timer);
+      player.probeFailures += 1;
+      markOffline('probe');
+    });
+  }
+
+  function recoverStream() {
+    if (player.reconnectBusy || !player.wantPlay || player.mode !== 'cache') return;
+    player.reconnectBusy = true;
     if (player.hls) {
       try { player.hls.startLoad(); } catch (e) { /* 忽略 */ }
     }
-    if (audioEl && player.playing && audioEl.paused) {
-      audioEl.play().catch(function () { /* 等待用户手势 */ });
+    if (audioEl && audioEl.paused) {
+      audioEl.play().catch(function () {
+        player.playing = false;
+        player.wantPlay = false;
+        updatePlayButton();
+        updateMediaSession();
+        toast(tr('play.m052'));
+      });
     }
+    setTimeout(function () {
+      player.reconnectBusy = false;
+      if (!player.wantPlay) return;
+      if (Date.now() - player.rebuildAt < 20000) return;
+      if (player.conn !== 'ok' || !player.lastProgressAt || Date.now() - player.lastProgressAt > 4000) {
+        rebuildCacheStream();
+      }
+    }, 5000);
+  }
+
+  async function rebuildCacheStream() {
+    if (!player.wantPlay || player.mode !== 'cache' || player.loading) return;
+    player.loading = true;
+    player.rebuildAt = Date.now();
+    try {
+      var head = await fetch('/api/stream/cache.m3u8', { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
+      if (!head.ok) throw new Error('stream ' + head.status);
+      var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
+      destroyHlsOnly();
+      ensureAudio();
+      player.loading = false;
+      attachHls('cache', '/api/stream/cache.m3u8', segmentCount);
+      player.playing = true;
+      updatePlayButton();
+      updateMediaSession();
+      updatePlayState();
+    } catch (e) {
+      player.loading = false;
+      markOffline('rebuild');
+    }
+  }
+
+  function healthTick() {
+    if (routeName() !== 'play' || player.mode !== 'cache') {
+      updatePlayState();
+      return;
+    }
+    var now = Date.now();
+    if (audioEl) {
+      var t = Number(audioEl.currentTime) || 0;
+      if (player.wantPlay && Math.abs(t - player.lastTime) > 0.15) {
+        player.lastProgressAt = now;
+        player.stalledSince = 0;
+        player.lastTime = t;
+      } else if (!player.lastTime) {
+        player.lastTime = t;
+      }
+    }
+    var stalled = player.wantPlay && player.lastProgressAt && now - player.lastProgressAt > 1500;
+    if (stalled && !player.stalledSince) player.stalledSince = now;
+    if (!stalled) player.stalledSince = 0;
+    if (player.wantPlay && (player.conn === 'offline' || stalled) && now >= player.nextProbeAt) {
+      player.nextProbeAt = now + Math.min(2000 * (player.probeFailures + 1), 10000);
+      probeStream();
+    }
+    if (player.conn === 'offline' || stalled) {
+      player.playing = !!player.wantPlay;
+      updatePlayButton();
+    }
+    updatePlayState();
+  }
+
+  window.addEventListener('online', function () {
+    player.offlineNotified = false;
+    player.nextProbeAt = 0;
+    if (player.mode === 'cache' && player.wantPlay) probeStream();
+  });
+
+  window.addEventListener('offline', function () {
+    markOffline('offline event');
   });
 
   function pauseAudio() {
@@ -296,8 +1249,13 @@
       try { player.hls.stopLoad(); } catch (e) { /* 忽略 */ }
     }
     player.playing = false;
+    player.wantPlay = false;
+    player.stalledSince = 0;
+    cacheStopPrefetch();
+    scheduleCacheClear();
     updatePlayButton();
     updateMediaSession();
+    updatePlayState();
   }
 
   async function pingPlay() {
@@ -309,15 +1267,24 @@
       state.cacheInfo = data.cache || null;
       state.listenersCount = Number(data.listeners) || 0;
       player.unlocked = true;
+      player.pingFailures = 0;
+      var wasOffline = player.conn === 'offline';
+      if (wasOffline) markOnline();
       var globe = $('.online-globe b');
       if (globe) globe.textContent = state.listenersCount;
       var newCacheID = state.cacheInfo && state.cacheInfo.position ? state.cacheInfo.position.trackId : '';
       if ((oldID !== state.current.trackId || oldCacheID !== newCacheID) && routeName() === 'play') renderPlay();
+      if (wasOffline && player.wantPlay) recoverStream();
       updateMediaSession();
       var cacheStatus = $('#cache-status');
       if (cacheStatus) cacheStatus.textContent = cacheHint();
+      updatePlayState();
     } catch (e) {
       if (e.status === 401 && state.settings.playPasswordOn) player.unlocked = false;
+      if (player.mode === 'cache' && player.wantPlay && e.status !== 401) {
+        player.pingFailures += 1;
+        if (player.pingFailures >= 2) markOffline('ping');
+      }
     }
   }
 
@@ -458,6 +1425,7 @@
       settings: {
         bitrate: 128,
         cacheSeconds: 180,
+        cacheExtended: false,
         cacheMode: 'deferred',
         playPasswordOn: false,
         playPassword: 'listen',
@@ -689,6 +1657,7 @@
       settings: {
         bitrate: 128,
         cacheSeconds: 180,
+        cacheExtended: false,
         cacheMode: 'deferred',
         playPasswordOn: false,
         autoShuffle: true,
@@ -1542,6 +2511,7 @@
     if (r === 'play') {
       player.mode = storedPlayerMode();
       state.playMode = player.mode;
+      playTabEnter();
     }
     var seq = ++ui.routeSeq;
     try {
@@ -1609,7 +2579,38 @@
     return '<span class="np-title">' + esc(m.title) + '</span><span class="np-sub">' + esc(m.artist) + '</span>';
   }
 
+  function updatePlayState() {
+    if (routeName() !== 'play') return;
+    var el = $('[data-play-state]');
+    if (!el) return;
+    var msg = '';
+    var cls = '';
+    if (cacheClear.deadline) {
+      var clearSec = Math.max(0, Math.ceil((cacheClear.deadline - Date.now()) / 1000));
+      msg = tr('play.m077', { sec: clearSec });
+      cls = ' warn';
+    } else if (player.mode === 'cache' && player.wantPlay && (player.conn === 'offline' || player.stalledSince)) {
+      var buffered = cacheBufferedAhead();
+      var ahead = Math.ceil(buffered);
+      var local = localCache.enabled ? cacheStoredRemainingSec() : 0;
+      if (buffered > 0.5 && local > 0) {
+        msg = tr('play.m078', { sec: Math.max(local, ahead) });
+        cls = ' warn';
+      } else if (buffered > 0.5) {
+        msg = tr('play.m057', { sec: ahead });
+        cls = ' warn';
+      } else {
+        msg = tr('play.m058');
+        cls = ' crit';
+      }
+    }
+    el.hidden = !msg;
+    el.textContent = msg;
+    el.className = 'play-state' + cls;
+  }
+
   function renderPlay() {
+    playTabEnter();
     var playing = !!player.playing;
     var dock = state.settings.dock;
     var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="/admin#/admin/queue" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
@@ -1617,6 +2618,7 @@
       '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
       '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
       '<header class="play-top">' + renderTopText() + '</header>' +
+      '<div class="play-state" data-play-state role="status" aria-live="polite" hidden></div>' +
       '<button class="online-globe" data-action="globe-info" aria-label="' + tr('play.m004') + '">' + icon('globe') + '<b>' + (state.listenersCount || 0) + '</b></button>' +
       '<main class="play-center">' +
       '<button class="play-btn' + (playing ? ' stop' : '') + '" data-action="toggle-play" aria-label="' + (playing ? tr('play.m005') : tr('play.m006')) + '">' + icon(playing ? 'pause' : 'play') + '</button>' +
@@ -1630,6 +2632,7 @@
       '</nav></div>' +
       '</div>';
     bindDock();
+    updatePlayState();
   }
 
   function bindDock() {
@@ -1788,7 +2791,7 @@
       return '<div class="history-row"><span class="idx">' + (i + 1) + '</span><span class="t-title"><b>' + esc(h.title) + '</b><span>' + esc(h.artist) + '</span></span><span class="at">' + fmtClock(h.startedAt) + '</span></div>';
     }).join('');
     openModal(
-      modalHead(tr('play.m025'), tr('play.m026') + ' 200 ' + tr('play.m027')) +
+      modalHead(tr('play.m025'), tr('play.m052') + ' 200 ' + tr('play.m027')) +
       '<div class="modal-body"><div class="history-list">' + (rows || '<div class="empty">' + tr('play.m028') + '</div>') + '</div></div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m029') + '</button></div>'
     );
@@ -1802,6 +2805,46 @@
     return tr('play.m032') + ' ' + cacheRemainingSec() + ' ' + tr('play.m033') + ' ' + total + ' ' + tr('play.m034');
   }
 
+  function localCacheBytesLabel() {
+    var bytes = Number(localCache.stats.bytes) || 0;
+    if (bytes >= 1048576) return (bytes / 1048576).toFixed(1) + ' MB';
+    if (bytes >= 1024) return (bytes / 1024).toFixed(0) + ' KB';
+    return bytes + ' B';
+  }
+
+  function localCacheSettingsHTML() {
+    var disabled = localCache.supported ? '' : ' disabled';
+    var enabled = localCache.enabled ? ' checked' : '';
+    var stored = Number(localCache.stats.stored) || 0;
+    return '<div class="set-block"><h3>' + icon('radio') + tr('play.m062') + '</h3>' +
+      '<div class="set-field"><div class="info"><b>' + tr('play.m063') + '</b><span>' + tr('play.m064') + '</span></div><label class="switch"><input id="local-cache-on" type="checkbox"' + enabled + disabled + '><span class="track"></span></label></div>' +
+      '<div class="field"><label for="local-cache-memory">' + tr('play.m065') + '</label><div class="range-row"><input id="local-cache-memory" type="range" min="30" max="60" step="15" value="' + localCache.memorySeconds + '"' + (localCache.enabled ? '' : ' disabled') + '><span class="range-val" id="local-cache-memory-val">' + localCache.memorySeconds + ' ' + tr('play.m066') + '</span></div><span class="hint">' + tr('play.m067') + '</span></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069') + '</span></div><button class="btn btn-sm btn-danger" id="local-cache-clear" data-action="local-cache-clear"' + (stored ? '' : ' disabled') + '>' + icon('trash') + tr('play.m070') + '</button></div>' +
+      '<p class="hint">' + tr('play.m071') + (localCache.stats.degraded ? ' ' + tr('play.m072') : '') + '</p></div>';
+  }
+
+  function updateLocalCacheUI() {
+    var sw = $('#local-cache-on');
+    if (sw) {
+      sw.checked = !!localCache.enabled;
+      sw.disabled = !localCache.supported;
+    }
+    var mem = $('#local-cache-memory');
+    if (mem) {
+      mem.value = String(localCache.memorySeconds);
+      mem.disabled = !localCache.enabled;
+    }
+    var memVal = $('#local-cache-memory-val');
+    if (memVal) memVal.textContent = localCache.memorySeconds + ' ' + tr('play.m066');
+    var usage = $('#local-cache-usage');
+    if (usage) {
+      var stored = Number(localCache.stats.stored) || 0;
+      usage.textContent = localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069');
+    }
+    var clear = $('#local-cache-clear');
+    if (clear) clear.disabled = !(Number(localCache.stats.stored) > 0);
+  }
+
   function openListenSettings() {
     var mode = player.mode || 'live';
     var ready = cacheIsReady();
@@ -1813,8 +2856,10 @@
       '<button id="cache-mode-btn" class="seg-btn' + (mode === 'cache' ? ' active' : '') + '" data-action="listen-mode" data-mode="cache"' + (ready ? '' : ' disabled') + '>' + tr('play.m040') + '</button>' +
       '</div><p class="hint" id="cache-status">' + esc(cacheHint()) + '</p></div>' +
       '<div class="field"><label>' + tr('play.m041') + '</label><p class="hint">' + state.settings.cacheSeconds + ' ' + tr('play.m042') + '</p></div>' +
+      localCacheSettingsHTML() +
       '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m043') + '</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m043') + '</button></div>',
+      true
     );
   }
 
@@ -1826,6 +2871,10 @@
     var wasPlaying = player.playing;
     player.mode = mode === 'cache' ? 'cache' : 'live';
     state.playMode = player.mode;
+    if (player.mode === 'live') {
+      if (otherPlayTabs() === 0) clearLocalCache('mode-live');
+      else cacheStopPrefetch();
+    }
     try { localStorage.setItem(PLAYER_MODE_KEY, player.mode); } catch (e) {}
     updateMediaSession();
     closeModal();
@@ -3536,6 +4585,13 @@
       '</div>';
   }
 
+  function cacheSliderInner(s) {
+    var extended = !!s.cacheExtended;
+    var max = extended ? 3600 : 600;
+    var value = Math.min(Number(s.cacheSeconds) || 180, max);
+    return '<div class="field"><label for="s-cache">' + tr('settings.m075') + '</label><div class="range-row"><input id="s-cache" type="range" min="60" max="' + max + '" step="60" value="' + value + '" data-setting="cacheSeconds"><span class="range-val" id="s-cache-val">' + value + ' ' + tr('settings.m076') + '</span></div><span class="hint">' + tr(extended ? 'settings.m214' : 'settings.m215') + '</span></div>';
+  }
+
   function playSettingsBlocks() {
     var s = state.settings;
     return '<div class="set-block"><h3>' + icon('music') + tr('settings.m065') + '</h3>' +
@@ -3548,7 +4604,8 @@
       '</select></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('radio') + tr('settings.m074') + '</h3>' +
-      '<div class="field"><label for="s-cache">' + tr('settings.m075') + '</label><div class="range-row"><input id="s-cache" type="range" min="60" max="3600" step="60" value="' + s.cacheSeconds + '" data-setting="cacheSeconds"><span class="range-val" id="s-cache-val">' + s.cacheSeconds + ' ' + tr('settings.m076') + '</span></div><span class="hint">60 ' + tr('settings.m077') + ' 3600 ' + tr('settings.m078') + ' 180 ' + tr('settings.m079') + '</span></div>' +
+      '<div id="s-cache-fields">' + cacheSliderInner(s) + '</div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('settings.m212') + '</b><span>' + tr('settings.m213') + '</span></div><label class="switch"><input type="checkbox" data-setting="cacheExtended"' + (s.cacheExtended ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label>' + tr('settings.m080') + '</label><div class="seg">' +
       '<button class="seg-btn' + (s.cacheMode !== 'immediate' ? ' active' : '') + '" data-action="cache-mode-setting" data-mode="deferred">' + tr('settings.m081') + '</button>' +
       '<button class="seg-btn' + (s.cacheMode === 'immediate' ? ' active' : '') + '" data-action="cache-mode-setting" data-mode="immediate">' + tr('settings.m082') + '</button>' +
@@ -3564,7 +4621,7 @@
   }
 
   function openQueueSettings(keepCacheSnapshot) {
-    if (!keepCacheSnapshot) ui.queueCacheOriginal = state.settings.cacheSeconds;
+    if (!keepCacheSnapshot) ui.queueCacheOriginal = { seconds: state.settings.cacheSeconds, extended: !!state.settings.cacheExtended };
     openModal(
       modalHead(tr('queue.m050'), tr('queue.m051')) +
       '<div class="modal-body">' + playSettingsBlocks() + '</div>' +
@@ -3575,7 +4632,7 @@
 
   function confirmLargeCache() {
     var seconds = Number(state.settings.cacheSeconds) || 180;
-    if (seconds <= 150) return Promise.resolve(true);
+    if (seconds <= 300) return Promise.resolve(true);
     return new Promise(function (resolve) {
       confirmBox(tr('queue.m053'), tr('queue.m054'), tr('queue.m055'), false, function (ok) {
         resolve(!!ok);
@@ -3586,7 +4643,13 @@
   async function saveQueueSettings() {
     clearTimeout(adminState.settingsTimer);
     if (!(await confirmLargeCache())) {
-      state.settings.cacheSeconds = ui.queueCacheOriginal;
+      var original = ui.queueCacheOriginal;
+      if (original && typeof original === 'object') {
+        state.settings.cacheSeconds = original.seconds;
+        state.settings.cacheExtended = !!original.extended;
+      } else {
+        state.settings.cacheSeconds = original;
+      }
       openQueueSettings();
       return;
     }
@@ -3967,6 +5030,14 @@
       case 'open-history': openHistory(); break;
       case 'open-listen-settings': openListenSettings(); break;
       case 'listen-mode': setListenMode(el.getAttribute('data-mode')); break;
+      case 'local-cache-clear':
+        confirmBox(tr('play.m073'), tr('play.m074'), tr('play.m075'), true, function (ok) {
+          if (!ok) return;
+          clearLocalCache('manual');
+          toast(tr('play.m076'));
+          updateLocalCacheUI();
+        });
+        break;
       case 'open-about': openAbout(); break;
       case 'globe-info': globeInfo(); break;
       case 'logout':
@@ -4322,6 +5393,28 @@
       $$('.storage-fields-webdav').forEach(function (el) { el.style.display = isDav ? '' : 'none'; });
       return;
     }
+    if (t.id === 'local-cache-on') {
+      localCache.enabled = !!t.checked;
+      writeLocalCacheSettings();
+      if (localCache.enabled) {
+        if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
+        if (player.mode === 'cache' && player.wantPlay) startAudio();
+      } else {
+        clearLocalCache('disabled');
+      }
+      openListenSettings();
+      return;
+    }
+    if (t.id === 'local-cache-memory') {
+      localCache.memorySeconds = Math.max(30, Math.min(60, Number(t.value) || 60));
+      writeLocalCacheSettings();
+      if (player.hls && player.mode === 'cache') {
+        player.hls.config.maxBufferLength = cacheMemorySeconds() + 15;
+        player.hls.config.maxMaxBufferLength = cacheMemorySeconds() + 60;
+      }
+      updateLocalCacheUI();
+      return;
+    }
     if (t.hasAttribute('data-setting')) {
       var key = t.getAttribute('data-setting');
       var numeric = key === 'bitrate' || key === 'cacheSeconds' || key === 'sidebarWidth' || key === 'idleWakePx';
@@ -4331,6 +5424,11 @@
       else val = t.value;
       settingsPathSet(key, val);
       save();
+      if (key === 'cacheExtended') {
+        if (!val && Number(state.settings.cacheSeconds) > 600) state.settings.cacheSeconds = 600;
+        var fields = $('#s-cache-fields');
+        if (fields) fields.innerHTML = cacheSliderInner(state.settings);
+      }
       if (key === 'language') {
         applyAppearance();
         render();
@@ -4362,6 +5460,11 @@
       clearTimeout(ui.searchTimer);
       if (!ui.search.trim()) runLibrarySearch();
       else ui.searchTimer = setTimeout(runLibrarySearch, 250);
+      return;
+    }
+    if (t.id === 'local-cache-memory') {
+      var lv = $('#local-cache-memory-val');
+      if (lv) lv.textContent = t.value + ' ' + tr('play.m066');
       return;
     }
     if (t.id === 's-cache') { var v1 = $('#s-cache-val'); if (v1) v1.textContent = t.value + ' ' + tr('events.m029'); }
@@ -4742,7 +5845,7 @@
     return {
       brand: state.brand || s.brand || DEFAULT_BRAND,
       pageInfo: s.aboutMarkdown || '',
-      language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheMode: s.cacheMode,
+      language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheExtended: !!s.cacheExtended, cacheMode: s.cacheMode,
       playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
       displayOrder: s.displayOrder, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
@@ -4808,7 +5911,7 @@
     if (!t || !t.hasAttribute) return;
     if (t.hasAttribute('data-setting')) {
       var key = t.getAttribute('data-setting');
-      if (key === 'cacheSeconds' && $('#veil-root .veil')) return;
+      if ((key === 'cacheSeconds' || key === 'cacheExtended') && $('#veil-root .veil')) return;
       if (key === 'playPassword') {
         savePlayPassword(t.value);
         t.value = '';
@@ -6224,6 +7327,7 @@
   bindPlayIdle();
 
   async function boot() {
+    cacheHandleBoot();
     if (!location.hash) {
       try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
     }
@@ -6264,6 +7368,7 @@
     var playCounter = 0;
     ui.tickTimer = setInterval(tick, 1000);
     setInterval(function () {
+      healthTick();
       var r = routeName();
       if (document.hidden) {
         if (r === 'play') {
@@ -6289,11 +7394,25 @@
 
   window.addEventListener('pageshow', function (e) {
     if (!e.persisted || routeName() !== 'play') return;
+    playTabs.restore = true;
     destroyPlayer();
+    playTabEnter();
     pingPlay();
   });
 
-  window.addEventListener('pagehide', leavePresence);
+  window.addEventListener('pagehide', function (e) {
+    cancelCacheClear();
+    if (e.persisted) {
+      playTabs.restore = true;
+      return;
+    }
+    leavePresence();
+    if (!playTabs.registered) return;
+    var remaining = playTabUnregister();
+    if (remaining > 0) return;
+    try { localStorage.setItem(CACHE_CLEAR_PENDING, '1'); } catch (err) { /* 忽略 */ }
+    clearLocalCache('pagehide');
+  });
   boot();
   startPoller();
 })();
