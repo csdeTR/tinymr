@@ -1,13 +1,45 @@
 package web
 
 import (
+	"context"
 	"net/http"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
 )
+
+var storageTestTimeout = 8 * time.Second
+
+func (s *Server) acquireStorageTest(key string) bool {
+	value, _ := s.storageTests.LoadOrStore(key, &sync.Mutex{})
+	return value.(*sync.Mutex).TryLock()
+}
+
+func (s *Server) releaseStorageTest(key string) {
+	if value, ok := s.storageTests.Load(key); ok {
+		value.(*sync.Mutex).Unlock()
+	}
+}
+
+func mergeStorageSecrets(st settings.Storage, cfg settings.Settings) settings.Storage {
+	for _, current := range cfg.Storages {
+		if current.ID != st.ID {
+			continue
+		}
+		if st.SecretKey == "" {
+			st.SecretKey = current.SecretKey
+		}
+		if st.Password == "" {
+			st.Password = current.Password
+		}
+		break
+	}
+	return st
+}
 
 type storagePatch struct {
 	Name      *string `json:"name"`
@@ -36,6 +68,10 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+		return
+	}
+	if len(parts) == 1 && parts[0] == "test-draft" {
+		s.handleStorageTestDraft(w, r, cfg)
 		return
 	}
 	if len(parts) == 0 {
@@ -182,7 +218,15 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 			methodNotAllowed(w)
 			return
 		}
-		if err := client.Test(ctx); err != nil {
+		lockKey := "saved:" + target.ID
+		if !s.acquireStorageTest(lockKey) {
+			writeError(w, http.StatusTooManyRequests, "test_in_progress", "该存储正在测试连接，请稍候。")
+			return
+		}
+		defer s.releaseStorageTest(lockKey)
+		testCtx, cancel := context.WithTimeout(ctx, storageTestTimeout)
+		defer cancel()
+		if err := client.Test(testCtx); err != nil {
 			writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
 			return
 		}
@@ -192,7 +236,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 			methodNotAllowed(w)
 			return
 		}
-		synced, failed := s.syncOriginals(r, client)
+		synced, failed := s.syncOriginals(r, client, target.ID)
 		writeJSON(w, http.StatusOK, map[string]any{"synced": synced, "failed": failed})
 	case "list":
 		if r.Method != http.MethodGet {
@@ -210,7 +254,46 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 	}
 }
 
-func (s *Server) syncOriginals(r *http.Request, client remote.Client) (int, int) {
+func (s *Server) handleStorageTestDraft(w http.ResponseWriter, r *http.Request, cfg settings.Settings) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		Storage settings.Storage `json:"storage"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	storage := mergeStorageSecrets(body.Storage, cfg)
+	if storage.Type == "local" || storage.ID == "local" {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
+	lockKey := "draft:" + storage.ID
+	if storage.ID == "" {
+		lockKey = "draft:" + storage.Type + ":" + storage.Endpoint + ":" + storage.Bucket + ":" + storage.URL
+	}
+	if !s.acquireStorageTest(lockKey) {
+		writeError(w, http.StatusTooManyRequests, "test_in_progress", "该存储正在测试连接，请稍候。")
+		return
+	}
+	defer s.releaseStorageTest(lockKey)
+	client, err := remote.New(storage)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "storage_config", "存储配置无效。")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), storageTestTimeout)
+	defer cancel()
+	if err := client.Test(ctx); err != nil {
+		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) syncOriginals(r *http.Request, client remote.Client, storageID string) (int, int) {
 	ctx := r.Context()
 	tracks, _, err := s.catalog.Tracks(ctx, nil, "", 0, 0)
 	if err != nil {
@@ -239,7 +322,10 @@ func (s *Server) syncOriginals(r *http.Request, client remote.Client) (int, int)
 			failed++
 			continue
 		}
-		if err := s.catalog.SetRemoteSynced(ctx, track.ID, true); err == nil {
+		track.OriginalStorage = storageID
+		track.OriginalKey = key
+		track.RemoteSynced = true
+		if err := s.catalog.UpdateOriginal(ctx, track); err == nil {
 			_ = s.catalog.SetRemoteState(ctx, track.ID, "done", "")
 			synced++
 		} else {

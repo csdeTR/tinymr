@@ -3,13 +3,40 @@ package library
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/remote"
+	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 )
+
+type fakeRemote struct {
+	deleted []string
+}
+
+func (f *fakeRemote) Test(context.Context) error { return nil }
+func (f *fakeRemote) Put(context.Context, string, io.Reader, int64, string) error {
+	return nil
+}
+func (f *fakeRemote) Get(context.Context, string) (io.ReadCloser, int64, error) {
+	return nil, 0, errors.New("not implemented")
+}
+func (f *fakeRemote) Stat(context.Context, string) (remote.Object, error) {
+	return remote.Object{}, errors.New("not implemented")
+}
+func (f *fakeRemote) List(context.Context, string) ([]remote.Object, error) {
+	return nil, nil
+}
+func (f *fakeRemote) Delete(_ context.Context, key string) error {
+	f.deleted = append(f.deleted, key)
+	return nil
+}
+func (f *fakeRemote) Modified() time.Time { return time.Time{} }
 
 func setupLibrary(t *testing.T) (*Manager, *catalog.Catalog, string) {
 	t.Helper()
@@ -220,5 +247,122 @@ func TestDeleteTracksClearsReferences(t *testing.T) {
 	}
 	if current != "" {
 		t.Fatalf("playhead track = %q", current)
+	}
+}
+
+func setRemoteSettings(t *testing.T, manager *Manager, keep string, ids ...string) {
+	t.Helper()
+	cfg := settings.Default()
+	for _, id := range ids {
+		cfg.Storages = append(cfg.Storages, settings.Storage{ID: id, Type: "s3", Endpoint: "https://example.invalid", Bucket: "bucket"})
+	}
+	cfg.KeepOriginalStorage = keep
+	if err := settings.Save(context.Background(), manager.store.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteLocalOriginalDoesNotTouchRemoteDefault(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "local1")
+	track.OriginalKept = true
+	track.OriginalStorage = "local"
+	track.RemoteSynced = false
+	if err := cat.UpdateOriginal(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	setRemoteSettings(t, manager, "remote", "remote")
+	manager.newRemote = func(settings.Storage) (remote.Client, error) {
+		t.Fatal("remote client should not be used for a local original")
+		return nil, nil
+	}
+	if _, _, err := manager.DeleteTracks(ctx, []string{track.ID}); err != nil {
+		t.Fatal(err)
+	}
+	var pending int
+	if err := manager.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_remote_deletes`).Scan(&pending); err != nil {
+		t.Fatal(err)
+	}
+	if pending != 0 {
+		t.Fatalf("pending = %d", pending)
+	}
+}
+
+func TestDeleteUsesTrackOriginalStorageOnly(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "remote1")
+	track.OriginalKept = true
+	track.OriginalStorage = "remote_a"
+	track.OriginalKey = "originals/remote1/source.flac"
+	track.RemoteSynced = true
+	if err := cat.UpdateOriginal(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	setRemoteSettings(t, manager, "remote_b", "remote_a", "remote_b")
+	fake := &fakeRemote{}
+	manager.newRemote = func(st settings.Storage) (remote.Client, error) {
+		if st.ID != "remote_a" {
+			t.Fatalf("unexpected storage %s", st.ID)
+		}
+		return fake, nil
+	}
+	if _, _, err := manager.DeleteTracks(ctx, []string{track.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if len(fake.deleted) != 1 || fake.deleted[0] != track.OriginalKey {
+		t.Fatalf("deleted = %+v", fake.deleted)
+	}
+}
+
+func TestDeleteMissingRemoteStorageRecordsPending(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "remote2")
+	track.OriginalKept = true
+	track.OriginalStorage = "gone"
+	track.OriginalKey = "originals/remote2/source.flac"
+	track.RemoteSynced = true
+	if err := cat.UpdateOriginal(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	setRemoteSettings(t, manager, "local")
+	if _, _, err := manager.DeleteTracks(ctx, []string{track.ID}); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := manager.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_remote_deletes`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("pending = %d", count)
+	}
+}
+
+func TestDeleteSystemDirRejected(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, _ := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.store.DB.ExecContext(ctx, `UPDATE dirs SET system = 1 WHERE id = ?`, dir.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.DeleteDir(ctx, dir.ID, "delete", nil); !errors.Is(err, catalog.ErrSystemDir) {
+		t.Fatalf("delete system dir = %v", err)
 	}
 }

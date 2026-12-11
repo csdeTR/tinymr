@@ -26,7 +26,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	defer st.Close()
 
-	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items"} {
+	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items", "pending_remote_deletes"} {
 		var name string
 		err := st.DB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
 		if err != nil {
@@ -38,8 +38,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 8 {
-		t.Fatalf("applied migrations = %d, want 8", migrations)
+	if migrations != 9 {
+		t.Fatalf("applied migrations = %d, want 9", migrations)
 	}
 	for _, col := range []struct{ table, name string }{
 		{"import_jobs", "remote_state"},

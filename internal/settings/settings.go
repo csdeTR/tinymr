@@ -46,8 +46,12 @@ type Appearance struct {
 }
 
 type LibraryDisplay struct {
-	Artist bool `json:"artist"`
-	Album  bool `json:"album"`
+	Artist   bool `json:"artist"`
+	Album    bool `json:"album"`
+	Bitrate  bool `json:"bitrate"`
+	Duration bool `json:"duration"`
+	Added    bool `json:"added"`
+	Version  int  `json:"version,omitempty"`
 }
 
 type Storage struct {
@@ -120,7 +124,7 @@ func Default() Settings {
 			Dark:  Theme{Accent: "#ffb46b"},
 			Light: Theme{Accent: "#b25a1f"},
 		},
-		LibraryDisplay: &LibraryDisplay{Artist: true, Album: false},
+		LibraryDisplay: &LibraryDisplay{Artist: true, Duration: true, Version: 1},
 		Storages:       []Storage{{ID: "local", Type: "local", Builtin: true}},
 	}
 }
@@ -214,7 +218,10 @@ func (s *Settings) normalize() {
 		s.Appearance.Mode = "dark"
 	}
 	if s.LibraryDisplay == nil {
-		s.LibraryDisplay = &LibraryDisplay{Artist: true, Album: false}
+		s.LibraryDisplay = &LibraryDisplay{Artist: true, Duration: true, Version: 1}
+	} else if s.LibraryDisplay.Version < 1 {
+		s.LibraryDisplay.Duration = true
+		s.LibraryDisplay.Version = 1
 	}
 	localFound := false
 	for i := range s.Storages {

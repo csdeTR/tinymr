@@ -297,7 +297,15 @@ func (s *Server) handleSetupStorageTest(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusBadRequest, "storage_config", "存储配置无效。")
 		return
 	}
-	if err := client.Test(ctx); err != nil {
+	lockKey := "setup:" + body.Storage.ID
+	if !s.acquireStorageTest(lockKey) {
+		writeError(w, http.StatusTooManyRequests, "test_in_progress", "该存储正在测试连接，请稍候。")
+		return
+	}
+	defer s.releaseStorageTest(lockKey)
+	testCtx, cancel := context.WithTimeout(ctx, storageTestTimeout)
+	defer cancel()
+	if err := client.Test(testCtx); err != nil {
 		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
 		return
 	}

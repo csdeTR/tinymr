@@ -41,6 +41,8 @@ func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
 		s.handleUpload(w, r)
 	case "storages":
 		s.handleStorages(w, r, parts[1:])
+	case "storage-cleanup":
+		s.handleStorageCleanup(w, r, parts[1:])
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	}
@@ -889,7 +891,7 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 	case errors.Is(err, catalog.ErrDirCycle):
 		writeError(w, http.StatusBadRequest, "invalid_move", "不能移动到自身或其子目录。")
 	case errors.Is(err, catalog.ErrSystemDir):
-		writeError(w, http.StatusConflict, "system_dir_locked", "默认目录不允许重命名。")
+		writeError(w, http.StatusConflict, "system_dir_locked", "默认目录不允许重命名或删除。")
 	case errors.Is(err, catalog.ErrTrackInUse):
 		writeError(w, http.StatusConflict, "track_in_use", "该音频仍被引用。")
 	case errors.Is(err, library.ErrDirTargetExists):

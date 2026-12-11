@@ -4,13 +4,24 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
+
+var s3Transport = &http.Transport{
+	DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
+	TLSHandshakeTimeout:   5 * time.Second,
+	ResponseHeaderTimeout: 15 * time.Second,
+	IdleConnTimeout:       30 * time.Second,
+	MaxIdleConnsPerHost:   8,
+}
 
 type s3Client struct {
 	client *minio.Client
@@ -26,9 +37,10 @@ func newS3(st settings.Storage) (Client, error) {
 		return nil, err
 	}
 	client, err := minio.New(endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(st.AccessKey, st.SecretKey, ""),
-		Secure: secure,
-		Region: st.Region,
+		Creds:     credentials.NewStaticV4(st.AccessKey, st.SecretKey, ""),
+		Secure:    secure,
+		Region:    st.Region,
+		Transport: s3Transport,
 	})
 	if err != nil {
 		return nil, err
@@ -49,6 +61,8 @@ func normalizeEndpoint(raw string) (host string, secure bool, err error) {
 }
 
 func (c *s3Client) Test(ctx context.Context) error {
+	ctx, cancel := testContext(ctx)
+	defer cancel()
 	ok, err := c.client.BucketExists(ctx, c.bucket)
 	if err != nil {
 		return err

@@ -41,6 +41,7 @@ type Server struct {
 
 	lifecycleMu     sync.Mutex
 	resetMu         sync.Mutex
+	storageTests    sync.Map
 	rootCtx         context.Context
 	serviceCancel   context.CancelFunc
 	servicesStarted bool
@@ -89,6 +90,10 @@ func (s *Server) Start(ctx context.Context) error {
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
 	return nil
+}
+
+func (s *Server) Close() {
+	s.stopServices()
 }
 
 func (s *Server) stopServices() bool {

@@ -69,6 +69,8 @@ func (c *webdavClient) request(ctx context.Context, method string, key string, b
 }
 
 func (c *webdavClient) Test(ctx context.Context) error {
+	ctx, cancel := testContext(ctx)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", c.objectURL("").String(), nil)
 	if err != nil {
 		return err

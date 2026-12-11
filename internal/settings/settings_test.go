@@ -19,6 +19,13 @@ func TestDefaultsValidate(t *testing.T) {
 	}
 }
 
+func TestLibraryDisplayDefaults(t *testing.T) {
+	d := settings.Default().LibraryDisplay
+	if d == nil || !d.Artist || !d.Duration || d.Bitrate || d.Added || d.Version != 1 {
+		t.Fatalf("unexpected library display defaults: %+v", d)
+	}
+}
+
 func TestLoadSave(t *testing.T) {
 	ctx := context.Background()
 	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))

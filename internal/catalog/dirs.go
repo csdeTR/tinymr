@@ -16,7 +16,7 @@ var (
 	ErrNotFound    = errors.New("not found")
 	ErrExists      = errors.New("name already exists")
 	ErrTrackInUse  = errors.New("track is referenced")
-	ErrSystemDir   = errors.New("system directory cannot be renamed")
+	ErrSystemDir   = errors.New("system directory cannot be renamed or deleted")
 )
 
 type Dir struct {
@@ -189,6 +189,13 @@ func (c *Catalog) descendants(ctx context.Context, id int64) (map[int64]bool, er
 }
 
 func (c *Catalog) DeleteDir(ctx context.Context, id int64) error {
+	dir, err := c.Dir(ctx, id)
+	if err != nil {
+		return err
+	}
+	if dir.System {
+		return ErrSystemDir
+	}
 	var childDirs, tracks int
 	if err := c.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM dirs WHERE parent_id = ?`, id).Scan(&childDirs); err != nil {
 		return err

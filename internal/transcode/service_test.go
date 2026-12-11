@@ -59,6 +59,31 @@ func TestFallbackTitleAndAudioExtension(t *testing.T) {
 	}
 }
 
+func TestParseAndEffectiveBitrate(t *testing.T) {
+	if got := parseBitrateKbps("96000"); got != 96 {
+		t.Fatalf("96000 bps = %d", got)
+	}
+	if got := parseBitrateKbps("N/A"); got != 0 {
+		t.Fatalf("N/A = %d", got)
+	}
+	cases := []struct {
+		requested int
+		source    int
+		want      int
+	}{
+		{128, 96, 96},
+		{320, 128, 128},
+		{128, 0, 128},
+		{128, 4, 8},
+		{0, 0, 128},
+	}
+	for _, tc := range cases {
+		if got := effectiveBitrate(tc.requested, tc.source); got != tc.want {
+			t.Fatalf("effectiveBitrate(%d, %d) = %d, want %d", tc.requested, tc.source, got, tc.want)
+		}
+	}
+}
+
 func TestProbeFileFormats(t *testing.T) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {

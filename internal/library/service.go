@@ -34,9 +34,10 @@ func (e *RemoteDeleteError) Error() string {
 }
 
 type Manager struct {
-	dataDir string
-	store   *store.Store
-	catalog *catalog.Catalog
+	dataDir   string
+	store     *store.Store
+	catalog   *catalog.Catalog
+	newRemote func(settings.Storage) (remote.Client, error)
 }
 
 type movedPath struct {
@@ -52,7 +53,7 @@ type trackMove struct {
 }
 
 func New(dataDir string, st *store.Store, cat *catalog.Catalog) *Manager {
-	return &Manager{dataDir: dataDir, store: st, catalog: cat}
+	return &Manager{dataDir: dataDir, store: st, catalog: cat, newRemote: remote.New}
 }
 
 func (m *Manager) DeleteTracks(ctx context.Context, ids []string) (int, bool, error) {
@@ -87,7 +88,8 @@ func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirI
 	if len(tracks) == 0 && len(dirIDs) == 0 {
 		return 0, false, nil
 	}
-	if err := m.deleteRemoteOriginals(ctx, tracks); err != nil {
+	pending, err := m.deleteRemoteOriginals(ctx, tracks)
+	if err != nil {
 		return 0, false, err
 	}
 	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", time.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
@@ -100,77 +102,104 @@ func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirI
 		m.rollbackStaged(staged)
 		return 0, false, err
 	}
+	m.insertPendingRemoteDeletes(ctx, pending)
 	_ = os.RemoveAll(trashRoot)
 	return len(tracks), playheadCleared, nil
 }
 
-func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Track) error {
-	needed := false
-	for _, track := range tracks {
-		if track.RemoteSynced || (track.OriginalStorage != "" && track.OriginalStorage != "local") {
-			needed = true
-			break
-		}
-	}
-	if !needed {
-		return nil
-	}
-	cfg, err := settings.Load(ctx, m.store.DB)
-	if err != nil {
-		return err
-	}
+func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Track) ([]pendingRemote, error) {
+	cfg, cfgErr := settings.Load(ctx, m.store.DB)
 	clients := make(map[string]remote.Client)
-	var failures []string
+	var pending []pendingRemote
+	addPending := func(track catalog.Track, storageID, key, message string) {
+		pending = append(pending, pendingRemote{
+			trackID: track.ID, title: track.Title, storageID: storageID, key: key, message: message,
+		})
+	}
 	for _, track := range tracks {
-		storageID := track.OriginalStorage
-		if storageID == "" {
-			storageID = "local"
-		}
-		var storages []settings.Storage
-		if storageID != "local" {
-			found := false
-			for _, storage := range cfg.Storages {
-				if storage.ID == storageID && storage.Type != "local" {
-					storages = append(storages, storage)
-					found = true
-					break
-				}
-			}
-			if !found {
-				failures = append(failures, fmt.Sprintf("音频 %s：源文件存储 %s 不存在", track.ID, storageID))
+		storageID := strings.TrimSpace(track.OriginalStorage)
+		if storageID == "" || storageID == "local" {
+			if !track.RemoteSynced {
 				continue
 			}
-		} else if track.RemoteSynced {
-			for _, storage := range cfg.Storages {
-				if storage.Type != "local" {
-					storages = append(storages, storage)
-				}
+			if cfgErr != nil {
+				addPending(track, storageID, "", "读取存储设置失败："+cfgErr.Error())
+				continue
+			}
+			storageID = strings.TrimSpace(cfg.KeepOriginalStorage)
+			if storageID == "" || storageID == "local" {
+				continue
 			}
 		}
 		key := track.OriginalKey
 		if key == "" && track.OriginalPath != "" {
 			key = "originals/" + track.ID + "/" + filepath.Base(track.OriginalPath)
 		}
+		prefix := ""
 		if key == "" {
+			prefix = "originals/" + track.ID + "/"
+		}
+		if cfgErr != nil {
+			addPending(track, storageID, key+prefix, "读取存储设置失败："+cfgErr.Error())
 			continue
 		}
-		for _, storage := range storages {
-			client := clients[storage.ID]
-			if client == nil {
-				client, err = remote.New(storage)
-				if err != nil {
-					failures = append(failures, fmt.Sprintf("音频 %s：存储 %s 配置无效：%v", track.ID, storage.ID, err))
-					continue
-				}
-				clients[storage.ID] = client
+		storage, found := findRemoteStorage(cfg, storageID)
+		if !found {
+			addPending(track, storageID, key+prefix, fmt.Sprintf("源文件存储 %s 不存在", storageID))
+			continue
+		}
+		client := clients[storage.ID]
+		if client == nil {
+			var err error
+			client, err = m.newRemote(storage)
+			if err != nil {
+				addPending(track, storageID, key+prefix, fmt.Sprintf("存储 %s 配置无效：%v", storage.ID, err))
+				continue
 			}
-			if err := client.Delete(ctx, key); err != nil {
-				failures = append(failures, fmt.Sprintf("音频 %s：从存储 %s 删除 %s 失败：%v", track.ID, storage.ID, key, err))
-			}
+			clients[storage.ID] = client
+		}
+		deleteCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		err := deleteRemoteOriginal(deleteCtx, client, key, prefix)
+		cancel()
+		if err != nil {
+			addPending(track, storageID, key+prefix, fmt.Sprintf("从存储 %s 删除源文件失败：%v", storageID, err))
 		}
 	}
-	if len(failures) > 0 {
-		return &RemoteDeleteError{Failures: failures}
+	return pending, nil
+}
+
+type pendingRemote struct {
+	trackID   string
+	title     string
+	storageID string
+	key       string
+	message   string
+}
+
+func findRemoteStorage(cfg settings.Settings, id string) (settings.Storage, bool) {
+	for _, storage := range cfg.Storages {
+		if storage.ID == id && storage.Type != "local" {
+			return storage, true
+		}
+	}
+	return settings.Storage{ID: id}, false
+}
+
+func deleteRemoteOriginal(ctx context.Context, client remote.Client, key, prefix string) error {
+	if key != "" {
+		return client.Delete(ctx, key)
+	}
+	if prefix == "" {
+		return errors.New("无法确定远端对象键")
+	}
+	objects, err := client.List(ctx, prefix)
+	if err != nil {
+		return err
+	}
+	for _, object := range objects {
+		if err := client.Delete(ctx, object.Key); err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -681,6 +710,9 @@ func (m *Manager) DeleteDir(ctx context.Context, id int64, mode string, targetID
 	for _, item := range dirs {
 		if subtree[item.ID] {
 			subtreeDirs = append(subtreeDirs, item)
+			if item.System {
+				return 0, false, catalog.ErrSystemDir
+			}
 		}
 	}
 	sort.Slice(subtreeDirs, func(i, j int) bool { return len(subtreeDirs[i].Path) > len(subtreeDirs[j].Path) })

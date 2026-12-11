@@ -157,3 +157,24 @@ func TestNormalizeEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestWebDAVTestTimeout(t *testing.T) {
+	old := testTimeout
+	testTimeout = 200 * time.Millisecond
+	defer func() { testTimeout = old }()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		<-r.Context().Done()
+	}))
+	defer srv.Close()
+	client, err := New(settings.Storage{ID: "dav", Type: "webdav", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := client.Test(context.Background()); err == nil {
+		t.Fatal("expected timeout")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("timeout took %s", elapsed)
+	}
+}

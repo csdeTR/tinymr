@@ -244,3 +244,18 @@ func TestPlaylistOperations(t *testing.T) {
 		t.Fatalf("source items after move = %d", len(sourceItems))
 	}
 }
+
+func TestDeleteSystemDirRejected(t *testing.T) {
+	ctx := context.Background()
+	cat, st := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `UPDATE dirs SET system = 1 WHERE id = ?`, dir.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := cat.DeleteDir(ctx, dir.ID); !errors.Is(err, catalog.ErrSystemDir) {
+		t.Fatalf("delete system dir = %v", err)
+	}
+}

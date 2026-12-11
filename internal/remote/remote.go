@@ -11,6 +11,12 @@ import (
 
 var ErrUnsupported = errors.New("remote storage type not supported")
 
+var testTimeout = 8 * time.Second
+
+func testContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, testTimeout)
+}
+
 type Object struct {
 	Key      string    `json:"key"`
 	Size     int64     `json:"size"`

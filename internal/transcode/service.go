@@ -854,6 +854,10 @@ func (s *Service) setJobTrack(ctx context.Context, id, trackID string) {
 	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET track_id = ? WHERE id = ?`, trackID, id)
 }
 
+func (s *Service) setJobBitrate(ctx context.Context, id string, bitrate int) {
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET bitrate = ?, updated_at = ? WHERE id = ?`, bitrate, time.Now().UnixMilli(), id)
+}
+
 func (s *Service) process(ctx context.Context, job Job) {
 	settingsValue, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
@@ -896,6 +900,8 @@ func (s *Service) process(ctx context.Context, job Job) {
 		s.fail(ctx, job, err)
 		return
 	}
+	bitrate = effectiveBitrate(bitrate, probe.SourceBitrate)
+	s.setJobBitrate(ctx, job.ID, bitrate)
 	if probe.Title == "" {
 		probe.Title = fallbackTitle(job.OriginalName)
 	}
@@ -1232,30 +1238,33 @@ func IsAudioFile(name string) bool {
 type probeOutput struct {
 	Format struct {
 		Duration string            `json:"duration"`
+		BitRate  string            `json:"bit_rate"`
 		Tags     map[string]string `json:"tags"`
 	} `json:"format"`
 	Streams []struct {
 		CodecType  string            `json:"codec_type"`
 		SampleRate string            `json:"sample_rate"`
 		Channels   int               `json:"channels"`
+		BitRate    string            `json:"bit_rate"`
 		Tags       map[string]string `json:"tags"`
 	} `json:"streams"`
 }
 
 type probeResult struct {
-	Title      string
-	Artist     string
-	Album      string
-	DurationMS int64
-	SampleRate int
-	Channels   int
+	Title         string
+	Artist        string
+	Album         string
+	DurationMS    int64
+	SampleRate    int
+	Channels      int
+	SourceBitrate int
 }
 
 func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 	probeCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(probeCtx, ffprobe, "-v", "error",
-		"-show_entries", "format=duration:format_tags:stream=codec_type,sample_rate,channels:stream_tags",
+		"-show_entries", "format=duration,bit_rate:format_tags:stream=codec_type,sample_rate,channels,bit_rate:stream_tags",
 		"-of", "json", path)
 	var stderr limitedBuffer
 	stderr.limit = 8192
@@ -1273,10 +1282,11 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 		return probeResult{}, errors.New("音频时长无效")
 	}
 	result := probeResult{
-		Title:      tagValue(parsed.Format.Tags, "title"),
-		Artist:     tagValue(parsed.Format.Tags, "artist", "album_artist", "composer"),
-		Album:      tagValue(parsed.Format.Tags, "album"),
-		DurationMS: int64(seconds * 1000),
+		Title:         tagValue(parsed.Format.Tags, "title"),
+		Artist:        tagValue(parsed.Format.Tags, "artist", "album_artist", "composer"),
+		Album:         tagValue(parsed.Format.Tags, "album"),
+		DurationMS:    int64(seconds * 1000),
+		SourceBitrate: parseBitrateKbps(parsed.Format.BitRate),
 	}
 	for _, stream := range parsed.Streams {
 		if stream.CodecType != "audio" {
@@ -1284,6 +1294,9 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 		}
 		result.SampleRate, _ = strconv.Atoi(stream.SampleRate)
 		result.Channels = stream.Channels
+		if source := parseBitrateKbps(stream.BitRate); source > 0 {
+			result.SourceBitrate = source
+		}
 		if result.Title == "" {
 			result.Title = tagValue(stream.Tags, "title")
 		}
@@ -1296,6 +1309,27 @@ func probeFile(ctx context.Context, ffprobe, path string) (probeResult, error) {
 		break
 	}
 	return result, nil
+}
+
+func parseBitrateKbps(raw string) int {
+	bps, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil || bps <= 0 {
+		return 0
+	}
+	return int((bps + 500) / 1000)
+}
+
+func effectiveBitrate(requested, source int) int {
+	if requested <= 0 {
+		requested = 128
+	}
+	if source > 0 && source < requested {
+		requested = source
+	}
+	if requested < 8 {
+		requested = 8
+	}
+	return requested
 }
 
 func tagValue(tags map[string]string, names ...string) string {
