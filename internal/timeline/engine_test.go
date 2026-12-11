@@ -165,8 +165,103 @@ func TestCacheReadinessAndHLS(t *testing.T) {
 	if !strings.Contains(cache, "#EXT-X-MAP") || strings.Contains(cache, "#EXT-X-ENDLIST") {
 		t.Fatalf("unexpected cache manifest:\n%s", cache)
 	}
-	if strings.Count(cache, "#EXTINF") != 3 {
-		t.Fatalf("cache manifest should contain three segments:\n%s", cache)
+	if count := strings.Count(cache, "#EXTINF"); count != 16 {
+		t.Fatalf("cache manifest segment count = %d, want 16:\n%s", count, cache)
+	}
+	if !strings.Contains(cache, "#EXT-X-MEDIA-SEQUENCE:0") {
+		t.Fatalf("cache manifest media sequence mismatch:\n%s", cache)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/c/seg_00000.m4s") {
+		t.Fatalf("cache manifest should end at the live edge:\n%s", cache)
+	}
+	if count := strings.Count(cache, "#EXT-X-DISCONTINUITY\n"); count != 5 {
+		t.Fatalf("cache manifest discontinuity count = %d, want 5:\n%s", count, cache)
+	}
+}
+
+func TestCacheHLSWindowSpansTracks(t *testing.T) {
+	ctx := context.Background()
+	e, clock := setupDurationEngine(t, "deferred", 60, map[string]int64{"a": 150000, "b": 120000})
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(170 * time.Second)
+	cache, err := e.HLS(ctx, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if count := strings.Count(cache, "#EXTINF"); count != 17 {
+		t.Fatalf("cache manifest segment count = %d, want 17:\n%s", count, cache)
+	}
+	if !strings.Contains(cache, "#EXT-X-MEDIA-SEQUENCE:27") {
+		t.Fatalf("cache manifest media sequence mismatch:\n%s", cache)
+	}
+	if !strings.Contains(cache, "/api/segment/a/seg_00027.m4s") || !strings.Contains(cache, "/api/segment/b/seg_00005.m4s") {
+		t.Fatalf("cache manifest should span a and b:\n%s", cache)
+	}
+	if count := strings.Count(cache, "#EXT-X-DISCONTINUITY\n"); count != 1 {
+		t.Fatalf("cache manifest discontinuity count = %d, want 1:\n%s", count, cache)
+	}
+}
+
+func TestCacheHLSWindowMatchesLiveEdge(t *testing.T) {
+	ctx := context.Background()
+	e, clock := setupDurationEngine(t, "deferred", 60, map[string]int64{"a": 150000, "b": 120000})
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(170 * time.Second)
+	cache, err := e.HLS(ctx, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/b/seg_00005.m4s") {
+		t.Fatalf("cache manifest should end at b/seg_00005:\n%s", cache)
+	}
+	if strings.Contains(cache, "/api/segment/b/seg_00006.m4s") {
+		t.Fatalf("cache manifest contains segments beyond the live edge:\n%s", cache)
+	}
+}
+
+func TestCacheHLSWindowScalesWithCacheSeconds(t *testing.T) {
+	ctx := context.Background()
+	durations := map[string]int64{"a": 120000, "b": 120000, "c": 120000}
+	small, smallClock := setupDurationEngine(t, "deferred", 60, durations)
+	if _, err := small.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := small.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*smallClock = smallClock.Add(70 * time.Second)
+	smallManifest, err := small.HLS(ctx, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	large, largeClock := setupDurationEngine(t, "deferred", 120, durations)
+	if _, err := large.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := large.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*largeClock = largeClock.Add(130 * time.Second)
+	largeManifest, err := large.HLS(ctx, "cache")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	smallCount := strings.Count(smallManifest, "#EXTINF")
+	largeCount := strings.Count(largeManifest, "#EXTINF")
+	if largeCount <= smallCount || largeCount < smallCount*7/5 {
+		t.Fatalf("cache window did not scale: small=%d large=%d", smallCount, largeCount)
 	}
 }
 

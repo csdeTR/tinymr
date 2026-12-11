@@ -90,70 +90,65 @@ func (e *Engine) buildEntries(ctx context.Context, current *currentState, queue 
 	return entries, firstSeq
 }
 
-func (e *Engine) buildCacheEntries(ctx context.Context, current *currentState, queue []QueueItem, target *CachePosition) ([]hlsEntry, int64, error) {
+func (e *Engine) buildCacheEntries(ctx context.Context, current *currentState, _ []QueueItem, target *CachePosition) ([]hlsEntry, int64, error) {
 	targetTrack, err := e.catalog.Track(ctx, target.TrackID)
 	if err != nil {
 		return nil, 0, ErrCacheNotReady
 	}
-	rows, err := e.db.QueryContext(ctx, `SELECT track_id, seq_base, deleted FROM timeline_items
-		WHERE seq_base >= ? ORDER BY seq_base ASC LIMIT 200`, target.seqBase)
-	if err != nil {
-		return nil, 0, err
+	targetIndex, _ := segmentIndex(targetTrack.Segments, target.OffsetMS)
+	firstSeq := target.seqBase + int64(targetIndex)
+	edgeIndex, _ := segmentIndex(current.track.Segments, current.positionMS)
+	edgeSeqExclusive := current.mediaSeq + int64(edgeIndex) + 1
+	if firstSeq >= edgeSeqExclusive {
+		return nil, 0, ErrCacheNotReady
 	}
-	defer rows.Close()
 
 	var entries []hlsEntry
-	firstSeq := int64(0)
 	firstTrack := true
-	appendTrack := func(track catalog.Track, startIndex int) {
+	appendTrack := func(track catalog.Track, startIndex int, baseSeq int64) {
 		if startIndex < 0 {
 			startIndex = 0
 		}
 		if startIndex >= len(track.Segments) {
-			startIndex = len(track.Segments) - 1
+			return
 		}
-		for i := startIndex; i >= 0 && i < len(track.Segments) && len(entries) < 3; i++ {
+		seq := baseSeq + int64(startIndex)
+		for i := startIndex; i < len(track.Segments) && seq < edgeSeqExclusive; i++ {
 			entries = append(entries, hlsEntry{
 				trackID:       track.ID,
 				segment:       track.Segments[i],
 				discontinuity: !firstTrack && i == startIndex,
 			})
+			seq++
 		}
 		firstTrack = false
 	}
-	targetIndex, _ := segmentIndex(targetTrack.Segments, target.OffsetMS)
-	firstSeq = target.seqBase + int64(targetIndex)
-	appendTrack(targetTrack, targetIndex)
 
-	for rows.Next() && len(entries) < 3 {
+	appendTrack(targetTrack, targetIndex, target.seqBase)
+	rows, err := e.db.QueryContext(ctx, `SELECT track_id, seq_base, deleted FROM timeline_items
+		WHERE seq_base > ? AND seq_base < ? ORDER BY seq_base ASC LIMIT 2000`, target.seqBase, edgeSeqExclusive)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
 		var trackID string
 		var seqBase int64
 		var deleted int
 		if err := rows.Scan(&trackID, &seqBase, &deleted); err != nil {
 			return nil, 0, err
 		}
-		if seqBase <= target.seqBase || deleted != 0 {
+		if deleted != 0 || seqBase >= edgeSeqExclusive {
 			continue
 		}
 		track, err := e.catalog.Track(ctx, trackID)
 		if err != nil {
 			continue
 		}
-		appendTrack(track, 0)
+		appendTrack(track, 0, seqBase)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
-	}
-	for i := 0; i < len(queue) && len(entries) < 3; i++ {
-		track, err := e.catalog.Track(ctx, queue[i].TrackID)
-		if err != nil {
-			continue
-		}
-		appendTrack(track, 0)
-	}
-	for len(entries) < 3 {
-		appendTrack(current.track, 0)
-		break
 	}
 	if len(entries) == 0 {
 		return nil, 0, ErrCacheNotReady
