@@ -33,6 +33,8 @@
 
   async function api(path, options) {
     options = options || {};
+    var timeoutMs = Number(options.timeoutMs) || 0;
+    delete options.timeoutMs;
     var headers = options.headers || {};
     if (options.body && typeof options.body !== 'string' && !(options.body instanceof FormData)) {
       headers['Content-Type'] = 'application/json';
@@ -41,7 +43,26 @@
     if ((options.method || 'GET') !== 'GET') headers['X-TMR-CSRF'] = '1';
     options.headers = headers;
     options.credentials = 'same-origin';
-    var res = await fetch(path, options);
+    var timer = null;
+    var controller = null;
+    if (timeoutMs && window.AbortController) {
+      controller = new AbortController();
+      options.signal = controller.signal;
+      timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    }
+    var res;
+    try {
+      res = await fetch(path, options);
+    } catch (e) {
+      if (controller && controller.signal.aborted) {
+        var timeoutErr = new Error(tr('settings.m204'));
+        timeoutErr.code = 'timeout';
+        throw timeoutErr;
+      }
+      throw e;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
     var data = null;
     try { data = await res.json(); } catch (e) { /* 空响应 */ }
     if (!res.ok) {
@@ -65,7 +86,7 @@
     }
     if (!s.dock) s.dock = { alwaysActive: false, active: { bgAlpha: 0.72, alpha: 1, scale: 1 }, hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 } };
     if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
-    if (!s.libraryDisplay) s.libraryDisplay = { artist: true, album: false };
+    if (!s.libraryDisplay) s.libraryDisplay = { artist: true, album: false, bitrate: false, duration: true, added: false, version: 1 };
     state.settings = s;
   }
 
@@ -83,6 +104,10 @@
     audioEl = document.createElement('audio');
     audioEl.preload = 'none';
     audioEl.id = 'tmr-audio';
+    audioEl.addEventListener('error', function () {
+      var code = audioEl && audioEl.error ? audioEl.error.code : 0;
+      console.error('[tmr] audio element error', code);
+    });
     document.body.appendChild(audioEl);
   }
 
@@ -144,13 +169,13 @@
   }
 
   async function startAudio() {
-    ensureAudio();
     if (state.settings.playPasswordOn && !player.unlocked) { passwordPrompt(); return; }
     if (!state.current || !state.current.trackId) { toast(tr('play.m051')); return; }
     if (player.loading) return;
     player.loading = true;
     var mode = player.mode === 'cache' ? 'cache' : 'live';
     try {
+      if (mode === 'cache' && !cacheIsReady()) throw new Error(tr('play.m044'));
       var head = await fetch('/api/stream/' + mode + '.m3u8', { method: 'HEAD', credentials: 'same-origin' });
       if (head.status === 401) {
         player.loading = false;
@@ -159,12 +184,12 @@
         return;
       }
       if (!head.ok) {
-        var msg = tr('play.m052');
-        try { var data = await head.json(); if (data && data.error) msg = data.error.message; } catch (e) { /* 忽略 */ }
-        throw new Error(msg);
+        throw new Error(head.status === 404 ? tr('play.m051') : head.status === 409 ? tr('play.m044') : tr('play.m052'));
       }
       var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
       destroyPlayer();
+      ensureAudio();
+      player.loading = true;
       var url = '/api/stream/' + mode + '.m3u8';
       if (window.Hls && window.Hls.isSupported()) {
         var hls = new Hls(mode === 'cache' ? {
@@ -189,14 +214,15 @@
           });
         });
         hls.on(Hls.Events.ERROR, function (_, data) {
-          if (!data || !data.fatal) return;
+          if (!data || !data.fatal || player.hls !== hls) return;
+          console.error('[tmr] hls fatal', data.type, data.details, data.response && data.response.code, data.error && data.error.message);
           player.playing = false;
           player.loading = false;
           updatePlayButton();
           toast(tr('play.m052'));
         });
-        hls.loadSource(url);
         hls.attachMedia(audioEl);
+        hls.loadSource(url);
         player.hls = hls;
       } else {
         audioEl.src = url;
@@ -712,6 +738,11 @@
     var m = Math.floor(sec / 60);
     var s = sec % 60;
     return (m < 10 ? '0' : '') + m + ':' + (s < 10 ? '0' : '') + s;
+  }
+  function fmtPct(value) {
+    var n = Number(value);
+    if (!isFinite(n)) n = 0;
+    return String(Math.round(n * 100) / 100);
   }
   function queueCacheText() {
     var info = state.cacheInfo;
@@ -1355,8 +1386,9 @@
   /* ---------- 路由 ---------- */
 
   function routeName() {
-    var h = (location.hash || '#/play').replace(/^#\/?/, '');
-    return h || 'play';
+    var h = (location.hash || '#/play').replace(/^#\/?/, '') || 'play';
+    if (h === 'admin' || h === 'admin/') h = 'admin/queue';
+    return h;
   }
   function navigate(hash) {
     if (location.hash === hash) renderNav();
@@ -2208,17 +2240,16 @@
     var content =
       '<div class="page-head">' +
       '<div><h1>' + tr('playlists.m005') + '</h1><div class="sub">' + tr('playlists.m006') + '</div></div>' +
-      '<div class="actions"><div class="common-tools">' + batchToggleHTML('pl') +
+      '<div class="actions"><div class="common-tools">' + sideToggleHTML('pl') + batchToggleHTML('pl') +
       '<button class="btn btn-sm" data-action="pl-refresh">' + icon('refresh') + tr('playlists.m060') + '</button></div>' +
       '<div class="page-actions"><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div></div>' +
       '</div>' +
       '<div class="split split-narrow' + (ui.sidePanels.pl ? ' side-hidden' : '') + '">' +
-      '<aside class="card panel" data-side-panel="pl"><div class="panel-head" style="padding:0 0 10px;border-bottom:0"><div class="section-title" style="margin:0">' + tr('playlists.m008') + '</div><button class="btn-icon wide-only" data-action="toggle-side-panel" data-key="pl" title="' + tr('playlists.m088') + '">' + icon('list') + '</button></div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div></aside>' +
+      '<aside class="card panel" data-side-panel="pl"><div class="panel-head" style="padding:0 0 10px;border-bottom:0"><div class="section-title" style="margin:0">' + tr('playlists.m008') + '</div></div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div></aside>' +
       '<section class="card" style="overflow:hidden">' +
       (pl ?
         '<div class="panel-head pl-head"><div><h3 style="font-size:16px;font-weight:600">' + esc(pl.name) + '</h3><div class="meta" style="font-size:12px">' + pl.items.length + ' ' + tr('playlists.m010') + '</div></div>' +
         '<div class="row">' +
-        (ui.sidePanels.pl ? '<button class="btn-icon" data-action="toggle-side-panel" data-key="pl" title="' + tr('playlists.m089') + '">' + icon('list') + '</button>' : '') +
         '<button class="btn btn-sm" data-action="pl-settings">' + icon('settings') + tr('settings.m168') + '</button>' +
         '<button class="btn btn-sm" data-action="pl-to-queue">' + icon('layers') + tr('playlists.m011') + '</button>' +
         '<button class="btn btn-sm" data-action="pl-add-items">' + icon('plus') + tr('playlists.m012') + '</button>' +
@@ -2272,7 +2303,7 @@
       '<div class="set-field"><div class="info"><b>' + tr('library.m154') + '</b><span>' + tr('library.m155') + '</span></div><label class="switch"><input type="checkbox" id="pl-set-artist"' + (pl.showArtist ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('library.m156') + '</b><span>' + tr('library.m157') + '</span></div><label class="switch"><input type="checkbox" id="pl-set-album"' + (pl.showAlbum ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="pl-settings-save">' + tr('library.m080') + '</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="pl-settings-save">' + tr('library.m146') + '</button></div>'
     );
   }
 
@@ -2298,7 +2329,7 @@
     openModal(
       modalHead(tr('playlists.m013'), esc(pl.name)) +
       '<div class="modal-body"><div class="field"><label for="pl-item-name">' + tr('playlists.m026') + '</label><input class="input" id="pl-item-name" value="' + esc(pl.name) + '"></div></div>' +
-      '<div class="modal-foot"><button class="btn btn-danger" data-action="pl-item-delete" data-id="' + id + '">' + icon('trash') + tr('playlists.m014') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="pl-item-save" data-id="' + id + '">' + tr('library.m080') + '</button></div>'
+      '<div class="modal-foot"><button class="btn btn-danger" data-action="pl-item-delete" data-id="' + id + '">' + icon('trash') + tr('playlists.m014') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="pl-item-save" data-id="' + id + '">' + tr('library.m146') + '</button></div>'
     );
   }
 
@@ -2493,8 +2524,9 @@
       var count = dirTrackCount(d.id);
       var dirKey = String(d.dirId);
       var dirSel = !!ui.dirSelected[dirKey];
-      return '<div class="tree-row" data-sel-key="dirs" data-sel-id="' + dirKey + '" data-sel-index="' + dirKey + '" style="padding-left:' + (depth * 12) + 'px">' +
-        '<label class="sel-box"><input type="checkbox" data-sel-check="dirs" data-sel-id="' + dirKey + '"' + (dirSel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
+      var selectable = !d.system;
+      return '<div class="tree-row"' + (selectable ? ' data-sel-key="dirs" data-sel-id="' + dirKey + '" data-sel-index="' + dirKey + '"' : '') + ' style="padding-left:' + (depth * 12) + 'px">' +
+        '<label class="sel-box"><input type="checkbox"' + (selectable ? ' data-sel-check="dirs" data-sel-id="' + dirKey + '"' + (dirSel ? ' checked' : '') : ' disabled') + ' aria-label="' + tr('select.m001') + '"></label>' +
         (kids.length ? '<button class="tree-toggle' + (ui.openDirs[d.id] ? ' open' : '') + '" data-action="lib-toggle" data-dir="' + esc(d.id) + '" aria-label="' + tr('library.m001') + '">' + icon('chevron') + '</button>' : '<span class="tree-toggle"></span>') +
         '<button class="tree-item' + (ui.libraryDir === d.id ? ' active' : '') + '" data-action="lib-select-dir" data-dir="' + esc(d.id) + '" style="flex:1">' + icon('folder') + '<span class="name">' + esc(d.name) + '</span><span class="count">' + count + '</span></button>' +
         '<button class="btn-icon tree-more" data-action="dir-more" data-dir="' + esc(d.id) + '" title="' + tr('library.m071') + '">' + icon('more') + '</button>' +
@@ -2525,28 +2557,130 @@
     return librarySort(list);
   }
 
+  function libraryDisplayState() {
+    var d = state.settings.libraryDisplay || {};
+    return {
+      artist: d.artist === undefined ? true : !!d.artist,
+      album: !!d.album,
+      bitrate: !!d.bitrate,
+      duration: d.duration === undefined ? true : !!d.duration,
+      added: !!d.added
+    };
+  }
+
+  function libraryColWidths() {
+    var widths = { title: 240, bitrate: 76, duration: 72, added: 90 };
+    try {
+      var saved = JSON.parse(localStorage.getItem('tmr.libraryCols') || 'null');
+      if (saved) {
+        ['title', 'bitrate', 'duration', 'added'].forEach(function (key) {
+          var n = Number(saved[key]);
+          if (isFinite(n)) widths[key] = Math.round(n);
+        });
+      }
+    } catch (e) { /* 忽略 */ }
+    widths.title = Math.max(140, Math.min(640, widths.title));
+    ['bitrate', 'duration', 'added'].forEach(function (key) {
+      widths[key] = Math.max(56, Math.min(220, widths[key]));
+    });
+    return widths;
+  }
+
+  function libraryColTemplate(batch, widths) {
+    var d = libraryDisplayState();
+    widths = widths || libraryColWidths();
+    var parts = [];
+    if (batch) parts.push('22px');
+    parts.push('minmax(' + widths.title + 'px,1fr)');
+    if (d.bitrate) parts.push(widths.bitrate + 'px');
+    if (d.duration) parts.push(widths.duration + 'px');
+    if (d.added) parts.push(widths.added + 'px');
+    parts.push('104px');
+    return parts.join(' ');
+  }
+
+  function applyLibraryColVars(widths) {
+    var tbl = document.querySelector('[data-lib-table]');
+    if (!tbl) return;
+    widths = widths || libraryColWidths();
+    tbl.style.setProperty('--lib-cols', libraryColTemplate(false, widths));
+    tbl.style.setProperty('--lib-cols-batch', libraryColTemplate(true, widths));
+  }
+
+  function libraryHeadHTML() {
+    var d = libraryDisplayState();
+    var out = '<div class="lib-col" data-col="title">' + tr('library.m016') + '<span class="col-grip" data-col="title"></span></div>';
+    if (d.bitrate) out += '<div class="lib-col num-head" data-col="bitrate">' + tr('library.m017') + '<span class="col-grip" data-col="bitrate"></span></div>';
+    if (d.duration) out += '<div class="lib-col num-head" data-col="duration">' + tr('library.m018') + '<span class="col-grip" data-col="duration"></span></div>';
+    if (d.added) out += '<div class="lib-col num-head" data-col="added">' + tr('library.m019') + '<span class="col-grip" data-col="added"></span></div>';
+    out += '<div class="lib-col ops-head" data-col="ops">' + tr('library.m020') + '</div>';
+    return out;
+  }
+
+  function bindLibraryColResize() {
+    var tbl = document.querySelector('[data-lib-table]');
+    if (!tbl || window.matchMedia('(max-width: 860px)').matches) return;
+    Array.prototype.forEach.call(tbl.querySelectorAll('.col-grip'), function (grip) {
+      grip.addEventListener('pointerdown', function (e) {
+        e.preventDefault();
+        e.stopPropagation();
+        var key = grip.getAttribute('data-col');
+        var cell = grip.parentElement;
+        var widths = libraryColWidths();
+        var startX = e.clientX;
+        var startWidth = cell.getBoundingClientRect().width;
+        if (key === 'title') widths.title = Math.round(startWidth);
+        else widths[key] = Math.round(startWidth);
+        grip.setPointerCapture(e.pointerId);
+        var move = function (ev) {
+          var min = key === 'title' ? 140 : 56;
+          var max = key === 'title' ? 640 : 220;
+          var next = Math.max(min, Math.min(max, startWidth + ev.clientX - startX));
+          if (key === 'title') widths.title = Math.round(next);
+          else widths[key] = Math.round(next);
+          applyLibraryColVars(widths);
+        };
+        var up = function () {
+          grip.removeEventListener('pointermove', move);
+          grip.removeEventListener('pointerup', up);
+          grip.removeEventListener('pointercancel', up);
+          try { localStorage.setItem('tmr.libraryCols', JSON.stringify(widths)); } catch (err) { /* 忽略 */ }
+        };
+        grip.addEventListener('pointermove', move);
+        grip.addEventListener('pointerup', up);
+        grip.addEventListener('pointercancel', up);
+      });
+    });
+  }
+
   function tracksHTML() {
     var list = libraryVisibleTracks();
     if (!list.length) return '<div class="empty"><strong>' + tr('library.m002') + '</strong>' + tr('library.m003') + '</div>';
-    var display = state.settings.libraryDisplay || { artist: true, album: false };
+    var display = libraryDisplayState();
     return list.map(function (t, idx) {
       var sel = !!ui.selected[t.id];
       var lines = [];
       if (display.artist && t.artist) lines.push('<span class="line">' + esc(t.artist) + '</span>');
       if (display.album && t.album) lines.push('<span class="line">' + esc(t.album) + '</span>');
       if (ui.search.trim()) lines.push('<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>');
+      var nums = '';
+      if (display.bitrate) nums += '<div class="num">' + t.bitrate + ' kbps</div>';
+      if (display.duration) nums += '<div class="num">' + fmtDur(t.duration) + '</div>';
+      if (display.added) nums += '<div class="num">' + fmtAgo(t.addedAt) + '</div>';
+      var meta = [];
+      if (display.bitrate) meta.push('<span>' + t.bitrate + ' kbps</span>');
+      if (display.duration) meta.push('<span>' + fmtDur(t.duration) + '</span>');
+      if (display.added) meta.push('<span>' + fmtAgo(t.addedAt) + '</span>');
       var remoteOps = t.remoteState === 'failed' ? '<button class="btn-icon warn" data-action="track-retry-upload" data-id="' + esc(t.id) + '" title="' + tr('library.m159') + '">' + icon('upload') + '</button>' : '';
       return '<div class="tbl-row' + (sel ? ' selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
         '<label class="sel-box"><input type="checkbox" data-sel-check="lib" data-sel-id="' + esc(t.id) + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
         '<div class="t-title"><b>' + esc(t.title) + '</b>' + lines.join('') + '</div>' +
-        '<div class="num">' + t.bitrate + 'k</div>' +
-        '<div class="num">' + fmtDur(t.duration) + '</div>' +
-        '<div class="num">' + fmtAgo(t.addedAt) + '</div>' +
+        nums +
         '<div class="ops">' + remoteOps +
         '<button class="btn-icon" data-action="track-queue" data-id="' + esc(t.id) + '" title="' + tr('library.m005') + '">' + icon('layers') + '</button>' +
         '<button class="btn-icon" data-action="lib-more" data-id="' + esc(t.id) + '" title="' + tr('library.m006') + '">' + icon('more') + '</button>' +
         '</div>' +
-        '<div class="meta-mobile"><span>' + t.bitrate + 'k</span><span>' + fmtDur(t.duration) + '</span></div>' +
+        '<div class="meta-mobile">' + meta.join('') + '</div>' +
         '</div>';
     }).join('');
   }
@@ -2571,6 +2705,14 @@
     return '<button class="btn btn-sm batch-toggle' + (ui.batchMode[key] ? ' active' : '') + '" data-action="batch-mode" data-key="' + key + '" aria-pressed="' + (ui.batchMode[key] ? 'true' : 'false') + '">' + icon('list') + (label || tr('select.m001')) + '</button>';
   }
 
+  function sideToggleHTML(key) {
+    var hidden = !!ui.sidePanels[key];
+    var title = key === 'pl'
+      ? tr(hidden ? 'playlists.m089' : 'playlists.m088')
+      : tr(hidden ? 'library.m148' : 'library.m147');
+    return '<button class="btn btn-sm side-toggle' + (hidden ? ' active' : '') + '" data-action="toggle-side-panel" data-key="' + key + '" aria-pressed="' + (hidden ? 'true' : 'false') + '" title="' + title + '" aria-label="' + title + '">' + icon('list') + '</button>';
+  }
+
   function renderLibrary() {
     var sortOpts = [
       ['added-desc', tr('library.m161')],
@@ -2585,7 +2727,7 @@
       '<div class="page-head">' +
       '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + state.tracks.length + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div></div>' +
       '<div class="actions"><div class="common-tools">' +
-      batchToggleHTML('lib') +
+      sideToggleHTML('lib') + batchToggleHTML('lib') +
       '<button class="btn btn-sm" data-action="lib-refresh">' + icon('refresh') + tr('library.m083') + '</button>' +
       '</div><div class="page-actions">' +
       '<button class="btn btn-sm" data-action="lib-settings">' + icon('settings') + tr('settings.m168') + '</button>' +
@@ -2594,25 +2736,24 @@
       '</div></div></div>' +
       '<div class="split' + (ui.sidePanels.lib ? ' side-hidden' : '') + '">' +
       '<aside class="card panel tree-panel" data-side-panel="lib">' +
-      '<div class="panel-head tree-head"><div class="section-title">' + tr('library.m012') + '</div>' + batchToggleHTML('dirs', tr('library.m191')) +
-      '<button class="btn-icon wide-only" data-action="lib-hide-side" title="' + tr('library.m147') + '">' + icon('list') + '</button></div>' +
+      '<div class="panel-head tree-head"><div class="section-title">' + tr('library.m012') + '</div>' + batchToggleHTML('dirs', tr('library.m191')) + '</div>' +
       '<div class="tree">' + treeHTML(null, 0) + '</div></aside>' +
       '<section class="card" style="overflow:hidden">' +
-      '<div class="lib-crumb-row">' + libraryBreadcrumb() +
-      (ui.sidePanels.lib ? '<button class="btn btn-sm" data-action="lib-show-side">' + icon('folder') + tr('library.m148') + '</button>' : '') +
-      '</div>' +
+      '<div class="lib-crumb-row">' + libraryBreadcrumb() + '</div>' +
       '<div class="panel-head" style="gap:12px;flex-wrap:wrap">' +
       '<div class="search grow" style="max-width:300px">' + icon('search') + '<input class="input" id="lib-search" placeholder="' + tr('library.m169') + '" value="' + esc(ui.search) + '"></div>' +
       '<select class="select" id="lib-sort" style="max-width:170px">' + sortOpts + '</select>' +
       '<span class="dim" style="font-size:12.5px" id="lib-visible-count">' + libraryVisibleTracks().length + ' ' + tr('library.m026') + '</span>' +
       '</div>' +
-      '<div class="tbl">' +
-      '<div class="tbl-head"><div class="sel-head"></div><div>' + tr('library.m016') + '</div><div>' + tr('library.m017') + '</div><div>' + tr('library.m018') + '</div><div>' + tr('library.m019') + '</div><div style="text-align:right">' + tr('library.m020') + '</div></div>' +
+      '<div class="tbl" data-lib-table>' +
+      '<div class="tbl-head"><div class="sel-head"></div>' + libraryHeadHTML() + '</div>' +
       '<div id="lib-rows">' + tracksHTML() + '</div>' +
       '</div>' +
       '</section></div>' +
       batchbarSlot('lib') + batchbarSlot('dirs');
     adminShell('library', content);
+    applyLibraryColVars();
+    bindLibraryColResize();
   }
 
   function refreshLibraryRows() {
@@ -2643,12 +2784,16 @@
   }
 
   function openLibrarySettings() {
-    var display = state.settings.libraryDisplay || { artist: true, album: false };
+    var display = state.settings.libraryDisplay || {};
+    var on = function (value, fallback) { return value === undefined ? fallback : !!value; };
     openModal(
       modalHead(tr('library.m171'), tr('library.m172')) +
       '<div class="modal-body">' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m173') + '</b><span>' + tr('library.m154') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-artist"' + (display.artist ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('library.m174') + '</b><span>' + tr('library.m156') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-album"' + (display.album ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('library.m173') + '</b><span>' + tr('library.m154') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-artist"' + (on(display.artist, true) ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('library.m174') + '</b><span>' + tr('library.m156') + '</span></div><label class="switch"><input type="checkbox" id="lib-set-album"' + (on(display.album, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('library.m017') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-bitrate"' + (on(display.bitrate, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('library.m018') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-duration"' + (on(display.duration, true) ? ' checked' : '') + '><span class="track"></span></label></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('library.m019') + '</b></div><label class="switch"><input type="checkbox" id="lib-set-added"' + (on(display.added, false) ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button><button class="btn btn-primary" data-action="lib-settings-save">' + tr('library.m146') + '</button></div>'
     );
@@ -2657,7 +2802,11 @@
   async function saveLibrarySettings() {
     state.settings.libraryDisplay = {
       artist: !!($('#lib-set-artist') || {}).checked,
-      album: !!($('#lib-set-album') || {}).checked
+      album: !!($('#lib-set-album') || {}).checked,
+      bitrate: !!($('#lib-set-bitrate') || {}).checked,
+      duration: !!($('#lib-set-duration') || {}).checked,
+      added: !!($('#lib-set-added') || {}).checked,
+      version: 1
     };
     try {
       var ok = await persistSettingsNow();
@@ -2701,19 +2850,22 @@
     }
   }
 
-  function openLibRetranscode() {
-    var ids = Object.keys(ui.selected);
-    if (!ids.length) return;
-    var current = Number(state.settings.bitrate) || 128;
+  function bitrateOptionsHTML(selected) {
+    var current = Number(selected) || 128;
     var rates = [64, 96, 128, 160, 192, 256, 320];
     if (rates.indexOf(current) < 0) rates.push(current);
     rates.sort(function (a, b) { return a - b; });
-    var opts = rates.map(function (r) {
+    return rates.map(function (r) {
       return '<option value="' + r + '"' + (r === current ? ' selected' : '') + '>' + r + ' kbps</option>';
     }).join('');
+  }
+
+  function openLibRetranscode() {
+    var ids = Object.keys(ui.selected);
+    if (!ids.length) return;
     openModal(
       modalHead(tr('library.m153'), tr('library.m175', { n: ids.length })) +
-      '<div class="modal-body"><div class="field"><label for="lib-retrans-rate">' + tr('library.m179') + '</label><select class="select" id="lib-retrans-rate">' + opts + '</select></div>' +
+      '<div class="modal-body"><div class="field"><label for="lib-retrans-rate">' + tr('library.m179') + '</label><select class="select" id="lib-retrans-rate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select></div>' +
       '<p class="hint">' + tr('library.m180') + '</p><p class="hint" id="lib-retrans-error" style="color:var(--danger);min-height:16px"></p></div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-ok">' + tr('library.m181') + '</button></div>'
     );
@@ -2847,6 +2999,7 @@
       await refreshAdmin();
       toast(tr('library.m092'));
       render();
+      maybeOpenRemoteCleanup();
     } catch (e) { showErrorDetail(e); }
   }
 
@@ -3113,7 +3266,7 @@
       '<div class="field"><label for="lm-artist">' + tr('library.m073') + '</label><input class="input" id="lm-artist" value="' + esc(t.artist) + '"></div>' +
       '<div class="field"><label for="lm-album">' + tr('library.m074') + '</label><input class="input" id="lm-album" value="' + esc(t.album) + '"></div>' +
       '<p class="hint">' + tr('library.m075') + '</p>' +
-      '<div class="set-block" style="margin-top:14px"><h3>' + tr('library.m109') + '</h3><div id="lib-original-info"><p class="hint">' + tr('library.m110') + '</p></div></div>' +
+      '<div class="set-block" style="margin-top:14px"><h3>' + tr('library.m109') + '</h3><button class="btn btn-sm" id="lib-original-open" data-action="lib-original-open" data-id="' + id + '" disabled>' + icon('music') + tr('library.m110') + '</button></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn btn-sm" data-action="lib-more-playlist" data-id="' + id + '">' + icon('plus') + tr('library.m076') + '</button><button class="btn btn-sm" data-action="lib-more-retrans" data-id="' + id + '">' + icon('refresh') + tr('library.m077') + '</button><button class="btn btn-sm btn-danger" data-action="lib-more-delete" data-id="' + id + '">' + icon('trash') + tr('library.m078') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('library.m079') + '</button><button class="btn btn-primary" data-action="lib-save-meta" data-id="' + id + '">' + tr('library.m080') + '</button></div>',
       true
@@ -3125,13 +3278,34 @@
     ui.originalTrack = id;
     try {
       var res = await api('/api/admin/tracks/' + id + '/original');
-      if (ui.originalTrack !== id || !$('#lib-original-info')) return;
+      var button = $('#lib-original-open');
+      if (ui.originalTrack !== id || !button) return;
       ui.originalInfo = res.original || null;
-      $('#lib-original-info').innerHTML = originalInfoHTML(ui.originalInfo);
+      button.disabled = false;
+      button.innerHTML = icon('music') + tr(ui.originalInfo ? 'library.m109' : 'library.m192');
     } catch (e) {
-      var box = $('#lib-original-info');
-      if (box) box.innerHTML = '<p class="hint">' + esc(e.message) + '</p>';
+      var button = $('#lib-original-open');
+      if (button) {
+        button.disabled = true;
+        button.innerHTML = icon('music') + tr('library.m111');
+        button.title = e.message;
+      }
     }
+  }
+
+  function openOriginalSourceModal(id) {
+    var track = trackById(id);
+    if (!track) return;
+    if (!ui.originalInfo || !ui.originalInfo.originalKept) {
+      chooseOriginalUpload(id);
+      return;
+    }
+    openModal(
+      modalHead(tr('library.m109'), esc(track.title)) +
+      '<div class="modal-body">' + originalInfoHTML(ui.originalInfo) + '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="lib-original-back" data-id="' + id + '">' + tr('library.m194') + '</button><button class="btn btn-primary" data-action="modal-close">' + tr('library.m079') + '</button></div>',
+      true
+    );
   }
 
   function originalInfoHTML(info) {
@@ -3196,10 +3370,11 @@
         f.status === 'failed' ? '<span class="badge badge-danger">' + tr('import.m002') + '</span>' :
         f.status === 'paused' ? '<span class="badge badge-warn">' + tr('import.m053') + '</span>' :
         f.status === 'transcoding' ? '<span class="badge badge-warn">' + tr('import.m003') + '</span>' : '<span class="badge badge-dim">' + tr('import.m004') + '</span>';
+      var pct = fmtPct(f.progress);
       var cell = f.status === 'transcoding'
-        ? '<div style="display:flex;flex-direction:column;gap:4px;min-width:80px"><div class="bar"><i style="width:' + f.progress + '%"></i></div><span class="dim" style="font-size:11px">' + tr('import.m005') + ' ' + f.progress + '%</span></div>'
+        ? '<div style="display:flex;flex-direction:column;gap:4px;min-width:80px"><div class="bar"><i style="width:' + pct + '%"></i></div><span class="dim" style="font-size:11px">' + tr('import.m005') + ' ' + pct + '%</span></div>'
         : badge;
-      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + state.settings.bitrate + 'kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
+      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + (Number(f.bitrate) || state.settings.bitrate) + ' kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
       var remoteBadge = '';
       if (f.remoteState === 'failed') remoteBadge = ' <span class="badge badge-danger">' + tr('import.m093') + '</span>';
       else if (f.remoteState === 'uploading') remoteBadge = ' <span class="badge badge-warn">' + tr('import.m094') + '</span>';
@@ -3435,10 +3610,9 @@
       '</div>';
   }
 
-  function playSection() {
+  function playSettingsBlocks() {
     var s = state.settings;
-    return '<div class="card settings-section">' +
-      '<div class="set-block"><h3>' + icon('music') + tr('settings.m065') + '</h3>' +
+    return '<div class="set-block"><h3>' + icon('music') + tr('settings.m065') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m066') + '</b><span>' + tr('settings.m067') + '</span></div>' +
       '<select class="select" style="max-width:240px" data-setting="displayOrder">' +
       '<option value="stacked"' + (s.displayOrder === 'stacked' ? ' selected' : '') + '>' + tr('settings.m068') + '</option>' +
@@ -3456,14 +3630,17 @@
       '<div class="set-field"><div class="info"><b>' + tr('settings.m084') + '</b><span>' + tr('settings.m085') + '</span></div><label class="switch"><input type="checkbox" data-setting="playPasswordOn"' + (s.playPasswordOn ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label for="s-playpw">' + tr('settings.m086') + '</label><input class="input" id="s-playpw" value="' + esc(s.playPassword) + '" data-setting="playPassword"></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m087') + '</b><span>' + tr('settings.m088') + '</span></div><label class="switch"><input type="checkbox" data-setting="autoShuffle"' + (s.autoShuffle ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '</div>' +
       '</div>';
+  }
+
+  function playSection() {
+    return '<div class="card settings-section">' + playSettingsBlocks() + '</div>';
   }
 
   function openQueueSettings() {
     openModal(
       modalHead(tr('queue.m050'), tr('queue.m051')) +
-      '<div class="modal-body" style="padding:0"><div class="card settings-section" style="border:0;background:transparent">' + playSection() + '</div></div>' +
+      '<div class="modal-body">' + playSettingsBlocks() + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="queue-settings-save">' + tr('library.m146') + '</button></div>',
       true
     );
@@ -3477,19 +3654,22 @@
     if (routeName() === 'admin/queue') renderQueue();
   }
 
-  function transcodeSection() {
+  function transcodeSettingsBlocks() {
     var s = state.settings;
     var opts = storageOptions().map(function (o) {
       return '<option value="' + o.id + '"' + (s.keepOriginalStorage === o.id ? ' selected' : '') + '>' + esc(o.label) + '</option>';
     }).join('');
-    return '<div class="card settings-section">' +
-      '<div class="set-block"><h3>' + icon('music') + tr('settings.m089') + '</h3>' +
+    return '<div class="set-block"><h3>' + icon('music') + tr('settings.m089') + '</h3>' +
       '<div class="field"><label for="s-bitrate">' + tr('settings.m090') + '</label><select class="select" id="s-bitrate" data-setting="bitrate">' +
       [64, 96, 128, 160, 192, 256, 320].map(function (b) { return '<option value="' + b + '"' + (s.bitrate === b ? ' selected' : '') + '>' + b + ' kbps AAC</option>'; }).join('') +
       '</select><span class="hint">' + tr('settings.m091') + '</span></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m092') + '</b><span>' + tr('settings.m093') + '</span></div><label class="switch"><input type="checkbox" data-setting="keepOriginal"' + (s.keepOriginal ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label for="s-keep-storage">' + tr('settings.m094') + '</label><select class="select" id="s-keep-storage" data-setting="keepOriginalStorage">' + opts + '</select><span class="hint">' + tr('settings.m095') + '</span></div>' +
-      '</div></div>';
+      '</div>';
+  }
+
+  function transcodeSection() {
+    return '<div class="card settings-section">' + transcodeSettingsBlocks() + '</div>';
   }
 
   function storageTypeLabel(type) {
@@ -3513,7 +3693,7 @@
       '<div class="set-block"><h3>' + icon('server') + tr('settings.m104') + '</h3>' +
       '<p class="desc">' + tr('settings.m105') + 'id ' + tr('settings.m106') + '</p>' +
       '<div class="storage-list">' + rows + '</div>' +
-      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="storage-add">' + icon('plus') + tr('settings.m107') + '</button></div>' +
+      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="storage-add">' + icon('plus') + tr('settings.m107') + '</button><button class="btn btn-sm" data-action="storage-cleanup-open">' + icon('refresh') + tr('settings.m205') + '</button></div>' +
       '</div></div>';
   }
 
@@ -3557,7 +3737,7 @@
       '<p class="hint" id="storage-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('settings.m126') + '</button>' +
-      (ui.storageSetup ? '<button class="btn" data-action="setup-storage-test-draft">' + tr('auth.m078') + '</button>' : '') +
+      (ui.storageSetup ? '<button class="btn" data-action="setup-storage-test-draft">' + tr('auth.m078') + '</button>' : '<button class="btn" data-action="storage-test-draft">' + tr('auth.m078') + '</button>') +
       '<button class="btn btn-primary" data-action="storage-save">' + tr('settings.m127') + '</button></div>',
       true
     );
@@ -3609,12 +3789,24 @@
     var id = (($('#st-id') || {}).value || '').trim();
     var storage = readStorageForm(storageDefaults(id, '', 's3', false));
     var err = $('#storage-error');
-    if (err) { err.style.color = 'var(--danger)'; err.textContent = tr('modal.m002') + '...'; }
+    var button = document.querySelector('[data-action="setup-storage-test-draft"]');
+    if (button && button.disabled) return;
+    var old = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = tr('settings.m203');
+    }
+    if (err) { err.style.color = 'var(--dim)'; err.textContent = tr('settings.m203'); }
     try {
-      await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage } });
+      await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage }, timeoutMs: 12000 });
       if (err) { err.style.color = 'var(--ok)'; err.textContent = tr('auth.m079'); }
     } catch (e) {
       if (err) { err.style.color = 'var(--danger)'; err.textContent = e.message; }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = old;
+      }
     }
   }
 
@@ -3890,6 +4082,10 @@
       case 'storage-save': saveStorage(); break;
       case 'storage-delete': deleteStorage(el.getAttribute('data-id')); break;
       case 'storage-test': testStorage(id); break;
+      case 'storage-test-draft': testStorageDraft(); break;
+      case 'storage-cleanup-open': openRemoteCleanup(); break;
+      case 'cleanup-retry': retryRemoteCleanup(Number(id), el); break;
+      case 'cleanup-force': forceRemoteCleanup(Number(id)); break;
       case 'storage-sync': syncStorage(id); break;
       case 'toggle-drawer': toggleDrawer(); break;
 
@@ -4012,6 +4208,8 @@
         toast(tr('events.m020'));
         break;
       case 'lib-more': openLibMore(id); break;
+      case 'lib-original-open': openOriginalSourceModal(id); break;
+      case 'lib-original-back': openLibMore(id); break;
       case 'lib-save-meta': saveLibMeta(id); break;
       case 'lib-more-playlist':
         closeModal(); openPlaylistPicker([id]);
@@ -4060,14 +4258,6 @@
         break;
       case 'lib-settings': openLibrarySettings(); break;
       case 'lib-settings-save': saveLibrarySettings(); break;
-      case 'lib-hide-side':
-        ui.sidePanels.lib = true;
-        renderLibrary();
-        break;
-      case 'lib-show-side':
-        ui.sidePanels.lib = false;
-        renderLibrary();
-        break;
       case 'lib-breadcrumb':
         ui.libraryDir = el.getAttribute('data-dir') || '';
         ui.search = '';
@@ -4411,7 +4601,7 @@
 
   /* ---------- 服务端数据层 ---------- */
 
-  var adminState = { prefetch: null, dirPaths: {}, lastImport: 0, lastListeners: 0, importSig: '', settingsTimer: null };
+  var adminState = { prefetch: null, dirPaths: {}, lastQueue: 0, lastImport: 0, lastListeners: 0, importSig: '', settingsTimer: null };
 
   function adaptDirs(list) {
     var byID = {};
@@ -4529,7 +4719,7 @@
     var res = await api('/api/admin/import/status');
     state.incoming = (res.jobs || []).map(adaptJob);
     adminState.lastImport = Date.now();
-    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
   }
 
   async function refreshIncomingFiles() {
@@ -4568,7 +4758,7 @@
     if (!state.dirs.some(function (d) { return d.id === ui.libraryDir; })) {
       ui.libraryDir = state.dirs[0] ? state.dirs[0].id : '';
     }
-    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
     adminState.lastImport = Date.now();
     adminState.lastListeners = Date.now();
     applyAppearance();
@@ -4591,7 +4781,7 @@
       if (r === 'admin/import' && Date.now() - adminState.lastImport > 900) {
         var res = await api('/api/admin/import/status');
         var jobs = (res.jobs || []).map(adaptJob);
-        var sig = jobs.map(function (j) { return j.jobId + ':' + j.status + ':' + j.progress; }).join('|');
+        var sig = jobs.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
         adminState.lastImport = Date.now();
         state.incoming = jobs;
         if (sig !== adminState.importSig && routeName() === 'admin/import' && ui.importTab === 'jobs') {
@@ -4625,7 +4815,7 @@
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
       displayOrder: s.displayOrder, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
       idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
-      libraryDisplay: s.libraryDisplay || { artist: true, album: false },
+      libraryDisplay: s.libraryDisplay || { artist: true, album: false, bitrate: false, duration: true, added: false, version: 1 },
       appearance: {
         mode: s.appearance.mode,
         font: {
@@ -5081,7 +5271,7 @@
       '<div class="field"><label for="dir-name">' + tr('library.m061') + '</label><input class="input" id="dir-name" value="' + esc(dir.name) + '"' + (dir.system ? ' disabled' : '') + '>' +
       (dir.system ? '<span class="hint">' + tr('library.m170') + '</span>' : '') + '</div>' +
       '<div class="field"><label for="dir-parent">' + tr('library.m063') + '</label><select class="select" id="dir-parent"><option value="">' + tr('library.m064') + '</option>' + parents + '</select></div>' +
-      '<div class="row" style="margin-top:6px"><button class="btn btn-sm" data-action="dir-new-child">' + icon('plus') + tr('library.m094') + '</button><span class="grow"></span><button class="btn btn-sm btn-danger" data-action="dir-delete-open">' + icon('trash') + tr('library.m095') + '</button></div>' +
+      '<div class="row" style="margin-top:6px"><button class="btn btn-sm" data-action="dir-new-child">' + icon('plus') + tr('library.m094') + '</button><span class="grow"></span>' + (dir.system ? '' : '<button class="btn btn-sm btn-danger" data-action="dir-delete-open">' + icon('trash') + tr('library.m095') + '</button>') + '</div>' +
       '<p class="hint" id="dir-modal-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button><button class="btn btn-primary" data-action="dir-move-save">' + tr('library.m146') + '</button></div>'
@@ -5112,7 +5302,7 @@
 
   function openDirDelete(path) {
     var dir = state.dirs.filter(function (d) { return d.id === path; })[0];
-    if (!dir) return;
+    if (!dir || dir.system) return;
     ui.dirModalId = path;
     var subtree = dirSubtree(path);
     var dirCount = Object.keys(subtree).length;
@@ -5165,6 +5355,7 @@
       if (mode === 'merge' && target) ui.libraryDir = target.path;
       toast(mode === 'merge' ? tr('library.m107', { n: res.count || 0 }) : tr('library.m108', { n: res.count || 0 }));
       render();
+      maybeOpenRemoteCleanup();
     } catch (e) {
       var error = $('#dir-del-error');
       if (error) error.textContent = e.message;
@@ -5269,21 +5460,22 @@
     var track = trackById(id);
     if (!track) return;
     if (!track.originalKept) {
-      doRetranscode(id, null);
+      toast(tr('library.m193'));
       return;
     }
+    var original = null;
     try {
       var res = await api('/api/admin/tracks/' + id + '/original/metadata');
-      var original = res.metadata || {};
-      var current = { title: track.title, artist: track.artist, album: track.album };
-      if (sameMetadata(current, original)) {
-        doRetranscode(id, null);
-        return;
-      }
-      ui.retransMeta = { id: id, current: current, original: original };
-      openModal(
-        modalHead(tr('library.m136'), tr('library.m137')) +
-        '<div class="modal-body"><div class="kv-list">' +
+      original = res.metadata || {};
+    } catch (e) {
+      original = null;
+    }
+    var current = { title: track.title, artist: track.artist, album: track.album };
+    var conflict = !!original && !sameMetadata(current, original);
+    ui.retransMeta = { id: id, current: current, original: original };
+    var body = '<div class="field"><label for="rt-bitrate">' + tr('library.m179') + '</label><select class="select" id="rt-bitrate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select><span class="hint">' + tr('library.m180') + '</span></div>';
+    if (conflict) {
+      body += '<div class="kv-list">' +
         '<div class="kv-row"><span>' + tr('library.m138') + '</span><b>' + esc(current.title || '-') + '</b></div>' +
         '<div class="kv-row"><span>' + tr('library.m139') + '</span><b>' + esc(current.artist || '-') + '</b></div>' +
         '<div class="kv-row"><span>' + tr('library.m140') + '</span><b>' + esc(current.album || '-') + '</b></div>' +
@@ -5291,15 +5483,17 @@
         '<div class="kv-row"><span>' + tr('library.m142') + '</span><b>' + esc(original.artist || '-') + '</b></div>' +
         '<div class="kv-row"><span>' + tr('library.m143') + '</span><b>' + esc(original.album || '-') + '</b></div>' +
         '</div>' +
-        '<div class="row" style="margin-top:12px"><button class="btn btn-sm" data-action="lib-retrans-use-current">' + tr('library.m144') + '</button><button class="btn btn-sm" data-action="lib-retrans-use-original">' + tr('library.m145') + '</button></div>' +
-        '<div class="field" style="margin-top:12px"><label for="rt-title">' + tr('library.m072') + '</label><input class="input" id="rt-title" value="' + esc(current.title) + '"></div>' +
+        '<div class="row"><button class="btn btn-sm" data-action="lib-retrans-use-current">' + tr('library.m144') + '</button><button class="btn btn-sm" data-action="lib-retrans-use-original">' + tr('library.m145') + '</button></div>' +
+        '<div class="field"><label for="rt-title">' + tr('library.m072') + '</label><input class="input" id="rt-title" value="' + esc(current.title) + '"></div>' +
         '<div class="field"><label for="rt-artist">' + tr('library.m073') + '</label><input class="input" id="rt-artist" value="' + esc(current.artist) + '"></div>' +
-        '<div class="field"><label for="rt-album">' + tr('library.m074') + '</label><input class="input" id="rt-album" value="' + esc(current.album) + '"></div></div>' +
-        '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-start">' + tr('library.m077') + '</button></div>'
-      );
-    } catch (e) {
-      doRetranscode(id, null);
+        '<div class="field"><label for="rt-album">' + tr('library.m074') + '</label><input class="input" id="rt-album" value="' + esc(current.album) + '"></div>';
     }
+    openModal(
+      modalHead(tr('library.m136'), tr('library.m137')) +
+      '<div class="modal-body">' + body + '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="lib-retrans-start">' + tr('library.m077') + '</button></div>',
+      true
+    );
   }
 
   function fillRetransMeta(which) {
@@ -5312,17 +5506,23 @@
 
   function startRetranscodeWithMeta() {
     if (!ui.retransMeta) return;
-    doRetranscode(ui.retransMeta.id, {
-      title: (($('#rt-title') || {}).value || '').trim(),
-      artist: (($('#rt-artist') || {}).value || '').trim(),
-      album: (($('#rt-album') || {}).value || '').trim()
-    });
+    var meta = null;
+    if ($('#rt-title')) {
+      meta = {
+        title: (($('#rt-title') || {}).value || '').trim(),
+        artist: (($('#rt-artist') || {}).value || '').trim(),
+        album: (($('#rt-album') || {}).value || '').trim()
+      };
+    }
+    var bitrate = Number(($('#rt-bitrate') || {}).value) || 0;
+    doRetranscode(ui.retransMeta.id, meta, bitrate);
   }
 
-  async function doRetranscode(id, meta) {
+  async function doRetranscode(id, meta, bitrate) {
     try {
-      await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: { metadata: meta } });
-      await refreshJobs();
+      await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: { metadata: meta, bitrate: bitrate || 0 } });
+      ui.retransMeta = null;
+      await Promise.all([refreshTracks(), refreshJobs()]);
       toast(tr('events.m021'));
       closeModal();
       render();
@@ -5341,6 +5541,7 @@
       closeModal();
       toast(tr('library.m048') + t.title + '」');
       render();
+      maybeOpenRemoteCleanup();
     }).catch(function (e) { showErrorDetail(e); });
   }
 
@@ -5469,7 +5670,7 @@
   function openImportSettings() {
     openModal(
       modalHead(tr('import.m098'), tr('import.m099')) +
-      '<div class="modal-body" style="padding:0"><div class="card settings-section" style="border:0;background:transparent">' + transcodeSection() + '</div></div>' +
+      '<div class="modal-body">' + transcodeSettingsBlocks() + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="import-settings-save">' + tr('library.m146') + '</button></div>',
       true
     );
@@ -5868,12 +6069,117 @@
     });
   }
 
-  async function testStorage(id) {
+  async function openRemoteCleanup() {
+    var items;
     try {
-      await api('/api/admin/storages/' + id + '/test', { method: 'POST', body: {} });
+      var res = await api('/api/admin/storage-cleanup', { timeoutMs: 12000 });
+      items = res.items || [];
+    } catch (e) {
+      showErrorDetail(e);
+      return;
+    }
+    var rows = items.length ? items.map(function (item) {
+      return '<div class="ref-item"><div class="grow"><b>' + esc(item.title || item.trackId) + '</b><span style="display:block">' + esc(item.storageId) + ' / ' + esc(item.objectKey || '-') + '</span><span style="display:block">' + esc(item.lastError) + '</span></div>' +
+        '<div class="set-actions"><button class="btn btn-sm" data-action="cleanup-retry" data-id="' + item.id + '">' + tr('settings.m207') + '</button><button class="btn btn-sm btn-danger" data-action="cleanup-force" data-id="' + item.id + '">' + tr('settings.m208') + '</button></div></div>';
+    }).join('') : '<p class="hint">' + tr('settings.m206') + '</p>';
+    openModal(
+      modalHead(tr('settings.m205'), tr('settings.m209')) +
+      '<div class="modal-body">' + rows + '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button></div>',
+      true
+    );
+  }
+
+  function maybeOpenRemoteCleanup() {
+    api('/api/admin/storage-cleanup', { timeoutMs: 12000 }).then(function (res) {
+      if (res.items && res.items.length) openRemoteCleanup();
+    }).catch(function () { /* 忽略 */ });
+  }
+
+  async function retryRemoteCleanup(id, button) {
+    if (button && button.disabled) return;
+    var old = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = tr('settings.m203');
+    }
+    try {
+      await api('/api/admin/storage-cleanup/' + id + '/retry', { method: 'POST', body: {}, timeoutMs: 20000 });
+      toast(tr('settings.m211'));
+      openRemoteCleanup();
+    } catch (e) {
+      showErrorDetail(e);
+      if (button) {
+        button.disabled = false;
+        button.textContent = old;
+      }
+    }
+  }
+
+  function forceRemoteCleanup(id) {
+    confirmBox(tr('settings.m208'), tr('settings.m209'), tr('settings.m208'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/storage-cleanup/' + id, { method: 'DELETE', timeoutMs: 12000 }).then(function () {
+        toast(tr('settings.m210'));
+        openRemoteCleanup();
+      }).catch(function (e) { showErrorDetail(e); });
+    });
+  }
+
+  async function testStorage(id) {
+    var button = document.querySelector('[data-action="storage-test"][data-id="' + id + '"]');
+    if (button && button.disabled) return;
+    var old = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = tr('settings.m203');
+    }
+    try {
+      await api('/api/admin/storages/' + id + '/test', { method: 'POST', body: {}, timeoutMs: 12000 });
       toast(tr('events.m004'));
     } catch (e) {
-      toast(e.message);
+      showErrorDetail(e);
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = old;
+      }
+    }
+  }
+
+  async function testStorageDraft() {
+    var id = (($('#st-id') || {}).value || '').trim();
+    var base = ui.storageEditId ? storageById(ui.storageEditId) : storageDefaults(id, '', 's3', false);
+    var storage = readStorageForm(base);
+    storage.id = id || storage.id;
+    var button = document.querySelector('[data-action="storage-test-draft"]');
+    var err = $('#storage-error');
+    if (button && button.disabled) return;
+    var old = button ? button.textContent : '';
+    if (button) {
+      button.disabled = true;
+      button.textContent = tr('settings.m203');
+    }
+    if (err) {
+      err.style.color = 'var(--dim)';
+      err.textContent = tr('settings.m203');
+    }
+    try {
+      await api('/api/admin/storages/test-draft', { method: 'POST', body: { storage: storage }, timeoutMs: 12000 });
+      if (err) {
+        err.style.color = 'var(--ok)';
+        err.textContent = tr('auth.m079');
+      }
+    } catch (e) {
+      if (err) {
+        err.style.color = 'var(--danger)';
+        err.textContent = e.detail ? e.message + '\n' + e.detail : e.message;
+      }
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = old;
+      }
     }
   }
 
