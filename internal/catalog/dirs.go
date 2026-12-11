@@ -16,6 +16,7 @@ var (
 	ErrNotFound    = errors.New("not found")
 	ErrExists      = errors.New("name already exists")
 	ErrTrackInUse  = errors.New("track is referenced")
+	ErrSystemDir   = errors.New("system directory cannot be renamed")
 )
 
 type Dir struct {
@@ -23,6 +24,7 @@ type Dir struct {
 	ParentID *int64 `json:"parentId"`
 	Name     string `json:"name"`
 	Path     string `json:"path"`
+	System   bool   `json:"system"`
 }
 
 type Catalog struct {
@@ -34,7 +36,7 @@ func New(st *store.Store) *Catalog {
 }
 
 func (c *Catalog) ListDirs(ctx context.Context) ([]Dir, error) {
-	rows, err := c.store.DB.QueryContext(ctx, `SELECT id, parent_id, name FROM dirs ORDER BY name COLLATE NOCASE`)
+	rows, err := c.store.DB.QueryContext(ctx, `SELECT id, parent_id, name, system FROM dirs ORDER BY name COLLATE NOCASE`)
 	if err != nil {
 		return nil, err
 	}
@@ -44,9 +46,11 @@ func (c *Catalog) ListDirs(ctx context.Context) ([]Dir, error) {
 	for rows.Next() {
 		var dir Dir
 		var parent sql.NullInt64
-		if err := rows.Scan(&dir.ID, &parent, &dir.Name); err != nil {
+		var system int
+		if err := rows.Scan(&dir.ID, &parent, &dir.Name, &system); err != nil {
 			return nil, err
 		}
+		dir.System = system != 0
 		if parent.Valid {
 			id := parent.Int64
 			dir.ParentID = &id
@@ -126,10 +130,14 @@ func (c *Catalog) CreateDir(ctx context.Context, parentID *int64, name string) (
 }
 
 func (c *Catalog) UpdateDir(ctx context.Context, id int64, name string, parentID *int64) (Dir, error) {
-	if _, err := c.Dir(ctx, id); err != nil {
+	dir, err := c.Dir(ctx, id)
+	if err != nil {
 		return Dir{}, err
 	}
-	name, err := validateDirName(name)
+	if dir.System && strings.TrimSpace(name) != dir.Name {
+		return Dir{}, ErrSystemDir
+	}
+	name, err = validateDirName(name)
 	if err != nil {
 		return Dir{}, err
 	}
@@ -206,6 +214,7 @@ func (c *Catalog) DefaultDirID(ctx context.Context) (int64, error) {
 	var id int64
 	err := c.store.DB.QueryRowContext(ctx, `SELECT id FROM dirs WHERE parent_id IS NULL ORDER BY CASE WHEN name = 'default' THEN 0 ELSE 1 END, id LIMIT 1`).Scan(&id)
 	if err == nil {
+		_, _ = c.store.DB.ExecContext(ctx, `UPDATE dirs SET system = 1 WHERE id = ?`, id)
 		return id, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -215,6 +224,7 @@ func (c *Catalog) DefaultDirID(ctx context.Context) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	_, _ = c.store.DB.ExecContext(ctx, `UPDATE dirs SET system = 1 WHERE id = ?`, dir.ID)
 	return dir.ID, nil
 }
 

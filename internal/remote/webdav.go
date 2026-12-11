@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -274,9 +275,30 @@ func (c *webdavClient) Delete(ctx context.Context, key string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode == http.StatusNotFound || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
+		c.pruneOriginalCollection(ctx, key)
 		return nil
 	}
+	detail := strings.TrimSpace(string(body))
+	if detail != "" {
+		return fmt.Errorf("webdav delete returned status %d: %s", resp.StatusCode, detail)
+	}
 	return fmt.Errorf("webdav delete returned status %d", resp.StatusCode)
+}
+
+func (c *webdavClient) pruneOriginalCollection(ctx context.Context, key string) {
+	if !strings.HasPrefix(key, "originals/") {
+		return
+	}
+	parent := path.Dir(key)
+	if parent == "." || parent == "originals" || parent == "/" {
+		return
+	}
+	resp, err := c.request(ctx, http.MethodDelete, parent, nil, -1)
+	if err != nil {
+		return
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 }

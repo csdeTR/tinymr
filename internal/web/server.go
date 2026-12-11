@@ -148,6 +148,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleListenAuth(w, r)
 	case r.URL.Path == "/api/listen/ping":
 		s.handleListenPing(w, r)
+	case r.URL.Path == "/api/listen/leave":
+		s.handleListenLeave(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/stream/"):
 		s.handleStream(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/segment/"):
@@ -329,9 +331,15 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, code, message string) {
-	writeJSON(w, status, map[string]any{
-		"error": map[string]string{"code": code, "message": message},
-	})
+	writeErrorDetail(w, status, code, message, "")
+}
+
+func writeErrorDetail(w http.ResponseWriter, status int, code, message, detail string) {
+	errBody := map[string]string{"code": code, "message": message}
+	if detail != "" {
+		errBody["detail"] = detail
+	}
+	writeJSON(w, status, map[string]any{"error": errBody})
 }
 
 func methodNotAllowed(w http.ResponseWriter) {

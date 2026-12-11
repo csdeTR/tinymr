@@ -36,6 +36,8 @@ type Track struct {
 	OriginalStorage   string    `json:"originalStorage"`
 	OriginalKey       string    `json:"originalKey,omitempty"`
 	OriginalName      string    `json:"originalName,omitempty"`
+	RemoteState       string    `json:"remoteState,omitempty"`
+	RemoteError       string    `json:"remoteError,omitempty"`
 	Segments          []Segment `json:"segments,omitempty"`
 	SegmentCount      int       `json:"segmentCount"`
 	LibraryPath       string    `json:"libraryPath"`
@@ -63,7 +65,8 @@ func NewID() string {
 
 const trackColumns = `id, dir_id, title, artist, album, duration_ms, bitrate, sample_rate, channels,
 	source_sha256, original_path, original_kept, remote_synced, size_bytes, original_size_bytes,
-	original_storage, original_key, original_name, segments_json, segment_count, library_path, created_at, updated_at`
+	original_storage, original_key, original_name, remote_state, remote_error,
+	segments_json, segment_count, library_path, created_at, updated_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -78,6 +81,7 @@ func scanTrack(row rowScanner) (Track, error) {
 		&track.DurationMS, &track.Bitrate, &track.SampleRate, &track.Channels,
 		&sourceSHA, &track.OriginalPath, &originalKept, &remoteSynced,
 		&track.SizeBytes, &track.OriginalSizeBytes, &track.OriginalStorage, &track.OriginalKey, &track.OriginalName,
+		&track.RemoteState, &track.RemoteError,
 		&segmentsJSON, &track.SegmentCount,
 		&track.LibraryPath, &track.CreatedAt, &track.UpdatedAt); err != nil {
 		return Track{}, err
@@ -170,13 +174,14 @@ func (c *Catalog) CreateTrack(ctx context.Context, track Track) error {
 	_, err = c.store.DB.ExecContext(ctx, `INSERT INTO tracks
 		(id, dir_id, title, artist, album, duration_ms, bitrate, sample_rate, channels,
 		 source_sha256, original_path, original_kept, remote_synced, size_bytes, original_size_bytes,
-		 original_storage, original_key, original_name, segments_json, segment_count, library_path, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		 original_storage, original_key, original_name, remote_state, remote_error,
+		 segments_json, segment_count, library_path, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		track.ID, track.DirID, track.Title, track.Artist, track.Album, track.DurationMS,
 		track.Bitrate, track.SampleRate, track.Channels, nullable(track.SourceSHA256),
 		track.OriginalPath, boolInt(track.OriginalKept), boolInt(track.RemoteSynced),
 		track.SizeBytes, track.OriginalSizeBytes, defaultStorage(track.OriginalStorage),
-		track.OriginalKey, track.OriginalName, string(segmentsJSON),
+		track.OriginalKey, track.OriginalName, track.RemoteState, track.RemoteError, string(segmentsJSON),
 		len(track.Segments), track.LibraryPath, track.CreatedAt, track.UpdatedAt)
 	if err != nil {
 		return fmt.Errorf("create track: %w", err)
@@ -245,6 +250,12 @@ func (c *Catalog) UpdateOriginal(ctx context.Context, track Track) error {
 func (c *Catalog) SetRemoteSynced(ctx context.Context, id string, synced bool) error {
 	_, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET remote_synced = ?, updated_at = ? WHERE id = ?`,
 		boolInt(synced), nowMillis(), id)
+	return err
+}
+
+func (c *Catalog) SetRemoteState(ctx context.Context, id, state, message string) error {
+	_, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET remote_state = ?, remote_error = ?, updated_at = ? WHERE id = ?`,
+		state, message, nowMillis(), id)
 	return err
 }
 

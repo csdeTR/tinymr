@@ -103,7 +103,7 @@ func (s *Store) Setup(ctx context.Context, username, passwordHash, settingsJSON 
 		return err
 	}
 	if dirCount == 0 {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO dirs (parent_id, name) VALUES (NULL, 'default')`); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO dirs (parent_id, name, system) VALUES (NULL, 'default', 1)`); err != nil {
 			return fmt.Errorf("create default dir: %w", err)
 		}
 	}

@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -79,13 +80,24 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 		return
 	}
 
+	if len(parts) == 1 && (parts[0] == "batch-move" || parts[0] == "batch-delete") && r.Method == http.MethodPost {
+		s.handleDirBatch(w, r, parts[0] == "batch-delete")
+		return
+	}
+
 	id, err := strconv.ParseInt(parts[0], 10, 64)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_id", "目录编号无效。")
 		return
 	}
 	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
-		count, err := s.transcode.RetranscodeDir(ctx, id)
+		var body struct {
+			Bitrate int `json:"bitrate"`
+		}
+		if r.ContentLength > 0 && !decodeJSON(w, r, &body) {
+			return
+		}
+		count, err := s.transcode.RetranscodeDirBitrate(ctx, id, body.Bitrate)
 		if err != nil {
 			s.dataError(w, err)
 			return
@@ -142,6 +154,7 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 			s.dataError(w, err)
 			return
 		}
+		s.engine.InvalidateMissingTimeline(ctx)
 		if playheadChanged {
 			if err := s.engine.Reload(ctx); err != nil {
 				s.dataError(w, err)
@@ -152,6 +165,99 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 	default:
 		methodNotAllowed(w)
 	}
+}
+
+func (s *Server) handleDirBatch(w http.ResponseWriter, r *http.Request, remove bool) {
+	ctx := r.Context()
+	var body struct {
+		IDs      []int64 `json:"ids"`
+		ParentID *int64  `json:"parentId"`
+		Mode     string  `json:"mode"`
+		TargetID *int64  `json:"targetId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	dirs, err := s.catalog.ListDirs(ctx)
+	if err != nil {
+		s.dataError(w, err)
+		return
+	}
+	byID := make(map[int64]catalog.Dir, len(dirs))
+	for _, dir := range dirs {
+		byID[dir.ID] = dir
+	}
+	selected := make(map[int64]bool)
+	for _, id := range body.IDs {
+		selected[id] = true
+	}
+	roots := make([]catalog.Dir, 0, len(body.IDs))
+	for _, id := range body.IDs {
+		dir, ok := byID[id]
+		if !ok || !selected[id] {
+			continue
+		}
+		blocked := false
+		parent := dir.ParentID
+		for parent != nil {
+			if selected[*parent] {
+				blocked = true
+				break
+			}
+			p, ok := byID[*parent]
+			if !ok {
+				break
+			}
+			parent = p.ParentID
+		}
+		if !blocked {
+			roots = append(roots, dir)
+		}
+	}
+	sort.Slice(roots, func(i, j int) bool { return roots[i].Path < roots[j].Path })
+	type result struct {
+		ID      int64  `json:"id"`
+		OK      bool   `json:"ok"`
+		Error   string `json:"error,omitempty"`
+		Deleted int    `json:"deleted,omitempty"`
+	}
+	results := make([]result, 0, len(roots))
+	playheadChanged := false
+	deleted := 0
+	for _, dir := range roots {
+		if remove {
+			mode := body.Mode
+			if mode == "" {
+				mode = "delete"
+			}
+			count, changed, err := s.library.DeleteDir(ctx, dir.ID, mode, body.TargetID)
+			if err != nil {
+				results = append(results, result{ID: dir.ID, Error: err.Error()})
+				continue
+			}
+			deleted += count
+			playheadChanged = playheadChanged || changed
+			results = append(results, result{ID: dir.ID, OK: true, Deleted: count})
+			continue
+		}
+		_, changed, err := s.library.MoveDir(ctx, dir.ID, dir.Name, body.ParentID)
+		if err != nil {
+			results = append(results, result{ID: dir.ID, Error: err.Error()})
+			continue
+		}
+		playheadChanged = playheadChanged || changed
+		results = append(results, result{ID: dir.ID, OK: true})
+	}
+	if remove {
+		s.engine.InvalidateMissingTimeline(ctx)
+	}
+	if playheadChanged {
+		if err := s.engine.Reload(ctx); err != nil {
+			s.dataError(w, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": results, "deleted": deleted})
 }
 
 func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []string) {
@@ -185,6 +291,31 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 
+	if (parts[0] == "batch-move" || parts[0] == "batch-copy") && r.Method == http.MethodPost {
+		var body struct {
+			IDs   []string `json:"ids"`
+			DirID int64    `json:"dirId"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		var count int
+		var err error
+		if parts[0] == "batch-copy" {
+			count, err = s.library.CopyTracks(ctx, body.IDs, body.DirID)
+		} else {
+			count, err = s.library.MoveTracks(ctx, body.IDs, body.DirID)
+			if err == nil {
+				_ = s.engine.Reload(ctx)
+			}
+		}
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"count": count})
+		return
+	}
 	if parts[0] == "batch-delete" && r.Method == http.MethodPost {
 		var body struct {
 			IDs         []string `json:"ids"`
@@ -216,6 +347,7 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 			s.dataError(w, err)
 			return
 		}
+		s.engine.InvalidateTimeline(ctx, body.IDs)
 		if playheadCleared {
 			if err := s.engine.Reload(ctx); err != nil {
 				s.dataError(w, err)
@@ -226,15 +358,42 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 
-	id := parts[0]
-	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
+	if parts[0] == "batch-retranscode" && r.Method == http.MethodPost {
 		var body struct {
-			Metadata *transcode.Metadata `json:"metadata"`
+			IDs     []string `json:"ids"`
+			Bitrate int      `json:"bitrate"`
 		}
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		if err := s.transcode.Retranscode(ctx, id, body.Metadata); err != nil {
+		queued, skipped, err := s.transcode.RetranscodeTracks(ctx, body.IDs, body.Bitrate)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": queued, "skipped": skipped})
+		return
+	}
+
+	id := parts[0]
+	if len(parts) == 2 && parts[1] == "retry-upload" && r.Method == http.MethodPost {
+		track, err := s.transcode.RetryUploadTrack(ctx, id)
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+		return
+	}
+	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
+		var body struct {
+			Metadata *transcode.Metadata `json:"metadata"`
+			Bitrate  int                 `json:"bitrate"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if err := s.transcode.RetranscodeBitrate(ctx, id, body.Metadata, body.Bitrate); err != nil {
 			switch {
 			case errors.Is(err, transcode.ErrOriginalUnavailable):
 				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保存音频源文件，无法重新转码。")
@@ -310,6 +469,7 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 			s.dataError(w, catalog.ErrNotFound)
 			return
 		}
+		s.engine.InvalidateTimeline(ctx, []string{id})
 		if playheadCleared {
 			if err := s.engine.Reload(ctx); err != nil {
 				s.dataError(w, err)
@@ -368,12 +528,14 @@ func (s *Server) handlePlaylists(w http.ResponseWriter, r *http.Request, parts [
 			writeJSON(w, http.StatusOK, map[string]any{"playlist": playlist, "items": items})
 		case http.MethodPatch:
 			var body struct {
-				Name string `json:"name"`
+				Name       *string `json:"name"`
+				ShowArtist *bool   `json:"showArtist"`
+				ShowAlbum  *bool   `json:"showAlbum"`
 			}
 			if !decodeJSON(w, r, &body) {
 				return
 			}
-			if err := s.catalog.RenamePlaylist(ctx, playlistID, body.Name); err != nil {
+			if err := s.catalog.UpdatePlaylist(ctx, playlistID, body.Name, body.ShowArtist, body.ShowAlbum); err != nil {
 				s.dataError(w, err)
 				return
 			}
@@ -517,7 +679,8 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 				return
 			}
 			var body struct {
-				DirID *int64 `json:"dirId"`
+				DirID *int64   `json:"dirId"`
+				Files []string `json:"files"`
 			}
 			if !decodeJSON(w, r, &body) {
 				return
@@ -525,7 +688,13 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 			if body.DirID != nil && *body.DirID == 0 {
 				body.DirID = nil
 			}
-			created, err := s.transcode.Scan(ctx, body.DirID)
+			var created int
+			var err error
+			if len(body.Files) > 0 {
+				created, err = s.transcode.ScanPaths(ctx, body.Files, body.DirID)
+			} else {
+				created, err = s.transcode.Scan(ctx, body.DirID)
+			}
 			if err != nil {
 				s.dataError(w, err)
 				return
@@ -561,6 +730,34 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 				return
 			}
 			resumed, err := s.transcode.Resume(ctx, body.IDs)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"resumed": resumed})
+		case "pause-all":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			var body struct {
+				Interrupt bool `json:"interrupt"`
+			}
+			if !decodeJSON(w, r, &body) {
+				return
+			}
+			paused, err := s.transcode.PauseAll(ctx, body.Interrupt)
+			if err != nil {
+				s.dataError(w, err)
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"paused": paused})
+		case "resume-all":
+			if r.Method != http.MethodPost {
+				methodNotAllowed(w)
+				return
+			}
+			resumed, err := s.transcode.ResumeAll(ctx)
 			if err != nil {
 				s.dataError(w, err)
 				return
@@ -659,6 +856,15 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
+	if len(parts) == 2 && parts[1] == "retry-upload" && r.Method == http.MethodPost {
+		track, err := s.transcode.RetryUploadJob(ctx, parts[0])
+		if err != nil {
+			s.dataError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+		return
+	}
 	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 }
 
@@ -667,6 +873,12 @@ func boolDefaultTrue(v *bool) bool {
 }
 
 func (s *Server) dataError(w http.ResponseWriter, err error) {
+	var remoteDelete *library.RemoteDeleteError
+	if errors.As(err, &remoteDelete) {
+		slog.Error("remote delete failed", "error", err)
+		writeErrorDetail(w, http.StatusBadGateway, "remote_delete_failed", "删除远端源文件失败。", remoteDelete.Error())
+		return
+	}
 	switch {
 	case errors.Is(err, catalog.ErrNotFound):
 		writeError(w, http.StatusNotFound, "not_found", "记录不存在。")
@@ -676,6 +888,8 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "dir_not_empty", "目录不为空，无法删除。")
 	case errors.Is(err, catalog.ErrDirCycle):
 		writeError(w, http.StatusBadRequest, "invalid_move", "不能移动到自身或其子目录。")
+	case errors.Is(err, catalog.ErrSystemDir):
+		writeError(w, http.StatusConflict, "system_dir_locked", "默认目录不允许重命名。")
 	case errors.Is(err, catalog.ErrTrackInUse):
 		writeError(w, http.StatusConflict, "track_in_use", "该音频仍被引用。")
 	case errors.Is(err, library.ErrDirTargetExists):

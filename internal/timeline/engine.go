@@ -45,13 +45,24 @@ type Boundary struct {
 	Loops    int    `json:"loops"`
 }
 
+type CachePosition struct {
+	TrackID  string `json:"trackId"`
+	Title    string `json:"title"`
+	Artist   string `json:"artist"`
+	Album    string `json:"album"`
+	OffsetMS int64  `json:"offsetMs"`
+	BehindMS int64  `json:"behindMs"`
+	Degraded bool   `json:"degraded,omitempty"`
+	seqBase  int64
+}
+
 type CacheStatus struct {
-	Mode            string    `json:"mode"`
-	TotalSeconds    int       `json:"totalSeconds"`
-	ElapsedSeconds  int       `json:"elapsedSeconds"`
-	Ready           bool      `json:"ready"`
-	RemainingSecond int       `json:"remainingSeconds"`
-	Prefetch        *Boundary `json:"prefetch,omitempty"`
+	Mode            string         `json:"mode"`
+	TotalSeconds    int            `json:"totalSeconds"`
+	ElapsedSeconds  int            `json:"elapsedSeconds"`
+	Ready           bool           `json:"ready"`
+	RemainingSecond int            `json:"remainingSeconds"`
+	Position        *CachePosition `json:"position,omitempty"`
 }
 
 type Status struct {
@@ -206,6 +217,9 @@ func (e *Engine) loadLocked(ctx context.Context) error {
 	}
 	e.lastTick = e.now()
 	e.lastPersist = e.lastTick
+	if e.current != nil {
+		e.ensureTimelineLocked(ctx)
+	}
 	return nil
 }
 
@@ -319,6 +333,60 @@ func (e *Engine) startItemLocked(ctx context.Context, item QueueItem, position i
 		playing: true, positionMS: position, anchor: anchor,
 		mediaSeq: mediaSeq, shuffleCount: shuffleCount, cacheElapsed: cacheElapsed,
 	}
+	if err := e.recordTimelineLocked(ctx, track, mediaSeq); err != nil {
+		slog.Error("record timeline", "track", track.ID, "error", err)
+	}
+}
+
+func (e *Engine) recordTimelineLocked(ctx context.Context, track catalog.Track, seqBase int64) error {
+	var exists int
+	if err := e.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM timeline_items WHERE track_id = ? AND seq_base = ?`,
+		track.ID, seqBase).Scan(&exists); err != nil {
+		return err
+	}
+	if exists > 0 {
+		return nil
+	}
+	now := e.now().UnixMilli()
+	if _, err := e.db.ExecContext(ctx, `INSERT INTO timeline_items
+		(track_id, duration_ms, segment_count, seq_base, deleted, created_at)
+		VALUES (?, ?, ?, ?, 0, ?)`,
+		track.ID, track.DurationMS, track.SegmentCount, seqBase, now); err != nil {
+		return err
+	}
+	_, _ = e.db.ExecContext(ctx, `DELETE FROM timeline_items WHERE id NOT IN
+		(SELECT id FROM timeline_items ORDER BY seq_base DESC LIMIT 5000)`)
+	return nil
+}
+
+func (e *Engine) clearTimelineLocked(ctx context.Context) {
+	_, _ = e.db.ExecContext(ctx, `DELETE FROM timeline_items`)
+}
+
+func (e *Engine) InvalidateMissingTimeline(ctx context.Context) {
+	_, _ = e.db.ExecContext(ctx, `UPDATE timeline_items SET deleted = 1
+		WHERE track_id NOT IN (SELECT id FROM tracks)`)
+}
+
+func (e *Engine) InvalidateTimeline(ctx context.Context, trackIDs []string) {
+	if len(trackIDs) == 0 {
+		return
+	}
+	for _, id := range trackIDs {
+		if id == "" {
+			continue
+		}
+		_, _ = e.db.ExecContext(ctx, `UPDATE timeline_items SET deleted = 1 WHERE track_id = ?`, id)
+	}
+}
+
+func (e *Engine) ensureTimelineLocked(ctx context.Context) {
+	if e.current == nil {
+		return
+	}
+	if err := e.recordTimelineLocked(ctx, e.current.track, e.current.mediaSeq); err != nil {
+		slog.Error("ensure timeline", "track", e.current.track.ID, "error", err)
+	}
 }
 
 func (e *Engine) queueLocked(ctx context.Context) ([]QueueItem, error) {
@@ -386,7 +454,7 @@ func (e *Engine) statusLocked(ctx context.Context, now time.Time) (Status, error
 	if err != nil {
 		return Status{}, err
 	}
-	status := Status{Queue: queue, Cache: cacheStatus(cfg, e.current)}
+	status := Status{Queue: queue}
 	if e.current != nil {
 		position := e.current.positionMS
 		if e.current.playing {
@@ -400,60 +468,99 @@ func (e *Engine) statusLocked(ctx context.Context, now time.Time) (Status, error
 			Playing: e.current.playing, PositionMS: position, DurationMS: e.current.track.DurationMS,
 			SegmentCount: e.current.track.SegmentCount,
 		}
-		if status.Cache.Ready {
-			status.Cache.Prefetch = prefetchBoundary(position, e.current.track.DurationMS, queue, int64(cfg.CacheSeconds)*1000)
-		}
 	}
+	target, missingMS, err := e.cacheTargetLocked(ctx, cfg, now)
+	if err != nil {
+		return Status{}, err
+	}
+	status.Cache = cacheStatus(cfg, status.Current.PositionMS, target, missingMS, e.current != nil)
 	if status.Queue == nil {
 		status.Queue = []QueueItem{}
 	}
 	return status, nil
 }
 
-func cacheStatus(cfg settings.Settings, current *currentState) CacheStatus {
+func cacheStatus(cfg settings.Settings, livePos int64, target *CachePosition, missingMS int64, hasCurrent bool) CacheStatus {
 	totalMS := int64(cfg.CacheSeconds) * 1000
-	out := CacheStatus{Mode: cfg.CacheMode, TotalSeconds: cfg.CacheSeconds}
-	if current == nil {
+	out := CacheStatus{Mode: cfg.CacheMode, TotalSeconds: cfg.CacheSeconds, Ready: target != nil}
+	if !hasCurrent {
+		out.RemainingSecond = cfg.CacheSeconds
 		return out
 	}
-	elapsed := current.cacheElapsed
-	if elapsed > totalMS {
-		elapsed = totalMS
+	if target == nil {
+		out.RemainingSecond = int((missingMS + 999) / 1000)
+		if out.RemainingSecond <= 0 && totalMS > 0 {
+			out.RemainingSecond = 1
+		}
+		elapsed := totalMS - missingMS
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		out.ElapsedSeconds = int(elapsed / 1000)
+		return out
 	}
-	out.ElapsedSeconds = int(elapsed / 1000)
-	out.Ready = current.cacheElapsed >= totalMS
-	if !out.Ready {
-		remaining := (totalMS - elapsed + 999) / 1000
-		out.RemainingSecond = int(remaining)
+	out.ElapsedSeconds = int(totalMS / 1000)
+	out.Position = target
+	if livePos > 0 && target.OffsetMS >= 0 {
+		out.Position.BehindMS = totalMS
 	}
 	return out
 }
 
-func prefetchBoundary(position, currentDuration int64, queue []QueueItem, cacheMS int64) *Boundary {
-	cycle := currentDuration
-	for _, item := range queue {
-		cycle += item.DurationMS
+func (e *Engine) cacheTargetLocked(ctx context.Context, cfg settings.Settings, now time.Time) (*CachePosition, int64, error) {
+	if e.current == nil {
+		return nil, int64(cfg.CacheSeconds) * 1000, nil
 	}
-	if cycle <= 0 {
-		return nil
+	delay := int64(cfg.CacheSeconds) * 1000
+	position := e.current.positionMS
+	if e.current.playing {
+		position += now.Sub(e.current.anchor).Milliseconds()
 	}
-	target := position + cacheMS
-	loops := 0
-	for target >= cycle && loops < 1000 {
-		target -= cycle
-		loops++
+	if position > e.current.track.DurationMS {
+		position = e.current.track.DurationMS
 	}
-	if target < currentDuration {
-		return &Boundary{Scope: "current", OffsetMS: target, Loops: loops}
+	if position < 0 {
+		position = 0
 	}
-	target -= currentDuration
-	for i, item := range queue {
-		if target < item.DurationMS {
-			return &Boundary{Scope: "queue", Index: i + 1, OffsetMS: target, Loops: loops}
+	if position >= delay {
+		return &CachePosition{
+			TrackID: e.current.track.ID, Title: e.current.title, Artist: e.current.artist,
+			Album: e.current.album, OffsetMS: position - delay, BehindMS: delay, seqBase: e.current.mediaSeq,
+		}, 0, nil
+	}
+	need := delay - position
+	rows, err := e.db.QueryContext(ctx, `SELECT track_id, duration_ms, seq_base, deleted
+		FROM timeline_items WHERE seq_base < ? ORDER BY seq_base DESC LIMIT 5000`, e.current.mediaSeq)
+	if err != nil {
+		return nil, need, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var trackID string
+		var duration, seqBase int64
+		var deleted int
+		if err := rows.Scan(&trackID, &duration, &seqBase, &deleted); err != nil {
+			return nil, need, err
 		}
-		target -= item.DurationMS
+		if deleted != 0 {
+			return nil, need, nil
+		}
+		if need <= duration {
+			track, err := e.catalog.Track(ctx, trackID)
+			if err != nil {
+				return nil, need, nil
+			}
+			return &CachePosition{
+				TrackID: track.ID, Title: track.Title, Artist: track.Artist, Album: track.Album,
+				OffsetMS: duration - need, BehindMS: delay, seqBase: seqBase,
+			}, 0, nil
+		}
+		need -= duration
 	}
-	return &Boundary{Scope: "current", OffsetMS: target, Loops: loops}
+	if err := rows.Err(); err != nil {
+		return nil, need, err
+	}
+	return nil, need, nil
 }
 
 func (e *Engine) Status(ctx context.Context) (Status, error) {
@@ -672,6 +779,7 @@ func (e *Engine) Play(ctx context.Context) error {
 	if err := e.writeQueueLocked(ctx, queue[1:]); err != nil {
 		return err
 	}
+	e.clearTimelineLocked(ctx)
 	e.startItemLocked(ctx, next, 0, now, 0, 0, 0)
 	if e.current == nil {
 		return ErrNoCurrent
@@ -738,6 +846,7 @@ func (e *Engine) Stop(ctx context.Context) error {
 		}
 	}
 	e.current = nil
+	e.clearTimelineLocked(ctx)
 	e.lastTick = now
 	e.persistLocked(ctx)
 	return nil
@@ -780,20 +889,20 @@ func (e *Engine) fastForwardLocked(ctx context.Context, mediaMS int64, now time.
 	return nil
 }
 
-func (e *Engine) currentForHLS(ctx context.Context) (*currentState, []QueueItem, settings.Settings, error) {
+func (e *Engine) hlsState(ctx context.Context) (*currentState, []QueueItem, settings.Settings, *CachePosition, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.ensureLoadedLocked(ctx); err != nil {
-		return nil, nil, settings.Settings{}, err
+		return nil, nil, settings.Settings{}, nil, err
 	}
 	now := e.now()
 	e.advanceLocked(ctx, now)
 	if e.current == nil {
-		return nil, nil, settings.Settings{}, ErrNoCurrent
+		return nil, nil, settings.Settings{}, nil, ErrNoCurrent
 	}
 	cfg, err := settings.Load(ctx, e.db)
 	if err != nil {
-		return nil, nil, settings.Settings{}, err
+		return nil, nil, settings.Settings{}, nil, err
 	}
 	snapshot := *e.current
 	snapshot.positionMS = snapshot.positionMS + now.Sub(snapshot.anchor).Milliseconds()
@@ -802,9 +911,13 @@ func (e *Engine) currentForHLS(ctx context.Context) (*currentState, []QueueItem,
 	}
 	queue, err := e.queueLocked(ctx)
 	if err != nil {
-		return nil, nil, settings.Settings{}, err
+		return nil, nil, settings.Settings{}, nil, err
 	}
-	return &snapshot, queue, cfg, nil
+	target, _, err := e.cacheTargetLocked(ctx, cfg, now)
+	if err != nil {
+		return nil, nil, settings.Settings{}, nil, err
+	}
+	return &snapshot, queue, cfg, target, nil
 }
 
 func boolInt(value bool) int {

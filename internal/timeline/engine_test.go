@@ -154,7 +154,7 @@ func TestCacheReadinessAndHLS(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !status.Cache.Ready || status.Cache.Prefetch == nil {
+	if !status.Cache.Ready || status.Cache.Position == nil {
 		t.Fatalf("cache not ready: %+v", status.Cache)
 	}
 	cache, err := e.HLS(ctx, "cache")
@@ -164,8 +164,8 @@ func TestCacheReadinessAndHLS(t *testing.T) {
 	if !strings.Contains(cache, "#EXT-X-MAP") || strings.Contains(cache, "#EXT-X-ENDLIST") {
 		t.Fatalf("unexpected cache manifest:\n%s", cache)
 	}
-	if strings.Count(cache, "#EXTINF") <= strings.Count(live, "#EXTINF") {
-		t.Fatalf("cache manifest should be longer than live")
+	if strings.Count(cache, "#EXTINF") != 3 {
+		t.Fatalf("cache manifest should contain three segments:\n%s", cache)
 	}
 }
 

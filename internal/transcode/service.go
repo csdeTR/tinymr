@@ -43,18 +43,24 @@ const (
 )
 
 type Job struct {
-	ID           string  `json:"id"`
-	SourcePath   string  `json:"sourcePath"`
-	OriginalName string  `json:"originalName"`
-	Status       string  `json:"status"`
-	Progress     float64 `json:"progress"`
-	SizeBytes    int64   `json:"sizeBytes"`
-	DirID        *int64  `json:"dirId,omitempty"`
-	TrackID      string  `json:"trackId,omitempty"`
-	MetadataJSON string  `json:"-"`
-	Error        string  `json:"error,omitempty"`
-	CreatedAt    int64   `json:"createdAt"`
-	UpdatedAt    int64   `json:"updatedAt"`
+	ID            string  `json:"id"`
+	SourcePath    string  `json:"sourcePath"`
+	OriginalName  string  `json:"originalName"`
+	Status        string  `json:"status"`
+	Progress      float64 `json:"progress"`
+	SizeBytes     int64   `json:"sizeBytes"`
+	DirID         *int64  `json:"dirId,omitempty"`
+	TrackID       string  `json:"trackId,omitempty"`
+	Bitrate       int     `json:"bitrate,omitempty"`
+	RemoteState   string  `json:"remoteState,omitempty"`
+	RemoteError   string  `json:"remoteError,omitempty"`
+	RemoteKey     string  `json:"-"`
+	RemoteStorage string  `json:"-"`
+	QueueNo       int     `json:"queueNo,omitempty"`
+	MetadataJSON  string  `json:"-"`
+	Error         string  `json:"error,omitempty"`
+	CreatedAt     int64   `json:"createdAt"`
+	UpdatedAt     int64   `json:"updatedAt"`
 }
 
 type IncomingFile struct {
@@ -274,6 +280,55 @@ func (s *Service) Scan(ctx context.Context, dirID *int64) (int, error) {
 	return created, nil
 }
 
+func (s *Service) ScanPaths(ctx context.Context, paths []string, dirID *int64) (int, error) {
+	s.incomingMu.Lock()
+	defer s.incomingMu.Unlock()
+	if dirID != nil {
+		if _, err := s.catalog.Dir(ctx, *dirID); err != nil {
+			return 0, err
+		}
+	}
+	root, err := filepath.Abs(filepath.Join(s.cfg.DataDir, "incoming"))
+	if err != nil {
+		return 0, err
+	}
+	created := 0
+	for _, rel := range paths {
+		path, err := filepath.Abs(filepath.Join(root, filepath.Clean(rel)))
+		if err != nil || (path != root && !strings.HasPrefix(path, root+string(os.PathSeparator))) {
+			return created, ErrIncomingUnsafePath
+		}
+		entry, err := os.Stat(path)
+		if err != nil {
+			return created, err
+		}
+		if entry.IsDir() || !IsAudioFile(filepath.Base(path)) || strings.HasSuffix(strings.ToLower(path), ".failed") {
+			continue
+		}
+		var exists int
+		if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs
+			WHERE source_path = ? AND status IN (?, ?, ?, ?, ?)`, path,
+			StatusPending, StatusPaused, StatusProbing, StatusTranscoding, StatusFailed).Scan(&exists); err != nil {
+			return created, err
+		}
+		if exists > 0 {
+			continue
+		}
+		now := time.Now().UnixMilli()
+		if _, err := s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
+			(id, source_path, original_name, status, progress, size_bytes, dir_id, created_at, updated_at)
+			VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?)`,
+			catalog.NewID(), path, filepath.Base(path), StatusPending, entry.Size(), nullableID(dirID), now, now); err != nil {
+			return created, err
+		}
+		created++
+	}
+	if created > 0 {
+		s.Notify()
+	}
+	return created, nil
+}
+
 func nullableID(id *int64) any {
 	if id == nil {
 		return nil
@@ -447,16 +502,31 @@ func (s *Service) DeleteIncomingFiles(ctx context.Context, relPaths []string) (i
 
 func (s *Service) Jobs(ctx context.Context) ([]Job, error) {
 	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		dir_id, COALESCE(track_id, ''), metadata_json, error, created_at, updated_at FROM import_jobs ORDER BY created_at DESC`)
+		dir_id, COALESCE(track_id, ''), bitrate, remote_state, remote_error, remote_key, remote_storage,
+		metadata_json, error, created_at, updated_at FROM import_jobs
+		ORDER BY
+			CASE WHEN status IN (?, ?) THEN 0 WHEN status = ? THEN 1 WHEN status = ? THEN 2 ELSE 3 END,
+			CASE WHEN status IN (?, ?, ?, ?) THEN created_at END ASC,
+			CASE WHEN status IN (?, ?, ?, ?) THEN rowid END ASC,
+			CASE WHEN status IN (?, ?) THEN updated_at END DESC`,
+		StatusTranscoding, StatusProbing, StatusPending, StatusPaused,
+		StatusTranscoding, StatusProbing, StatusPending, StatusPaused,
+		StatusTranscoding, StatusProbing, StatusPending, StatusPaused,
+		StatusReady, StatusFailed)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	var jobs []Job
+	queueNo := 0
 	for rows.Next() {
 		job, err := scanJob(rows)
 		if err != nil {
 			return nil, err
+		}
+		if job.Status == StatusPending || job.Status == StatusPaused || job.Status == StatusProbing || job.Status == StatusTranscoding {
+			queueNo++
+			job.QueueNo = queueNo
 		}
 		jobs = append(jobs, job)
 	}
@@ -485,6 +555,49 @@ func (s *Service) DeleteJob(ctx context.Context, id string) error {
 		return catalog.ErrNotFound
 	}
 	return nil
+}
+
+func (s *Service) PauseAll(ctx context.Context, interrupt bool) (int, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT id FROM import_jobs WHERE status IN (?, ?, ?)`,
+		StatusPending, StatusProbing, StatusTranscoding)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return s.Pause(ctx, ids, interrupt)
+}
+
+func (s *Service) ResumeAll(ctx context.Context) (int, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT id FROM import_jobs WHERE status = ?`, StatusPaused)
+	if err != nil {
+		return 0, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
+		}
+		ids = append(ids, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	return s.Resume(ctx, ids)
 }
 
 func (s *Service) Pause(ctx context.Context, ids []string, interrupt bool) (int, error) {
@@ -593,6 +706,13 @@ func (s *Service) DeleteTasks(ctx context.Context, ids []string, mode string) (i
 }
 
 func (s *Service) Retranscode(ctx context.Context, trackID string, meta *Metadata) error {
+	return s.RetranscodeBitrate(ctx, trackID, meta, 0)
+}
+
+func (s *Service) RetranscodeBitrate(ctx context.Context, trackID string, meta *Metadata, bitrate int) error {
+	if bitrate != 0 && (bitrate < 64 || bitrate > 320) {
+		return errors.New("bitrate must be between 64 and 320")
+	}
 	track, err := s.catalog.Track(ctx, trackID)
 	if err != nil {
 		return err
@@ -649,9 +769,9 @@ func (s *Service) Retranscode(ctx context.Context, trackID string, meta *Metadat
 	}
 	now := time.Now().UnixMilli()
 	_, err = s.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
-		(id, source_path, original_name, status, progress, size_bytes, track_id, metadata_json, created_at, updated_at)
-		VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?)`,
-		catalog.NewID(), source, originalName, StatusPending, size, trackID, metadataJSON, now, now)
+		(id, source_path, original_name, status, progress, size_bytes, track_id, bitrate, metadata_json, created_at, updated_at)
+		VALUES (?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)`,
+		catalog.NewID(), source, originalName, StatusPending, size, trackID, bitrate, metadataJSON, now, now)
 	if err != nil {
 		return err
 	}
@@ -660,6 +780,10 @@ func (s *Service) Retranscode(ctx context.Context, trackID string, meta *Metadat
 }
 
 func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) {
+	return s.RetranscodeDirBitrate(ctx, dirID, 0)
+}
+
+func (s *Service) RetranscodeDirBitrate(ctx context.Context, dirID int64, bitrate int) (int, error) {
 	tracks, _, err := s.catalog.Tracks(ctx, &dirID, "", 500, 0)
 	if err != nil {
 		return 0, err
@@ -669,17 +793,31 @@ func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) 
 		if !track.OriginalKept {
 			continue
 		}
-		if err := s.Retranscode(ctx, track.ID, nil); err == nil {
+		if err := s.RetranscodeBitrate(ctx, track.ID, nil, bitrate); err == nil {
 			created++
 		}
 	}
 	return created, nil
 }
 
+func (s *Service) RetranscodeTracks(ctx context.Context, ids []string, bitrate int) (int, []string, error) {
+	queued := 0
+	var skipped []string
+	for _, id := range ids {
+		if err := s.RetranscodeBitrate(ctx, id, nil, bitrate); err != nil {
+			skipped = append(skipped, id)
+			continue
+		}
+		queued++
+	}
+	return queued, skipped, nil
+}
+
 func (s *Service) nextPending(ctx context.Context) (*Job, error) {
 	row := s.store.DB.QueryRowContext(ctx, `SELECT id, source_path, original_name, status, progress, size_bytes,
-		dir_id, COALESCE(track_id, ''), metadata_json, error, created_at, updated_at FROM import_jobs
-		WHERE status = ? ORDER BY created_at LIMIT 1`, StatusPending)
+		dir_id, COALESCE(track_id, ''), bitrate, remote_state, remote_error, remote_key, remote_storage,
+		metadata_json, error, created_at, updated_at FROM import_jobs
+		WHERE status = ? ORDER BY created_at, rowid LIMIT 1`, StatusPending)
 	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -698,7 +836,8 @@ func scanJob(row scanner) (Job, error) {
 	var job Job
 	var dirID sql.NullInt64
 	err := row.Scan(&job.ID, &job.SourcePath, &job.OriginalName, &job.Status, &job.Progress,
-		&job.SizeBytes, &dirID, &job.TrackID, &job.MetadataJSON, &job.Error, &job.CreatedAt, &job.UpdatedAt)
+		&job.SizeBytes, &dirID, &job.TrackID, &job.Bitrate, &job.RemoteState, &job.RemoteError,
+		&job.RemoteKey, &job.RemoteStorage, &job.MetadataJSON, &job.Error, &job.CreatedAt, &job.UpdatedAt)
 	if dirID.Valid {
 		id := dirID.Int64
 		job.DirID = &id
@@ -720,6 +859,10 @@ func (s *Service) process(ctx context.Context, job Job) {
 	if err != nil {
 		s.fail(ctx, job, err)
 		return
+	}
+	bitrate := settingsValue.Bitrate
+	if job.Bitrate > 0 {
+		bitrate = job.Bitrate
 	}
 	s.setJob(ctx, job.ID, StatusProbing, 0, "")
 
@@ -861,7 +1004,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 
 	s.setJob(ctx, job.ID, StatusTranscoding, 0, "")
-	err = runFFmpeg(ctx, s.cfg.FFmpeg, inputPath, tmpDir, settingsValue.Bitrate, probe.DurationMS, func(progress float64) {
+	err = runFFmpeg(ctx, s.cfg.FFmpeg, inputPath, tmpDir, bitrate, probe.DurationMS, func(progress float64) {
 		s.setJob(ctx, job.ID, StatusTranscoding, progress, "")
 	})
 	if err != nil {
@@ -937,38 +1080,10 @@ func (s *Service) process(ctx context.Context, job Job) {
 		return
 	}
 	hlsSize := directorySize(libraryDir)
-	remoteOriginal := false
+	remoteUploadStorage := ""
 	if !isRetranscode && keepOriginal && settingsValue.KeepOriginalStorage != "local" {
-		key, err := s.uploadOriginalFile(ctx, settingsValue.KeepOriginalStorage, trackID, originalPath, originalName)
-		if err != nil {
-			_ = os.RemoveAll(libraryDir)
-			if backup != "" {
-				_ = os.Rename(backup, libraryDir)
-			}
-			_ = os.RemoveAll(filepath.Dir(originalPath))
-			if ctx.Err() != nil {
-				s.pauseCanceled(ctx, job)
-			} else {
-				s.fail(ctx, job, err)
-			}
-			return
-		}
-		originalKey = key
 		originalStorage = settingsValue.KeepOriginalStorage
-		remoteSynced = true
-		remoteOriginal = true
-		_ = os.Remove(originalPath)
-		_ = os.Remove(filepath.Dir(originalPath))
-		originalPath = ""
-		if ctx.Err() != nil {
-			s.deleteRemoteKey(context.WithoutCancel(ctx), originalStorage, originalKey)
-			_ = os.RemoveAll(libraryDir)
-			if backup != "" {
-				_ = os.Rename(backup, libraryDir)
-			}
-			s.pauseCanceled(ctx, job)
-			return
-		}
+		remoteUploadStorage = originalStorage
 	}
 
 	now := time.Now().UnixMilli()
@@ -979,7 +1094,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		Artist:            existing.Artist,
 		Album:             existing.Album,
 		DurationMS:        durationMS,
-		Bitrate:           settingsValue.Bitrate,
+		Bitrate:           bitrate,
 		SampleRate:        48000,
 		Channels:          2,
 		SourceSHA256:      sourceSHA,
@@ -990,6 +1105,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		OriginalName:      originalName,
 		OriginalSizeBytes: originalSize,
 		RemoteSynced:      remoteSynced,
+		RemoteState:       "pending",
 		SizeBytes:         hlsSize,
 		Segments:          segments,
 		SegmentCount:      len(segments),
@@ -1017,17 +1133,62 @@ func (s *Service) process(ctx context.Context, job Job) {
 			if originalPath != "" {
 				_ = os.RemoveAll(filepath.Dir(originalPath))
 			}
-			if remoteOriginal {
-				s.deleteRemoteKey(context.WithoutCancel(ctx), originalStorage, originalKey)
-			}
 			s.fail(ctx, job, err)
 			return
 		}
 		_ = os.Remove(job.SourcePath)
 	}
 
+	if remoteUploadStorage != "" {
+		_ = s.catalog.SetRemoteState(ctx, trackID, "uploading", "")
+		s.setJobRemote(ctx, job.ID, "uploading", "", "", remoteUploadStorage)
+		key, uploadErr := s.uploadOriginalFile(ctx, remoteUploadStorage, trackID, track.OriginalPath, track.OriginalName)
+		if uploadErr != nil {
+			message := truncateError(uploadErr)
+			_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
+			s.setJobRemote(ctx, job.ID, "failed", message, "", remoteUploadStorage)
+		} else {
+			localOriginal := track.OriginalPath
+			track.OriginalPath = ""
+			track.OriginalKey = key
+			track.RemoteSynced = true
+			track.RemoteState = "done"
+			track.RemoteError = ""
+			if err := s.catalog.UpdateOriginal(ctx, track); err != nil {
+				s.deleteRemoteKey(context.WithoutCancel(ctx), remoteUploadStorage, key)
+				message := truncateError(err)
+				_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
+				s.setJobRemote(ctx, job.ID, "failed", message, "", remoteUploadStorage)
+			} else {
+				_ = s.catalog.SetRemoteState(ctx, trackID, "done", "")
+				_ = os.Remove(localOriginal)
+				_ = os.Remove(filepath.Dir(localOriginal))
+				s.setJobRemote(ctx, job.ID, "done", "", key, remoteUploadStorage)
+			}
+		}
+	} else if !isRetranscode {
+		_ = s.catalog.SetRemoteState(ctx, trackID, "", "")
+	}
+
 	s.setJob(ctx, job.ID, StatusReady, 100, "")
 	s.setJobTrack(ctx, job.ID, trackID)
+}
+
+func truncateError(err error) string {
+	if err == nil {
+		return ""
+	}
+	message := err.Error()
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+	return message
+}
+
+func (s *Service) setJobRemote(ctx context.Context, id, state, message, key, storage string) {
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = ?,
+		remote_key = ?, remote_storage = ?, updated_at = ? WHERE id = ?`,
+		state, message, key, storage, time.Now().UnixMilli(), id)
 }
 
 func (s *Service) pauseCanceled(ctx context.Context, job Job) {

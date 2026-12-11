@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -24,6 +25,14 @@ var (
 	ErrStorageMissing  = errors.New("original storage is not configured")
 )
 
+type RemoteDeleteError struct {
+	Failures []string
+}
+
+func (e *RemoteDeleteError) Error() string {
+	return strings.Join(e.Failures, "; ")
+}
+
 type Manager struct {
 	dataDir string
 	store   *store.Store
@@ -33,6 +42,13 @@ type Manager struct {
 type movedPath struct {
 	from string
 	to   string
+}
+
+type trackMove struct {
+	track catalog.Track
+	from  string
+	to    string
+	rel   string
 }
 
 func New(dataDir string, st *store.Store, cat *catalog.Catalog) *Manager {
@@ -104,6 +120,7 @@ func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Tr
 		return err
 	}
 	clients := make(map[string]remote.Client)
+	var failures []string
 	for _, track := range tracks {
 		storageID := track.OriginalStorage
 		if storageID == "" {
@@ -120,7 +137,8 @@ func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Tr
 				}
 			}
 			if !found {
-				return fmt.Errorf("%w: %s", ErrStorageMissing, storageID)
+				failures = append(failures, fmt.Sprintf("音频 %s：源文件存储 %s 不存在", track.ID, storageID))
+				continue
 			}
 		} else if track.RemoteSynced {
 			for _, storage := range cfg.Storages {
@@ -141,14 +159,18 @@ func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Tr
 			if client == nil {
 				client, err = remote.New(storage)
 				if err != nil {
-					return fmt.Errorf("storage %s: %w", storage.ID, err)
+					failures = append(failures, fmt.Sprintf("音频 %s：存储 %s 配置无效：%v", track.ID, storage.ID, err))
+					continue
 				}
 				clients[storage.ID] = client
 			}
 			if err := client.Delete(ctx, key); err != nil {
-				return fmt.Errorf("remove remote original %s from %s: %w", track.ID, storage.ID, err)
+				failures = append(failures, fmt.Sprintf("音频 %s：从存储 %s 删除 %s 失败：%v", track.ID, storage.ID, key, err))
 			}
 		}
+	}
+	if len(failures) > 0 {
+		return &RemoteDeleteError{Failures: failures}
 	}
 	return nil
 }
@@ -180,9 +202,11 @@ func (m *Manager) stageTrackFiles(tracks []catalog.Track, trashRoot string) ([]m
 			m.rollbackStaged(staged)
 			return nil, err
 		}
-		if err := stage(track.OriginalPath, false); err != nil {
-			m.rollbackStaged(staged)
-			return nil, err
+		if track.OriginalPath != "" {
+			if err := stage(filepath.Dir(track.OriginalPath), true); err != nil {
+				m.rollbackStaged(staged)
+				return nil, err
+			}
 		}
 	}
 	return staged, nil
@@ -330,6 +354,188 @@ func renumberPlaylist(ctx context.Context, tx *sql.Tx, playlistID int64) error {
 	return nil
 }
 
+func (m *Manager) MoveTracks(ctx context.Context, ids []string, targetDirID int64) (int, error) {
+	target, err := m.catalog.Dir(ctx, targetDirID)
+	if err != nil {
+		return 0, err
+	}
+	tracks, err := m.loadTracks(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	var moves []trackMove
+	seen := make(map[string]bool)
+	for _, track := range tracks {
+		if track.DirID == targetDirID || seen[track.ID] {
+			continue
+		}
+		seen[track.ID] = true
+		rel := filepath.ToSlash(filepath.Join(target.Path, track.ID))
+		from := filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath))
+		to := filepath.Join(m.dataDir, "library", filepath.FromSlash(rel))
+		if _, err := os.Stat(from); err != nil {
+			return 0, fmt.Errorf("audio %s library files are missing", track.ID)
+		}
+		if _, err := os.Stat(to); err == nil {
+			return 0, ErrDirTargetExists
+		}
+		moves = append(moves, trackMove{track: track, from: from, to: to, rel: rel})
+	}
+	if len(moves) == 0 {
+		return 0, nil
+	}
+	moved := 0
+	for _, item := range moves {
+		if err := os.MkdirAll(filepath.Dir(item.to), 0o755); err != nil {
+			m.rollbackMoves(moves[:moved])
+			return moved, err
+		}
+		if err := os.Rename(item.from, item.to); err != nil {
+			m.rollbackMoves(moves[:moved])
+			return moved, err
+		}
+		moved++
+	}
+	tx, err := m.store.DB.BeginTx(ctx, nil)
+	if err != nil {
+		m.rollbackMoves(moves)
+		return 0, err
+	}
+	now := time.Now().UnixMilli()
+	for _, item := range moves {
+		if _, err := tx.ExecContext(ctx, `UPDATE tracks SET dir_id = ?, library_path = ?, updated_at = ? WHERE id = ?`,
+			targetDirID, item.rel, now, item.track.ID); err != nil {
+			tx.Rollback()
+			m.rollbackMoves(moves)
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		m.rollbackMoves(moves)
+		return 0, err
+	}
+	return len(moves), nil
+}
+
+func (m *Manager) rollbackMoves(moves []trackMove) {
+	for i := len(moves) - 1; i >= 0; i-- {
+		_ = os.MkdirAll(filepath.Dir(moves[i].from), 0o755)
+		_ = os.Rename(moves[i].to, moves[i].from)
+	}
+}
+
+func (m *Manager) CopyTracks(ctx context.Context, ids []string, targetDirID int64) (int, error) {
+	target, err := m.catalog.Dir(ctx, targetDirID)
+	if err != nil {
+		return 0, err
+	}
+	tracks, err := m.loadTracks(ctx, ids)
+	if err != nil {
+		return 0, err
+	}
+	now := time.Now().UnixMilli()
+	copied := 0
+	for _, track := range tracks {
+		newID := catalog.NewID()
+		rel := filepath.ToSlash(filepath.Join(target.Path, newID))
+		srcDir := filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath))
+		dstDir := filepath.Join(m.dataDir, "library", filepath.FromSlash(rel))
+		if err := copyDirectory(srcDir, dstDir); err != nil {
+			return copied, err
+		}
+		next := track
+		next.ID = newID
+		next.DirID = targetDirID
+		next.LibraryPath = rel
+		next.CreatedAt = now
+		next.UpdatedAt = now
+		next.RemoteState = ""
+		next.RemoteError = ""
+		next.RemoteSynced = false
+		next.OriginalKey = ""
+		next.OriginalName = ""
+		next.OriginalStorage = "local"
+		next.OriginalPath = ""
+		next.OriginalKept = false
+		if track.OriginalKept && track.OriginalPath != "" {
+			originalName := filepath.Base(track.OriginalPath)
+			newOriginal := filepath.Join(m.dataDir, "originals", newID, originalName)
+			if err := copyFile(track.OriginalPath, newOriginal); err == nil {
+				next.OriginalPath = newOriginal
+				next.OriginalKept = true
+				next.OriginalName = track.OriginalName
+				next.OriginalSizeBytes = track.OriginalSizeBytes
+				next.SourceSHA256 = track.SourceSHA256
+			}
+		}
+		if err := m.catalog.CreateTrack(ctx, next); err != nil {
+			_ = os.RemoveAll(dstDir)
+			if next.OriginalPath != "" {
+				_ = os.RemoveAll(filepath.Dir(next.OriginalPath))
+			}
+			return copied, err
+		}
+		copied++
+	}
+	return copied, nil
+}
+
+func copyDirectory(src, dst string) error {
+	info, err := os.Stat(src)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return errors.New("source library path is not a directory")
+	}
+	if err := os.MkdirAll(dst, info.Mode().Perm()); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		from := filepath.Join(src, entry.Name())
+		to := filepath.Join(dst, entry.Name())
+		if entry.IsDir() {
+			if err := copyDirectory(from, to); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFile(from, to); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func copyFile(src, dst string) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+		return err
+	}
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.Create(dst)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		_ = os.Remove(dst)
+		return err
+	}
+	if err := out.Close(); err != nil {
+		_ = os.Remove(dst)
+		return err
+	}
+	return nil
+}
+
 func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *int64) (catalog.Dir, bool, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 128 || name == "." || name == ".." || strings.ContainsAny(name, "/\\") {
@@ -346,6 +552,9 @@ func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *
 	dir, ok := byID[id]
 	if !ok {
 		return catalog.Dir{}, false, catalog.ErrNotFound
+	}
+	if dir.System && name != dir.Name {
+		return catalog.Dir{}, false, catalog.ErrSystemDir
 	}
 	subtree, err := subtreeIDs(dirs, id)
 	if err != nil {

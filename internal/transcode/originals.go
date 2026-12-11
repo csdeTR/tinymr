@@ -405,6 +405,70 @@ func (s *Service) originalPath(ctx context.Context, track catalog.Track) (string
 	return path, func() { _ = os.Remove(path) }, nil
 }
 
+func (s *Service) RetryUploadTrack(ctx context.Context, trackID string) (catalog.Track, error) {
+	track, err := s.catalog.Track(ctx, trackID)
+	if err != nil {
+		return catalog.Track{}, err
+	}
+	if track.RemoteSynced && track.OriginalPath == "" {
+		return track, nil
+	}
+	if !track.OriginalKept || track.OriginalStorage == "" || track.OriginalStorage == "local" || track.OriginalPath == "" {
+		return catalog.Track{}, ErrOriginalUnavailable
+	}
+	if _, err := os.Stat(track.OriginalPath); err != nil {
+		return catalog.Track{}, ErrOriginalUnavailable
+	}
+	originalName := track.OriginalName
+	if originalName == "" {
+		originalName = track.Title + filepath.Ext(track.OriginalPath)
+	}
+	_ = s.catalog.SetRemoteState(ctx, trackID, "uploading", "")
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = '', updated_at = ?
+		WHERE track_id = ?`, "uploading", time.Now().UnixMilli(), trackID)
+	key, err := s.uploadOriginalFile(ctx, track.OriginalStorage, trackID, track.OriginalPath, originalName)
+	if err != nil {
+		message := truncateError(err)
+		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
+		_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = ?, updated_at = ?
+			WHERE track_id = ?`, "failed", message, time.Now().UnixMilli(), trackID)
+		return catalog.Track{}, err
+	}
+	localPath := track.OriginalPath
+	track.OriginalPath = ""
+	track.OriginalKey = key
+	track.RemoteSynced = true
+	track.RemoteState = "done"
+	track.RemoteError = ""
+	if err := s.catalog.UpdateOriginal(ctx, track); err != nil {
+		s.deleteRemoteKey(context.WithoutCancel(ctx), track.OriginalStorage, key)
+		message := truncateError(err)
+		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
+		return catalog.Track{}, err
+	}
+	_ = s.catalog.SetRemoteState(ctx, trackID, "done", "")
+	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = '',
+		remote_key = ?, remote_storage = ?, updated_at = ? WHERE track_id = ?`,
+		"done", key, track.OriginalStorage, time.Now().UnixMilli(), trackID)
+	_ = os.Remove(localPath)
+	_ = os.Remove(filepath.Dir(localPath))
+	return s.catalog.Track(ctx, trackID)
+}
+
+func (s *Service) RetryUploadJob(ctx context.Context, jobID string) (catalog.Track, error) {
+	var trackID string
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COALESCE(track_id, '') FROM import_jobs WHERE id = ?`, jobID).Scan(&trackID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return catalog.Track{}, catalog.ErrNotFound
+		}
+		return catalog.Track{}, err
+	}
+	if trackID == "" {
+		return catalog.Track{}, ErrOriginalUnavailable
+	}
+	return s.RetryUploadTrack(ctx, trackID)
+}
+
 func (s *Service) uploadOriginalFile(ctx context.Context, storageID, trackID, path, originalName string) (string, error) {
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {

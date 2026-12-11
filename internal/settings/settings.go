@@ -45,6 +45,11 @@ type Appearance struct {
 	Light Theme  `json:"light"`
 }
 
+type LibraryDisplay struct {
+	Artist bool `json:"artist"`
+	Album  bool `json:"album"`
+}
+
 type Storage struct {
 	ID        string `json:"id"`
 	Name      string `json:"name"`
@@ -62,24 +67,25 @@ type Storage struct {
 }
 
 type Settings struct {
-	Brand               string     `json:"brand"`
-	PageInfo            string     `json:"pageInfo"`
-	Language            string     `json:"language"`
-	Bitrate             int        `json:"bitrate"`
-	CacheSeconds        int        `json:"cacheSeconds"`
-	CacheMode           string     `json:"cacheMode"`
-	PlayPasswordOn      bool       `json:"playPasswordOn"`
-	AutoShuffle         bool       `json:"autoShuffle"`
-	KeepOriginal        bool       `json:"keepOriginal"`
-	KeepOriginalStorage string     `json:"keepOriginalStorage"`
-	DisplayOrder        string     `json:"displayOrder"`
-	Motion              bool       `json:"motion"`
-	ShowAdmin           bool       `json:"showAdmin"`
-	IdleWakePx          int        `json:"idleWakePx"`
-	SidebarWidth        int        `json:"sidebarWidth"`
-	Dock                Dock       `json:"dock"`
-	Appearance          Appearance `json:"appearance"`
-	Storages            []Storage  `json:"storages"`
+	Brand               string          `json:"brand"`
+	PageInfo            string          `json:"pageInfo"`
+	Language            string          `json:"language"`
+	Bitrate             int             `json:"bitrate"`
+	CacheSeconds        int             `json:"cacheSeconds"`
+	CacheMode           string          `json:"cacheMode"`
+	PlayPasswordOn      bool            `json:"playPasswordOn"`
+	AutoShuffle         bool            `json:"autoShuffle"`
+	KeepOriginal        bool            `json:"keepOriginal"`
+	KeepOriginalStorage string          `json:"keepOriginalStorage"`
+	DisplayOrder        string          `json:"displayOrder"`
+	Motion              bool            `json:"motion"`
+	ShowAdmin           bool            `json:"showAdmin"`
+	IdleWakePx          int             `json:"idleWakePx"`
+	SidebarWidth        int             `json:"sidebarWidth"`
+	Dock                Dock            `json:"dock"`
+	Appearance          Appearance      `json:"appearance"`
+	LibraryDisplay      *LibraryDisplay `json:"libraryDisplay,omitempty"`
+	Storages            []Storage       `json:"storages"`
 }
 
 func Default() Settings {
@@ -114,7 +120,8 @@ func Default() Settings {
 			Dark:  Theme{Accent: "#ffb46b"},
 			Light: Theme{Accent: "#b25a1f"},
 		},
-		Storages: []Storage{{ID: "local", Type: "local", Builtin: true}},
+		LibraryDisplay: &LibraryDisplay{Artist: true, Album: false},
+		Storages:       []Storage{{ID: "local", Type: "local", Builtin: true}},
 	}
 }
 
@@ -205,6 +212,9 @@ func (s *Settings) normalize() {
 	}
 	if s.Appearance.Mode == "" {
 		s.Appearance.Mode = "dark"
+	}
+	if s.LibraryDisplay == nil {
+		s.LibraryDisplay = &LibraryDisplay{Artist: true, Album: false}
 	}
 	localFound := false
 	for i := range s.Storages {

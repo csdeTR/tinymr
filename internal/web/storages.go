@@ -240,6 +240,7 @@ func (s *Server) syncOriginals(r *http.Request, client remote.Client) (int, int)
 			continue
 		}
 		if err := s.catalog.SetRemoteSynced(ctx, track.ID, true); err == nil {
+			_ = s.catalog.SetRemoteState(ctx, track.ID, "done", "")
 			synced++
 		} else {
 			failed++

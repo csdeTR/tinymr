@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"path/filepath"
 	"testing"
 
@@ -25,7 +26,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	defer st.Close()
 
-	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging"} {
+	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items"} {
 		var name string
 		err := st.DB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
 		if err != nil {
@@ -37,8 +38,23 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 4 {
-		t.Fatalf("applied migrations = %d, want 4", migrations)
+	if migrations != 8 {
+		t.Fatalf("applied migrations = %d, want 8", migrations)
+	}
+	for _, col := range []struct{ table, name string }{
+		{"import_jobs", "remote_state"},
+		{"tracks", "remote_state"},
+		{"playlists", "show_album"},
+		{"dirs", "system"},
+	} {
+		var found int
+		query := fmt.Sprintf("SELECT COUNT(*) FROM pragma_table_info('%s') WHERE name = '%s'", col.table, col.name)
+		if err := st.DB.QueryRowContext(ctx, query).Scan(&found); err != nil {
+			t.Fatal(err)
+		}
+		if found != 1 {
+			t.Fatalf("%s.%s missing after migration", col.table, col.name)
+		}
 	}
 	var dirColumn int
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name = 'dir_id'`).Scan(&dirColumn); err != nil {
@@ -46,6 +62,26 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	if dirColumn != 1 {
 		t.Fatal("import_jobs.dir_id missing after migration")
+	}
+}
+
+func TestSetupCreatesSystemDefaultDir(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.Setup(ctx, "admin", "hash", "{}", 1); err != nil {
+		t.Fatal(err)
+	}
+	var name string
+	var system int
+	if err := st.DB.QueryRowContext(ctx, `SELECT name, system FROM dirs WHERE parent_id IS NULL`).Scan(&name, &system); err != nil {
+		t.Fatal(err)
+	}
+	if name != "default" || system != 1 {
+		t.Fatalf("default dir = %q system=%d", name, system)
 	}
 }
 

@@ -9,10 +9,12 @@ import (
 )
 
 type Playlist struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	CreatedAt int64  `json:"createdAt"`
-	ItemCount int    `json:"itemCount"`
+	ID         int64  `json:"id"`
+	Name       string `json:"name"`
+	CreatedAt  int64  `json:"createdAt"`
+	ItemCount  int    `json:"itemCount"`
+	ShowArtist bool   `json:"showArtist"`
+	ShowAlbum  bool   `json:"showAlbum"`
 }
 
 type PlaylistItem struct {
@@ -35,6 +37,7 @@ type PlaylistItem struct {
 
 func (c *Catalog) Playlists(ctx context.Context) ([]Playlist, error) {
 	rows, err := c.store.DB.QueryContext(ctx, `SELECT p.id, p.name, p.created_at,
+		p.show_artist, p.show_album,
 		(SELECT COUNT(*) FROM playlist_items i WHERE i.playlist_id = p.id)
 		FROM playlists p ORDER BY p.name COLLATE NOCASE`)
 	if err != nil {
@@ -44,9 +47,12 @@ func (c *Catalog) Playlists(ctx context.Context) ([]Playlist, error) {
 	var playlists []Playlist
 	for rows.Next() {
 		var playlist Playlist
-		if err := rows.Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt, &playlist.ItemCount); err != nil {
+		var showArtist, showAlbum int
+		if err := rows.Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt, &showArtist, &showAlbum, &playlist.ItemCount); err != nil {
 			return nil, err
 		}
+		playlist.ShowArtist = showArtist != 0
+		playlist.ShowAlbum = showAlbum != 0
 		playlists = append(playlists, playlist)
 	}
 	return playlists, rows.Err()
@@ -54,13 +60,16 @@ func (c *Catalog) Playlists(ctx context.Context) ([]Playlist, error) {
 
 func (c *Catalog) Playlist(ctx context.Context, id int64) (Playlist, []PlaylistItem, error) {
 	var playlist Playlist
-	if err := c.store.DB.QueryRowContext(ctx, `SELECT id, name, created_at FROM playlists WHERE id = ?`, id).
-		Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt); err != nil {
+	var showArtist, showAlbum int
+	if err := c.store.DB.QueryRowContext(ctx, `SELECT id, name, created_at, show_artist, show_album FROM playlists WHERE id = ?`, id).
+		Scan(&playlist.ID, &playlist.Name, &playlist.CreatedAt, &showArtist, &showAlbum); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return Playlist{}, nil, ErrNotFound
 		}
 		return Playlist{}, nil, err
 	}
+	playlist.ShowArtist = showArtist != 0
+	playlist.ShowAlbum = showAlbum != 0
 	items, err := c.PlaylistItems(ctx, id)
 	if err != nil {
 		return Playlist{}, nil, err
@@ -85,12 +94,28 @@ func (c *Catalog) CreatePlaylist(ctx context.Context, name string) (Playlist, er
 	return Playlist{ID: id, Name: name, CreatedAt: nowMillis()}, nil
 }
 
-func (c *Catalog) RenamePlaylist(ctx context.Context, id int64, name string) error {
-	name = strings.TrimSpace(name)
-	if name == "" || len(name) > 128 {
-		return errors.New("playlist name must be 1 to 128 characters")
+func (c *Catalog) UpdatePlaylist(ctx context.Context, id int64, name *string, showArtist, showAlbum *bool) error {
+	current, _, err := c.Playlist(ctx, id)
+	if err != nil {
+		return err
 	}
-	res, err := c.store.DB.ExecContext(ctx, `UPDATE playlists SET name = ? WHERE id = ?`, name, id)
+	nextName := current.Name
+	if name != nil {
+		nextName = strings.TrimSpace(*name)
+		if nextName == "" || len(nextName) > 128 {
+			return errors.New("playlist name must be 1 to 128 characters")
+		}
+	}
+	nextArtist := current.ShowArtist
+	if showArtist != nil {
+		nextArtist = *showArtist
+	}
+	nextAlbum := current.ShowAlbum
+	if showAlbum != nil {
+		nextAlbum = *showAlbum
+	}
+	res, err := c.store.DB.ExecContext(ctx, `UPDATE playlists SET name = ?, show_artist = ?, show_album = ? WHERE id = ?`,
+		nextName, boolInt(nextArtist), boolInt(nextAlbum), id)
 	if err != nil {
 		return err
 	}

@@ -184,7 +184,8 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		Mode string `json:"mode"`
+		Mode  string `json:"mode"`
+		TabID string `json:"tabId"`
 	}
 	if !decodeJSON(w, r, &body) {
 		return
@@ -192,10 +193,13 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 	if body.Mode != "live" && body.Mode != "cache" {
 		body.Mode = "live"
 	}
+	if !validTabID(body.TabID) {
+		writeError(w, http.StatusBadRequest, "invalid_tab", "标签页标识无效。")
+		return
+	}
 	now := time.Now()
 	hash := s.listeners.hashFor(r)
-	if hash != "" && s.presence.Revoked(hash, now) {
-		s.listeners.remove(hash)
+	if hash != "" && s.presence.Revoked(hash, body.TabID, now) {
 		writeError(w, http.StatusUnauthorized, "listener_disconnected", "该听众已被断开。")
 		return
 	}
@@ -216,7 +220,7 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	listener := s.presence.Touch(hash, clientIP(r, s.cfg.TrustProxy), r.UserAgent(), body.Mode, now)
+	listener := s.presence.Touch(hash, body.TabID, clientIP(r, s.cfg.TrustProxy), r.UserAgent(), body.Mode, now)
 	status, err := s.engine.Status(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "internal", "读取播放状态失败。")
@@ -242,16 +246,52 @@ func (s *Server) handleListeners(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	if len(parts) == 2 && parts[1] == "disconnect" && r.Method == http.MethodPost {
-		hash, ok := s.presence.Disconnect(parts[0], time.Now())
-		if !ok {
+		if _, ok := s.presence.Disconnect(parts[0], time.Now()); !ok {
 			writeError(w, http.StatusNotFound, "not_found", "听众不存在。")
 			return
 		}
-		s.listeners.remove(hash)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
 	}
 	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+}
+
+func (s *Server) handleListenLeave(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	var body struct {
+		TabID string `json:"tabId"`
+	}
+	if !decodeJSON(w, r, &body) {
+		return
+	}
+	if !validTabID(body.TabID) {
+		writeError(w, http.StatusBadRequest, "invalid_tab", "标签页标识无效。")
+		return
+	}
+	hash := s.listeners.hashFor(r)
+	if hash != "" {
+		s.presence.Leave(hash, body.TabID)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func validTabID(value string) bool {
+	if value == "" {
+		return true
+	}
+	if len(value) < 8 || len(value) > 64 {
+		return false
+	}
+	for _, ch := range value {
+		if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_' {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
