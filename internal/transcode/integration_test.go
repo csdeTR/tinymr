@@ -102,6 +102,76 @@ func TestImportAndRetranscodeWithFFmpeg(t *testing.T) {
 	}
 }
 
+func TestImportCapsBitrateToSource(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not installed")
+	}
+	if _, err := exec.LookPath("ffprobe"); err != nil {
+		t.Skip("ffprobe not installed")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	root := t.TempDir()
+	for _, dir := range []string{"incoming", "library", "originals", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st, err := store.Open(ctx, filepath.Join(root, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cat := catalog.New(st)
+	cfg := settings.Default()
+	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	source := filepath.Join(root, "incoming", "low.m4a")
+	cmd := exec.Command("ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "sine=frequency=440:duration=2", "-ar", "44100", "-ac", "1",
+		"-c:a", "aac", "-b:a", "64k", source)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("generate audio: %v %s", err, out)
+	}
+	probe, err := probeFile(ctx, "ffprobe", source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := effectiveBitrate(cfg.Bitrate, probe.SourceBitrate)
+	if expected >= cfg.Bitrate {
+		t.Fatalf("source bitrate not detected: %+v", probe)
+	}
+
+	svc := New(Config{DataDir: root, FFmpeg: "ffmpeg", FFprobe: "ffprobe"}, st, cat)
+	if err := svc.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if created, err := svc.Scan(ctx, nil); err != nil || created != 1 {
+		t.Fatalf("scan created=%d err=%v", created, err)
+	}
+	job := waitJob(t, ctx, st, "low.m4a")
+	if job.Status != StatusReady || job.TrackID == "" {
+		t.Fatalf("job not ready: %+v", job)
+	}
+	var jobBitrate int
+	if err := st.DB.QueryRowContext(ctx, `SELECT bitrate FROM import_jobs WHERE id = ?`, job.ID).Scan(&jobBitrate); err != nil {
+		t.Fatal(err)
+	}
+	if jobBitrate != expected {
+		t.Fatalf("job bitrate = %d, want %d", jobBitrate, expected)
+	}
+	track, err := cat.Track(ctx, job.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if track.Bitrate != expected {
+		t.Fatalf("track bitrate = %d, want %d", track.Bitrate, expected)
+	}
+}
+
 func waitJob(t *testing.T, ctx context.Context, st *store.Store, name string) Job {
 	t.Helper()
 	deadline := time.Now().Add(20 * time.Second)
