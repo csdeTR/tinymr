@@ -23,6 +23,41 @@ func setupAdmin(t *testing.T, srv *Server) *http.Cookie {
 	return rec.Result().Cookies()[0]
 }
 
+func TestSettingsAcceptsLegacyLibraryDisplay(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+
+	cfg := settings.Default()
+	raw, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		t.Fatal(err)
+	}
+	body["libraryDisplay"] = map[string]any{"artist": true, "duration": true, "version": 1}
+	raw, err = json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := jsonRequest("PATCH", "/api/admin/settings", raw, admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("settings PATCH status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings map[string]any `json:"settings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := payload.Settings["libraryDisplay"]; ok {
+		t.Fatalf("legacy libraryDisplay should be dropped: %v", payload.Settings["libraryDisplay"])
+	}
+}
+
 func TestSettingsMaskAndPlayPassword(t *testing.T) {
 	srv := newTestServer(t)
 	admin := setupAdmin(t, srv)

@@ -80,6 +80,9 @@ type Settings struct {
 	Dock                Dock       `json:"dock"`
 	Appearance          Appearance `json:"appearance"`
 	Storages            []Storage  `json:"storages"`
+
+	// 旧页面仍会发送资料库列设置，解码后直接丢弃，避免升级后保存设置报错。
+	LegacyLibraryDisplay json.RawMessage `json:"libraryDisplay,omitempty"`
 }
 
 func Default() Settings {
@@ -203,6 +206,7 @@ func (s *Settings) normalize() {
 	if s.SidebarWidth == 0 {
 		s.SidebarWidth = 224
 	}
+	s.LegacyLibraryDisplay = nil
 	if s.Appearance.Mode == "" {
 		s.Appearance.Mode = "dark"
 	}
