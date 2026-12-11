@@ -38,6 +38,7 @@
   var UPLOAD_WARN_BYTES = 325 * 1024 * 1024;
 
   var LOCAL_CACHE_KEY = 'tmr.localCache';
+  var LOCAL_CACHE_VERSION = 2;
   var PLAY_TABS_KEY = 'tmr.playTabs';
   var CACHE_CLEAR_PENDING = 'tmr.cache.clearPending';
   var CACHE_CLEAR_TOKEN = 'tmr.cache.clearToken';
@@ -46,7 +47,7 @@
   var CACHE_MAX_BYTES = 256 * 1024 * 1024;
   var CACHE_TAB_TTL = 90 * 1000;
   var localCache = {
-    enabled: false, memorySeconds: 60, supported: true, dbPromise: null,
+    enabled: true, memorySeconds: 60, supported: true, dbPromise: null,
     gen: 0, active: false, prefetch: null, state: null, stats: { bytes: 0, stored: 0, total: 0, degraded: false },
     clearToken: 0
   };
@@ -247,22 +248,22 @@
   function readLocalCacheSettings() {
     try {
       var raw = JSON.parse(localStorage.getItem(LOCAL_CACHE_KEY) || '{}');
-      localCache.enabled = !!raw.enabled;
+      localCache.enabled = raw.v === LOCAL_CACHE_VERSION ? !raw.disabled : true;
       localCache.memorySeconds = Math.max(30, Math.min(60, Number(raw.memorySeconds) || 60));
     } catch (e) {
-      localCache.enabled = false;
+      localCache.enabled = true;
       localCache.memorySeconds = 60;
     }
   }
 
   function writeLocalCacheSettings() {
     try {
-      localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify({ enabled: localCache.enabled, memorySeconds: localCache.memorySeconds }));
+      localStorage.setItem(LOCAL_CACHE_KEY, JSON.stringify({ v: LOCAL_CACHE_VERSION, disabled: !localCache.enabled, memorySeconds: localCache.memorySeconds }));
     } catch (e) { /* 忽略 */ }
   }
 
-  function cacheMemorySeconds() {
-    return localCache.enabled ? localCache.memorySeconds : 60;
+  function cacheBufferSeconds() {
+    return localCache.enabled && localCache.supported ? localCache.memorySeconds : cacheTotalSec();
   }
 
   function cacheOpenDB() {
@@ -966,6 +967,11 @@
       updateLocalCacheUI();
     }
     if (e.key === PLAY_TABS_KEY) playTabRead();
+    if (e.key === LOCAL_CACHE_KEY) {
+      readLocalCacheSettings();
+      updateLocalCacheUI();
+      refreshListenSettings();
+    }
   });
 
   function destroyHlsOnly() {
@@ -980,14 +986,14 @@
       audioEl.src = url;
       return null;
     }
-    var memory = cacheMemorySeconds();
+    var bufferSec = cacheBufferSeconds();
     var cfg;
     if (mode === 'cache') {
       cfg = {
         startPosition: 0,
         liveSyncDurationCount: segmentCount + 2,
-        maxBufferLength: memory + 15,
-        maxMaxBufferLength: memory + 60,
+        maxBufferLength: bufferSec + 15,
+        maxMaxBufferLength: bufferSec + 60,
         backBufferLength: 15,
         enableWorker: true,
         manifestLoadingMaxRetry: 6,
@@ -2812,27 +2818,37 @@
     return bytes + ' B';
   }
 
-  function localCacheSettingsHTML() {
-    var disabled = localCache.supported ? '' : ' disabled';
-    var enabled = localCache.enabled ? ' checked' : '';
+  function localCacheUsageRow() {
     var stored = Number(localCache.stats.stored) || 0;
+    return '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069') + '</span></div></div>';
+  }
+
+  function localCacheSettingsHTML(mode) {
+    if (mode === 'live') return localCacheUsageRow();
+    var supported = !!localCache.supported;
+    var off = !localCache.enabled || !supported;
+    var disabled = supported ? '' : ' disabled';
+    var stored = Number(localCache.stats.stored) || 0;
+    var hint = !supported ? tr('play.m080') : (off ? tr('play.m079') : tr('play.m071') + (localCache.stats.degraded ? ' ' + tr('play.m072') : ''));
+    var memory = localCache.enabled && supported ?
+      '<div class="field"><label for="local-cache-memory">' + tr('play.m065') + '</label><div class="range-row"><input id="local-cache-memory" type="range" min="30" max="60" step="15" value="' + localCache.memorySeconds + '"><span class="range-val" id="local-cache-memory-val">' + localCache.memorySeconds + ' ' + tr('play.m066') + '</span></div><span class="hint">' + tr('play.m067') + '</span></div>' : '';
     return '<div class="set-block"><h3>' + icon('radio') + tr('play.m062') + '</h3>' +
-      '<div class="set-field"><div class="info"><b>' + tr('play.m063') + '</b><span>' + tr('play.m064') + '</span></div><label class="switch"><input id="local-cache-on" type="checkbox"' + enabled + disabled + '><span class="track"></span></label></div>' +
-      '<div class="field"><label for="local-cache-memory">' + tr('play.m065') + '</label><div class="range-row"><input id="local-cache-memory" type="range" min="30" max="60" step="15" value="' + localCache.memorySeconds + '"' + (localCache.enabled ? '' : ' disabled') + '><span class="range-val" id="local-cache-memory-val">' + localCache.memorySeconds + ' ' + tr('play.m066') + '</span></div><span class="hint">' + tr('play.m067') + '</span></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('play.m063') + '</b><span>' + tr('play.m064') + '</span></div><label class="switch"><input id="local-cache-off" type="checkbox"' + (off ? ' checked' : '') + disabled + '><span class="track"></span></label></div>' +
+      memory +
       '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069') + '</span></div><button class="btn btn-sm btn-danger" id="local-cache-clear" data-action="local-cache-clear"' + (stored ? '' : ' disabled') + '>' + icon('trash') + tr('play.m070') + '</button></div>' +
-      '<p class="hint">' + tr('play.m071') + (localCache.stats.degraded ? ' ' + tr('play.m072') : '') + '</p></div>';
+      '<p class="hint">' + esc(hint) + '</p></div>';
   }
 
   function updateLocalCacheUI() {
-    var sw = $('#local-cache-on');
+    var sw = $('#local-cache-off');
     if (sw) {
-      sw.checked = !!localCache.enabled;
+      sw.checked = !localCache.enabled || !localCache.supported;
       sw.disabled = !localCache.supported;
     }
     var mem = $('#local-cache-memory');
     if (mem) {
       mem.value = String(localCache.memorySeconds);
-      mem.disabled = !localCache.enabled;
+      mem.disabled = !localCache.enabled || !localCache.supported;
     }
     var memVal = $('#local-cache-memory-val');
     if (memVal) memVal.textContent = localCache.memorySeconds + ' ' + tr('play.m066');
@@ -2845,22 +2861,35 @@
     if (clear) clear.disabled = !(Number(localCache.stats.stored) > 0);
   }
 
-  function openListenSettings() {
+  function listenSettingsInner() {
     var mode = player.mode || 'live';
     var ready = cacheIsReady();
-    openModal(
-      modalHead(tr('play.m035'), tr('play.m036') + ' 8 ' + tr('play.m037')) +
+    var cacheFields = mode === 'cache' ?
+      '<div class="field"><label>' + tr('play.m041') + '</label><p class="hint">' + state.settings.cacheSeconds + ' ' + tr('play.m042') + '</p></div>' +
+      localCacheSettingsHTML('cache') :
+      localCacheSettingsHTML('live');
+    return modalHead(tr('play.m035'), tr('play.m036') + ' 8 ' + tr('play.m037')) +
       '<div class="modal-body">' +
       '<div class="field"><label>' + tr('play.m038') + '</label><div class="seg">' +
       '<button class="seg-btn' + (mode === 'live' ? ' active' : '') + '" data-action="listen-mode" data-mode="live">' + tr('play.m039') + '</button>' +
       '<button id="cache-mode-btn" class="seg-btn' + (mode === 'cache' ? ' active' : '') + '" data-action="listen-mode" data-mode="cache"' + (ready ? '' : ' disabled') + '>' + tr('play.m040') + '</button>' +
       '</div><p class="hint" id="cache-status">' + esc(cacheHint()) + '</p></div>' +
-      '<div class="field"><label>' + tr('play.m041') + '</label><p class="hint">' + state.settings.cacheSeconds + ' ' + tr('play.m042') + '</p></div>' +
-      localCacheSettingsHTML() +
+      cacheFields +
       '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m043') + '</button></div>',
-      true
-    );
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m043') + '</button></div>';
+  }
+
+  function openListenSettings() {
+    openModal(listenSettingsInner(), true);
+  }
+
+  function refreshListenSettings() {
+    var modals = $$('#veil-root .modal');
+    var modal = modals[modals.length - 1];
+    if (!modal) return;
+    var top = modal.scrollTop;
+    modal.innerHTML = listenSettingsInner();
+    modal.scrollTop = top;
   }
 
   function setListenMode(mode) {
@@ -2877,7 +2906,7 @@
     }
     try { localStorage.setItem(PLAYER_MODE_KEY, player.mode); } catch (e) {}
     updateMediaSession();
-    closeModal();
+    refreshListenSettings();
     toast(player.mode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
     if (wasPlaying) startAudio();
   }
@@ -5393,24 +5422,24 @@
       $$('.storage-fields-webdav').forEach(function (el) { el.style.display = isDav ? '' : 'none'; });
       return;
     }
-    if (t.id === 'local-cache-on') {
-      localCache.enabled = !!t.checked;
+    if (t.id === 'local-cache-off') {
+      localCache.enabled = !t.checked;
       writeLocalCacheSettings();
       if (localCache.enabled) {
         if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function () {});
-        if (player.mode === 'cache' && player.wantPlay) startAudio();
       } else {
         clearLocalCache('disabled');
       }
-      openListenSettings();
+      if (player.mode === 'cache' && player.wantPlay) startAudio();
+      refreshListenSettings();
       return;
     }
     if (t.id === 'local-cache-memory') {
       localCache.memorySeconds = Math.max(30, Math.min(60, Number(t.value) || 60));
       writeLocalCacheSettings();
       if (player.hls && player.mode === 'cache') {
-        player.hls.config.maxBufferLength = cacheMemorySeconds() + 15;
-        player.hls.config.maxMaxBufferLength = cacheMemorySeconds() + 60;
+        player.hls.config.maxBufferLength = cacheBufferSeconds() + 15;
+        player.hls.config.maxMaxBufferLength = cacheBufferSeconds() + 60;
       }
       updateLocalCacheUI();
       return;
