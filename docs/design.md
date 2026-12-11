@@ -73,6 +73,8 @@ CREATE TABLE tracks (
   original_storage   TEXT NOT NULL DEFAULT 'local',
   original_key       TEXT NOT NULL DEFAULT '',     -- 远端对象键
   original_name      TEXT NOT NULL DEFAULT '',
+  remote_state  TEXT NOT NULL DEFAULT '',  -- pending、uploading、done、failed
+  remote_error  TEXT NOT NULL DEFAULT '',
   library_path  TEXT NOT NULL,
   segments_json TEXT NOT NULL,
   segment_count INTEGER NOT NULL,
@@ -80,18 +82,21 @@ CREATE TABLE tracks (
   updated_at    INTEGER NOT NULL
 );
 
--- 虚拟目录，支持多层嵌套
+-- 虚拟目录，支持多层嵌套；system 目录不允许重命名
 CREATE TABLE dirs (
   id         INTEGER PRIMARY KEY,
   parent_id  INTEGER REFERENCES dirs(id),
   name       TEXT NOT NULL,
+  system     INTEGER NOT NULL DEFAULT 0,
   UNIQUE (parent_id, name)
 );
 
 CREATE TABLE playlists (
-  id         INTEGER PRIMARY KEY,
-  name       TEXT NOT NULL,
-  created_at INTEGER NOT NULL
+  id          INTEGER PRIMARY KEY,
+  name        TEXT NOT NULL,
+  show_artist INTEGER NOT NULL DEFAULT 1,
+  show_album  INTEGER NOT NULL DEFAULT 0,
+  created_at  INTEGER NOT NULL
 );
 
 -- 同一音频可重复出现在一个播放列表内，是否跳过重复由请求参数决定
@@ -161,8 +166,24 @@ CREATE TABLE import_jobs (
   metadata_json TEXT NOT NULL DEFAULT '',
   cancel_requested INTEGER NOT NULL DEFAULT 0,
   error         TEXT NOT NULL DEFAULT '',
+  bitrate       INTEGER NOT NULL DEFAULT 0,  -- 0 表示使用全局设置
+  remote_state  TEXT NOT NULL DEFAULT '',
+  remote_error  TEXT NOT NULL DEFAULT '',
+  remote_key    TEXT NOT NULL DEFAULT '',
+  remote_storage TEXT NOT NULL DEFAULT '',
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
+);
+
+-- 媒体时间轴。每开始一次播放写一行，seq_base 为该次播放第 0 个分片的媒体序号
+CREATE TABLE timeline_items (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  track_id      TEXT NOT NULL,
+  duration_ms   INTEGER NOT NULL,
+  segment_count INTEGER NOT NULL,
+  seq_base      INTEGER NOT NULL,
+  deleted       INTEGER NOT NULL DEFAULT 0,
+  created_at    INTEGER NOT NULL
 );
 
 -- 更换音频源文件时的待提交文件，24 小时后清理
@@ -178,9 +199,9 @@ CREATE TABLE originals_staging (
 );
 ```
 
-迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。
+迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。迁移 0005 新增媒体时间轴，0006 增加播放列表显示字段，0007 增加转码任务与曲目的远端状态，0008 增加目录系统标记。新列均带默认值，可对现有数据库原地执行。
 
-`settings` 至少包含：默认码率、缓存流时长（60 到 3600，默认 180）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、是否保存音频源文件、音频源文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、界面语言、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）。
+`settings` 至少包含：默认码率、缓存流时长（60 到 3600，默认 180）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、是否保存音频源文件、音频源文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、界面语言、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）、资料库列表显示作曲家与专辑（默认显示作曲家）。播放列表的显示字段单独存于 `playlists` 表。
 
 底栏设置分为活跃状态与隐藏状态。两种状态各自包含背景不透明度、整体不透明度与显示尺寸；隐藏状态另有下移距离。原型默认活跃状态为 0.72、1、1，隐藏状态为 0.34、0.55、0.88，下移 12px。隐藏状态以底边为基准缩放并下移，不再围绕中心缩放。
 
@@ -228,12 +249,13 @@ pending -> probing -> transcoding -> ready
 
 1. 文件出现在 `incoming/`，管理页点击「开始转码」后选择目标目录，再扫描整个收件目录。任务记录目标目录；目录被删除时，活跃任务置为失败并写入提示，已完成任务仅清空目标目录引用。
 2. 生成 uuid，ffprobe 取标题、艺人、专辑、时长、采样率、声道。请求 `format_tags` 与 `stream_tags`，标签名不区分大小写，兼容 FLAC、Ogg Vorbis 与 MP3。
-3. 保存音频源文件开启时计算 SHA-256，按设置存入 `originals/<uuid>/` 或上传到远端存储；远端上传失败时任务失败，不写入音频记录。
-4. ffmpeg 转 128k AAC（码率可配）并切 fMP4 分片到 `library/<目录>/<uuid>/`。
-5. 写数据库，状态置 `ready`，删除收件目录中的源文件；记录 HLS 总大小与音频源文件大小。
+3. 保存音频源文件开启时计算 SHA-256，暂存到 `originals/<uuid>/`。
+4. ffmpeg 转 128k AAC（码率可配，批量重转可带任务级码率）并切 fMP4 分片到 `library/<目录>/<uuid>/`。
+5. 先写数据库并置 `ready`，再按设置上传音频源文件。上传成功清除本机源文件；上传失败保留本机源文件，任务保持 `ready`，任务与曲目写入 `remote_state=failed` 和原始错误。重试上传不重新转码，成功后清理本机源文件。
 6. 失败时记录原因，文件名添加 `.failed` 后缀并保留在收件目录，其余文件继续处理。管理页列出失败项，可重试。
 7. 暂停支持等待当前文件完成与立即中断两种模式；立即中断会终止 ffmpeg、清理临时目录并把任务置 `paused`，恢复后从头转码。删除任务时已完成项只删记录，未完成项可选回收到收件目录或连同源文件删除。
 8. 收件目录可多选删除磁盘文件。删除拒绝绝对路径、`..`、符号链接、非音频文件以及仍被任务引用的文件；扫描与删除共用互斥锁，避免并发插入任务。
+9. 任务列表先显示处理中任务，再按 `created_at` 与行号稳定排序显示等待任务，最后显示暂停、完成与失败任务。等待与暂停任务显示队列序号，与后台先进先出顺序一致。暂停全部与恢复全部作用于所有可操作任务。
 
 中途崩溃可恢复：`transcoding` 状态的记录在启动时重扫，目录不完整则删除重来；`paused` 状态保持不变。
 
@@ -265,12 +287,18 @@ pending -> probing -> transcoding -> ready
 
 ### 6.4 实时流与缓存流
 
-两种模式共用同一条时间线，仅播放列表窗口不同。
+两种模式共用同一条媒体时间线，缓存流的目标是实时播放头向前回退固定媒体时长，而不是把未来内容提前缓存。
 
-| 模式 | 播放列表内容 | 前端配置 | 预期延迟 |
+每次曲目开始播放（自然切换、循环、立即模式跳过、启动恢复）在 `timeline_items` 写入一行，记录该次播放第 0 个分片的媒体序号 `seq_base`。暂停只冻结播放头，不改变媒体位置。启动恢复时若当前曲目缺少记录，补一行 `seq_base = playhead.media_seq`。删除曲目时把相关行标记 `deleted`，保留时间轴位置。
+
+缓存目标计算：当前曲目内偏移大于延迟时，目标就在当前曲目；否则用剩余秒数沿 `seq_base` 向前遍历历史行。历史不足时缓存未就绪，准备时间按缺少的媒体秒数计算；目标落在已删除行时标记降级。立即模式在开始播放时直接把实时播放头前移设定时长，被跳过的曲目同样留下时间轴行。
+
+| 模式 | 播放列表起点 | 前端配置 | 预期延迟 |
 |---|---|---|---|
-| 实时流 | 从当前分片起至少 3 段 | maxBufferLength 30 秒 | 约 8 秒，不超过 15 秒 |
-| 缓存流 | 额外列出未来时长内已存在的分片 | maxBufferLength 等于设置值 | 预取时长内抗抖动 |
+| 实时流 | 当前分片起至少 3 段 | maxBufferLength 30 秒 | 约 8 秒，不超过 15 秒 |
+| 缓存流 | 实时播放头向前回退设定时长的位置，输出约 3 段 | startPosition 0，liveSyncDurationCount 1，maxBufferLength 30 秒 | 固定媒体延迟，受 4 秒分片边界影响 |
+
+跨曲时媒体序号连续，清单通过 `EXT-X-DISCONTINUITY` 与独立 `EXT-X-MAP` 表达换曲。分片分发按曲目 uuid 与不可变文件名缓存，不使用播放序号命名文件。
 
 缓存流时长取管理页设置，默认 180 秒，范围为 60 至 3600。播放页可自行切换，默认为实时流。
 
@@ -279,9 +307,9 @@ pending -> probing -> transcoding -> ready
 - 延迟可用：开始播放后按媒体时间累计，满足缓存时长后播放页方可切换至缓存流。队列页显示剩余准备时间。
 - 立即可用：开始播放时将播放头前移设定媒体秒数，跨曲时被跳过的曲目移至队尾且不写入历史记录，随后直接以缓存流播放。该模式将跳过相应队列内容。
 
-队列变更时，已预取的分片允许播放完毕，之后自动对齐至新队列，最多出现一次不连续。
+队列变更时，已在播放的 HLS 窗口允许播放完毕，之后自动对齐至新队列，最多出现一次不连续。
 
-缓存流已启用且可用时，队列页显示预取边界。边界媒体位置为当前播放头加缓存时长，沿当前曲目与待播队列逐曲扣减，得到边界所在曲目与曲内时间。当前曲目显示「缓存流可连续播放至当前曲目 mm:ss」，队列项显示「缓存流可连续播放至第 n 首 mm:ss」，n 与队列可见序号一致；越过一轮队列时追加「队列已开始循环」。该数值每秒刷新，暂停时保持不变。缓存流未就绪时继续显示准备倒计时。
+缓存流已启用且可用时，队列页显示服务端计算出的缓存位置，即当前正在播放的曲目与曲内时间，以及相对实时播放头落后的媒体秒数。该位置按媒体时间轴计算，暂停时保持不变；跨曲时随实时播放头进入下一首而平滑前移。缓存未就绪时显示准备倒计时。
 
 ### 6.5 分片分发
 
@@ -300,10 +328,17 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/logout | 登出 |
 | GET | /api/admin/session | 当前会话与在线听众 |
 | GET/POST | /api/admin/dirs | 目录列表与新建 |
-| PATCH/DELETE | /api/admin/dirs/{id} | 重命名与移动，或按 mode=delete/merge 递归删除目录 |
-| GET | /api/admin/tracks | 分页、按目录、搜索 |
-| PATCH/DELETE | /api/admin/tracks/{id} | 改标题、删除（有引用时返回引用清单） |
+| PATCH/DELETE | /api/admin/dirs/{id} | 重命名与移动，或按 mode=delete/merge 递归删除目录；系统目录拒绝重命名 |
+| POST | /api/admin/dirs/batch-move | 批量移动目录，按最上层选中目录去重，返回逐项结果 |
+| POST | /api/admin/dirs/batch-delete | 批量删除目录，可带 mode 与 targetId |
+| GET | /api/admin/tracks | 分页、按目录、全库搜索 |
+| PATCH/DELETE | /api/admin/tracks/{id} | 改标题、删除（有引用时返回引用清单；远端失败返回 error.detail） |
 | POST | /api/admin/tracks/batch-delete | 批量删除，未确认引用时返回 409 与引用清单 |
+| POST | /api/admin/tracks/batch-move | 批量移动音频，保持 id 与引用 |
+| POST | /api/admin/tracks/batch-copy | 批量复制音频，生成新 id 与目录 |
+| POST | /api/admin/tracks/batch-retranscode | 按任务级码率批量重新转码 |
+| POST | /api/admin/tracks/{id}/retry-upload | 仅重试上传远端源文件 |
+| POST | /api/admin/import/{id}/retry-upload | 仅重试上传失败任务的远端源文件 |
 | GET/DELETE | /api/admin/tracks/{id}/original | 音频源文件信息与移除 |
 | POST | /api/admin/tracks/{id}/original/prepare | 上传待替换音频源文件到 staging |
 | POST | /api/admin/tracks/{id}/original/commit | 提交 staging 音频源文件 |
@@ -314,6 +349,8 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/import/incoming/delete | 多选删除收件目录文件，活跃任务返回 409 |
 | POST | /api/admin/import/pause | 批量暂停，可选立即中断当前 ffmpeg |
 | POST | /api/admin/import/resume | 批量恢复暂停任务 |
+| POST | /api/admin/import/pause-all | 暂停全部可操作任务 |
+| POST | /api/admin/import/resume-all | 恢复全部暂停任务 |
 | POST | /api/admin/import/delete | 批量删除任务，mode=recycle/discard |
 | POST | /api/admin/import/clear-finished | 清除已完成任务记录，不动音频 |
 | POST | /api/admin/tracks/{id}/retranscode | 单曲重转，可带最终元数据 |
@@ -327,7 +364,7 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/assets/{kind} | 上传字体或背景，kind 为 font、bg-dark、bg-light |
 | GET | /media/{kind}/{name} | 同源分发上传素材 |
 | GET/POST | /api/admin/playlists | 列表与新建 |
-| PATCH/DELETE | /api/admin/playlists/{id} | 重命名、删除 |
+| PATCH/DELETE | /api/admin/playlists/{id} | 重命名、删除，PATCH 可同时设置 showArtist 与 showAlbum |
 | GET/POST | /api/admin/playlists/{id}/items | 条目与追加，追加支持 skipDuplicates |
 | PATCH/DELETE | /api/admin/playlists/{id}/items/{itemId} | 改别名、移除、排序 |
 | POST | /api/admin/playlists/{id}/items/remove | 批量移除条目 |
@@ -351,7 +388,8 @@ pending -> probing -> transcoding -> ready
 | PATCH | /api/admin/settings | 修改设置 |
 | GET | /api/bootstrap | 初始化状态、会话与公开设置 |
 | GET | /api/now | 当前曲目（标题、艺人），供播放页 |
-| POST | /api/listen/ping | 注册或续期在线听众，返回当前曲目与缓存状态 |
+| POST | /api/listen/ping | 按 cookie 哈希与标签页 id 注册或续期在线，返回当前曲目与缓存状态 |
+| POST | /api/listen/leave | 立即移除当前播放标签页，不撤销同浏览器其他标签页 |
 | GET | /api/history | 最近历史，供播放页 |
 | POST | /api/listen/auth | 播放页密码校验 |
 | GET | /api/stream/{mode}.m3u8 | 实时流或缓存流播放列表 |
@@ -376,6 +414,7 @@ pending -> probing -> transcoding -> ready
 - 页面信息以小问号弹窗展示，内容为 Markdown，可在管理页设置中编辑。
 - 不显示进度条、剩余时间、未来列表。
 - 播放页密码开启时，点击开始播放将弹出密码框，验证成功后下发长期 cookie。
+- 播放页与管理页完全分离：离开播放路由时销毁 HLS 与音频元素、停止空闲计时器并发送在线离开；进入播放页时重新创建音频元素，但不自动播放。播放模式写入 `localStorage['tmr.player.mode']`，下次打开仍使用上次选择的实时流或缓存流。
 
 ### 8.2 管理页
 
@@ -383,17 +422,19 @@ pending -> probing -> transcoding -> ready
 - 未完成初始化时，访问首页或播放页会跳转至 `#/admin/setup`；初始化完成后访问设置路由会回到队列页。
 - 左侧可调宽侧栏，顺序为队列、播放列表、资料库、导入、设置，队列为默认页。资料库的目录面板与播放列表的列表面板在 981px 以上可隐藏，状态按页面写入 localStorage；窄屏保持原有堆叠或抽屉布局。
 - 窄屏时侧栏变为覆盖式抽屉，点击导航后自动关闭。正文不再被管理页背景遮罩覆盖。
-- 队列：当前曲目单独显示，不列入待播列表。队列页提供播放与暂停，暂停时保留曲目内进度。停止播放需二次确认，停止后当前曲目立即回到待播队列末尾。待播列表支持拖拽、上下移动与移除。
-- 缓存流可用方式在设置页选择。延迟可用显示准备倒计时，立即可用开始播放时前移播放头并立即启用缓存流。缓存流可用时，队列页显示当前加缓存时长后的预取边界。
-- 播放列表行左侧显示 1 至 n 的序号，整行仍可拖动。每条音频的「更多」单独控制标题、作曲家、专辑的显示与三个别名。追加至队列时复制别名。批量选择开启后，点击行选择单项，Shift 点击选中可见区间，选中多项后可整组拖拽排序；批量条固定在视口底部，提供移到另一播放列表、复制到另一播放列表与从当前列表移除。目标弹窗可当场新建列表，并提供跳过目标已有音频的开关；关闭后允许真实重复条目。
-- 资料库：多层目录，页头提供刷新。音频支持批量选择，行与表头不再显示复选框，改用页头「批量选择」按钮进入或退出；批量条固定在视口底部，提供全选、反选、清除、加入播放列表、加入队列与移除音频。「更多」可修改标题、作曲家、专辑并直接写入数据库，也可查看与管理音频源文件。目录行右侧「更多」提供重命名、移动父目录、新建子目录与删除；删除显示目录数与音频数，可删除全部音频或把音频移入目标目录，目标可当场新建。点击目录行任意位置选中目录，左侧箭头仅负责展开或收起。
-- 删除音频时弹窗显示当前播放、待播队列与播放列表中的引用，可就地移除。批量删除前检查引用，确认后先清理远端音频源文件，再以可回滚顺序删除文件与数据库记录；当前播放曲目被删时清空播放头并重载时间线。
-- 导入页分为收件目录与转码任务两个标签页，切换时淡入上移，轮询重绘不重复播放动画。收件目录列出磁盘文件，可刷新与多选永久删除；转码任务列出进度与失败项。点击「开始转码」先选择目标目录，可当场新建，然后扫描收件目录。网页上传逐个文件显示进度；文件数超过 100 个或总体积超过 325 MiB 时提示改用 FTP 或 SFTP，仍可通过网页继续上传。任务批量条固定在底部，支持暂停、恢复、清除已完成与批量删除，暂停按是否有运行中任务选择等待完成或立即中断。
+- 队列：当前曲目单独显示，不列入待播列表。队列页提供播放与暂停，暂停时保留曲目内进度。停止播放需二次确认，停止后当前曲目立即回到待播队列末尾。待播列表支持拖拽、上下移动与移除。标题为「当前队列」。
+- 队列页提供「设置」弹窗，包含播放页显示顺序、缓存时长、缓存可用方式、收听密码与自动打乱，与导入设置弹窗、设置页共用同一份服务端设置。缓存流可用时，队列页按服务端媒体时间轴显示缓存位置与落后秒数；延迟可用显示准备倒计时，立即可用开始播放时前移播放头并立即启用缓存流。
+- 每个管理页页头分为通用工具与页面专属操作。通用工具含批量选择与刷新，页面专属操作按页面提供设置、新建、上传或清理。侧栏切换页面时按路由拉取所需数据，刷新按钮仅作兜底。
+- 播放列表行左侧显示 1 至 n 的序号，整行仍可拖动。标题始终显示，「更多」只保留别名与移除。列表级「设置」控制作曲家与专辑是否单独换行显示。左侧列表条目提供主体选择按钮与更多按钮，更多按钮负责重命名与删除；右侧页头不再放重命名和删除。批量选择开启后，最左侧显示复选框，点击行选择单项，Shift 点击选中可见区间，选中多项后可整组拖拽排序；批量条提供移到另一播放列表、复制到另一播放列表与从当前列表移除。目标弹窗可当场新建列表，并提供跳过目标已有音频的开关。
+- 资料库：多层目录，默认目录为系统目录，名称输入禁用。页头提供设置、新建目录与上传到当前目录；右侧顶部显示可点击面包屑，搜索框检索全库并显示目录路径，排序支持添加时间、标题、作曲家、专辑、时长与码率，排序状态保存在浏览器。隐藏目录按钮位于目录树标题栏，隐藏后右侧显示恢复按钮。目录树可进入独立的批量模式，显示复选框并支持批量移动与删除。
+- 音频支持批量选择，进入批量模式后行左侧显示复选框并禁用文本选择；批量条提供加入播放列表、加入队列、移动、复制、重新转码与移除音频。移动保持 id 与引用，复制生成新 id；移动与复制都通过目标目录弹窗选择。批量重新转码弹窗选择目标码率，只影响本次任务。「更多」可修改元数据并管理音频源文件。
+- 删除音频时弹窗显示当前播放、待播队列与播放列表中的引用，可就地移除。批量删除前检查引用，确认后先清理远端音频源文件，再以可回滚顺序删除文件与数据库记录；当前播放曲目被删时清空播放头并重载时间线。本地删除移动整个 `originals/<uuid>/` 目录；WebDAV 删除后清理空 collection。远端删除失败时弹窗列出具体存储、状态与截断的响应体，服务端同时写日志。
+- 导入页分为收件目录与转码任务两个标签页，切换时淡入上移，轮询重绘不重复播放动画。「上传音频」与「开始转码」只出现在收件目录；页头提供刷新与转码设置弹窗。收件目录列出磁盘文件，可多选永久删除。转码任务按后台处理顺序显示，等待与暂停任务带队列序号；任务标签页提供全部暂停与全部恢复。网页上传逐个文件显示进度；文件数超过 100 个或总体积超过 325 MiB 时提示改用 FTP 或 SFTP。远端上传失败的任务显示标记，可在任务列表或资料库条目重试上传。
 - 音频源文件与重转：资料库「更多」显示时长、HLS 总大小、音频源文件大小、SHA-256 与存放存储，提供补充、更换与移除音频源文件。更换时新校验值不同会二次确认；重新转码读取音频源文件元数据，与当前值不同时并排展示两套值，可选用或手工修改。
-- 队列、播放列表、资料库与导入四类列表使用紧凑行距，桌面行高约 49px，手机行高约 53px。
-- 账号页的当前在线按在线时长从长到短排列，显示序号、设备、IP、流模式与进入时间。最多显示 5 条，超过 5 条提供「查看更多」，弹窗展示全部。账号页另提供恢复初始状态，需当前密码与 RESET 文本，可选清理本机与远端音频源文件，成功后清空 cookie 并回到初始化。
+- 队列、播放列表、资料库与导入四类列表使用紧凑行距，桌面行高约 49px，手机行高约 53px。批量栏在桌面单行，竖屏为双行：通用组与场景组分列，场景按钮可横向滚动，通用按钮在前。
+- 账号页的当前在线按在线时长从长到短排列，显示序号、设备、IP、流模式与进入时间。每个播放标签页独立计数，同一浏览器开 5 个播放标签页为 5 人；进入管理页或关闭标签页后立即离开。账号页另提供恢复初始状态，需当前密码与 RESET 文本。
 - 管理入口关闭后，播放页底栏不再显示管理图标，仅可通过网址后添加 `/admin` 进入。正式服务应在该路径返回前端入口或重定向至带路由 hash 的地址。
-- 设置页分为外观、播放、转码、存储、账号、关于六个子标签，切换时淡入上移。外观页先显示双语「语言 / Language」区块，再依次为品牌、页面信息、深浅模式、两套主题色、四个背景槽位、字体、底栏双态参数、管理入口、指针移动唤醒阈值与动画；播放页包含四种显示顺序、缓存时长与方式、密码、自动打乱；存储页包含存储列表与音频源文件存放位置；关于页显示仓库地址与技术栈，技术栈不列界面字体。即时缓存模式下，队列与收听设置只显示「缓存流立即可用」。
+- 设置页分为外观、转码、存储、账号、关于五个子标签。播放相关设置移至队列页弹窗；存储页只保留存储列表，音频源文件存放位置在转码页与导入设置弹窗中调整。关于页显示仓库地址与技术栈，技术栈不列界面字体。
 
 ### 8.3 外观与字体
 
@@ -438,6 +479,8 @@ type Remote interface {
 - 每个曲目的音频源文件记录存放存储与对象键，可分别位于本机或任一无状态存储。删除仍被音频源文件引用的存储会被拒绝，需要先移除音频源文件或迁移。
 - 密钥存于 SQLite。数据库备份将包含明文密钥，文档需注明。
 - 音频源文件同步按曲目进行。远端列表通过 `GET /api/admin/storages/{id}/list` 读取，恢复出厂时可递归清理 `originals/` 前缀。
+- WebDAV 删除对象后尝试删除空的 `originals/<uuid>/` collection；S3 无目录概念，不做额外操作。删除多个曲目时聚合全部远端失败，错误包含曲目、存储 id、HTTP 状态与截断的响应体，前端弹窗展示 `error.detail`。
+- 转码后可先入库再上传源文件。上传失败保留本机源文件与曲目，重试上传只重发源文件，不重新转码；成功后清理本机副本。
 
 ## 11 构建与部署
 
@@ -476,11 +519,13 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 
 1. 实时清单以当前分片起至少 3 段为窗口，hls.js 1.7.4 在 Chrome 154 中可正常加入与跨曲续播；极端网络下 live edge 回追策略仍取决于客户端。
 2. 导入统一转为 48kHz 双声道，并在曲目边界写入 `EXT-X-DISCONTINUITY` 与独立 MAP；44.1kHz 与 48kHz 源混合队列已实测。
-3. 缓存流清单与切换已实测可用；hls.js 实际预取深度随 `maxBufferLength` 变化，未逐分片核对。
+3. 缓存流清单以服务端媒体时间轴目标为起点，实测返回约 3 个分片；实际听到的位置受 4 秒分片边界影响，允许不超过一个分片的误差。
 4. 假 WebDAV 服务已覆盖 PUT、GET、HEAD、PROPFIND、DELETE；真实 R2、MinIO、WebDAV 的连接与错误码需用户环境验证。
 5. 数据库备份含明文远端密钥。
 6. 前端按状态码与错误 code 处理，不依赖 Go 错误字符串。
 7. 服务重启后 HLS 序号从数据库续接，跨重启仍打开的页面可能报错，需刷新页面。
+8. 服务重启时只能恢复当前曲目的时间轴行；更早历史不足时缓存会重新等待，属于可接受降级。删除缓存窗口内旧曲目会使缓存降级或缩短。
+9. 目录批量操作逐个执行，不是全局事务；已做前置校验并返回逐项结果，失败项不影响已成功项。
 
 ## 13 实测数据来源
 
