@@ -39,6 +39,15 @@
 
   var LOCAL_CACHE_KEY = 'tmr.localCache';
   var LOCAL_CACHE_VERSION = 2;
+  var LIB_WIDTH_KEY = 'tmr.library.widths';
+  var libColWidths = { bitrate: 96, duration: 88, addedAt: 110 };
+  try {
+    var savedWidths = JSON.parse(localStorage.getItem(LIB_WIDTH_KEY) || '{}');
+    ['bitrate', 'duration', 'addedAt'].forEach(function (key) {
+      var value = Number(savedWidths[key]);
+      if (value >= 60 && value <= 320) libColWidths[key] = value;
+    });
+  } catch (e) { /* 忽略 */ }
   var PLAY_TABS_KEY = 'tmr.playTabs';
   var CACHE_CLEAR_PENDING = 'tmr.cache.clearPending';
   var CACHE_CLEAR_TOKEN = 'tmr.cache.clearToken';
@@ -109,6 +118,9 @@
     var s = pub;
     s.aboutMarkdown = pub.pageInfo || '';
     if (typeof s.cacheExtended !== 'boolean') s.cacheExtended = false;
+    if (!s.libraryColumns || s.libraryColumns.version !== 1) {
+      s.libraryColumns = { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true };
+    }
     if (!s.storages || !s.storages.length) {
       s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }];
     }
@@ -1439,6 +1451,7 @@
         keepOriginal: false,
         keepOriginalStorage: 'local',
         displayOrder: 'stacked',
+        libraryColumns: { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true },
         language: DEFAULT_LANG,
         motion: true,
         showAdmin: true,
@@ -1670,6 +1683,7 @@
         keepOriginal: false,
         keepOriginalStorage: 'local',
         displayOrder: 'stacked',
+        libraryColumns: { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true },
         language: DEFAULT_LANG,
         motion: true,
         showAdmin: true,
@@ -2344,6 +2358,12 @@
       var j = Math.floor(Math.random() * (i + 1));
       var tmp = arr[i]; arr[i] = arr[j]; arr[j] = tmp;
     }
+  }
+
+  function autoShuffleLabel() {
+    if (!state.settings.autoShuffle) return tr('queue.m014');
+    var cycle = state.queue.length + (state.current && state.current.trackId ? 1 : 0);
+    return tr('queue.m056', { count: Math.max(1, cycle - state.playCount) });
   }
 
   function beginPlay() {
@@ -3301,7 +3321,7 @@
       '<div class="stat-row">' +
       '<div class="stat"><div class="k">' + tr('queue.m009') + '</div><div class="v">' + state.queue.length + ' ' + tr('queue.m010') + '</div></div>' +
       '<div class="stat"><div class="k">' + tr('queue.m011') + '</div><div class="v">' + state.playCount + '</div></div>' +
-      '<div class="stat"><div class="k">' + tr('queue.m012') + '</div><div class="v" style="font-size:15px">' + (state.settings.autoShuffle ? tr('queue.m013') : tr('queue.m014')) + '</div></div>' +
+      '<div class="stat"><div class="k">' + tr('queue.m012') + '</div><div class="v" style="font-size:15px">' + esc(autoShuffleLabel()) + '</div></div>' +
       '<div class="stat"><div class="k">' + tr('queue.m015') + '</div><div class="v">' + (state.listenersCount || 0) + ' ' + tr('queue.m016') + '</div></div>' +
       '</div>' +
       '<div class="card now-card" style="margin-bottom:14px">' +
@@ -3709,21 +3729,75 @@
     return state.tracks.filter(function (t) { return t.dir === dir; }).length;
   }
 
+  function libraryColumns() {
+    var c = state.settings.libraryColumns;
+    if (!c || c.version !== 1) {
+      c = { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true };
+    }
+    return c;
+  }
+
   function librarySort(list) {
     var out = list.slice();
     var key = ui.librarySort || 'added-desc';
     out.sort(function (a, b) {
       var av, bv;
-      if (key === 'title') return a.title.localeCompare(b.title, 'zh-CN');
+      if (key === 'title' || key === 'title-desc') {
+        var t = a.title.localeCompare(b.title, 'zh-CN');
+        return key === 'title-desc' ? -t : t;
+      }
       if (key === 'artist') return (a.artist || '').localeCompare(b.artist || '', 'zh-CN');
       if (key === 'album') return (a.album || '').localeCompare(b.album || '', 'zh-CN');
-      if (key === 'duration') return b.duration - a.duration;
-      if (key === 'bitrate') return b.bitrate - a.bitrate;
+      if (key === 'duration' || key === 'duration-asc') {
+        var d = b.duration - a.duration;
+        return key === 'duration-asc' ? -d : d;
+      }
+      if (key === 'bitrate' || key === 'bitrate-asc') {
+        var r = b.bitrate - a.bitrate;
+        return key === 'bitrate-asc' ? -r : r;
+      }
       av = Number(a.addedAt) || 0;
       bv = Number(b.addedAt) || 0;
       return key === 'added-asc' ? av - bv : bv - av;
     });
     return out;
+  }
+
+  function librarySortState(key) {
+    var current = ui.librarySort || 'added-desc';
+    if (key === 'addedAt') {
+      if (current === 'added-asc') return { active: true, desc: false };
+      if (current === 'added-desc') return { active: true, desc: true };
+      return { active: false, desc: false };
+    }
+    if (key === 'title') {
+      if (current === 'title') return { active: true, desc: false };
+      if (current === 'title-desc') return { active: true, desc: true };
+    }
+    if (key === 'bitrate') {
+      if (current === 'bitrate') return { active: true, desc: true };
+      if (current === 'bitrate-asc') return { active: true, desc: false };
+    }
+    if (key === 'duration') {
+      if (current === 'duration') return { active: true, desc: true };
+      if (current === 'duration-asc') return { active: true, desc: false };
+    }
+    return { active: false, desc: false };
+  }
+
+  function toggleLibrarySort(key) {
+    var current = ui.librarySort || 'added-desc';
+    if (key === 'addedAt') ui.librarySort = current === 'added-desc' ? 'added-asc' : 'added-desc';
+    else if (key === 'title') ui.librarySort = current === 'title' ? 'title-desc' : 'title';
+    else if (key === 'bitrate') ui.librarySort = current === 'bitrate' ? 'bitrate-asc' : 'bitrate';
+    else if (key === 'duration') ui.librarySort = current === 'duration' ? 'duration-asc' : 'duration';
+    refreshLibraryRows();
+    var sel = $('#lib-sort');
+    if (sel) {
+      if (ui.librarySort === 'added-asc') sel.value = 'added-asc';
+      else if (ui.librarySort === 'added-desc') sel.value = 'added-desc';
+      else sel.value = key === 'addedAt' ? 'added-desc' : key;
+    }
   }
 
   function libraryVisibleTracks() {
@@ -3746,25 +3820,69 @@
       '</div>';
   }
 
-  function libraryTrackRow(t, idx) {
+  function libGridStyle(cols) {
+    var common = ['26px', 'minmax(180px,1fr)'];
+    if (cols.bitrate) common.push('var(--lib-bitrate-w)');
+    if (cols.duration) common.push('var(--lib-duration-w)');
+    if (cols.addedAt) common.push('var(--lib-added-w)');
+    common.push('84px');
+    return '--lib-bitrate-w:' + libColWidths.bitrate + 'px;--lib-duration-w:' + libColWidths.duration + 'px;--lib-added-w:' + libColWidths.addedAt + 'px;--lib-cols:' + common.join(' ') + ';--lib-cols-batch:22px ' + common.join(' ') + ';';
+  }
+
+  function librarySortLabel(key) {
+    var st = librarySortState(key);
+    return '<span class="lib-sort-mark">' + (st.active ? (st.desc ? '↓' : '↑') : '') + '</span>';
+  }
+
+  function libraryTableHeadHTML(cols) {
+    function head(key, label, resizable) {
+      var st = librarySortState(key);
+      var grip = resizable ? '<span class="col-grip" data-action="lib-col-grip" data-col="' + key + '" aria-hidden="true"></span>' : '';
+      return '<button type="button" class="lib-col lib-sort' + (st.active ? ' sorted' : '') + '" data-action="lib-sort-col" data-key="' + key + '">' + label + librarySortLabel(key) + grip + '</button>';
+    }
+    return '<div class="tbl-head lib-thead">' +
+      '<span class="sel-head"></span><span class="lib-head-icon"></span>' +
+      head('title', tr('library.m016'), false) +
+      (cols.bitrate ? head('bitrate', tr('library.m017'), true) : '') +
+      (cols.duration ? head('duration', tr('library.m018'), true) : '') +
+      (cols.addedAt ? head('addedAt', tr('library.m019'), true) : '') +
+      '<span class="ops-head">' + tr('library.m020') + '</span></div>';
+  }
+
+  function libraryTrackRow(t, idx, cols) {
     var sel = !!ui.selected[t.id];
-    var parts = [];
-    if (t.artist) parts.push(t.artist);
-    if (t.album) parts.push(t.album);
-    if (t.bitrate) parts.push(t.bitrate + ' kbps');
-    if (t.duration) parts.push(fmtDur(t.duration));
-    var lines = [];
-    if (parts.length) lines.push('<span class="line">' + esc(parts.join(' / ')) + '</span>');
-    if (ui.search.trim()) lines.push('<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>');
+    var lines = '';
+    if (cols.artist && t.artist) lines += '<span class="line">' + esc(t.artist) + '</span>';
+    if (cols.album && t.album) lines += '<span class="line">' + esc(t.album) + '</span>';
+    if (ui.search.trim()) lines += '<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>';
+    var meta = [];
+    if (cols.bitrate) meta.push('<span class="num lib-bitrate">' + t.bitrate + ' kbps</span>');
+    if (cols.duration) meta.push('<span class="num lib-duration">' + fmtDur(t.duration) + '</span>');
+    if (cols.addedAt) meta.push('<span class="num lib-addedAt">' + fmtAgo(t.addedAt) + '</span>');
+    var mobileMeta = [];
+    if (cols.bitrate) mobileMeta.push('<span>' + t.bitrate + ' kbps</span>');
+    if (cols.duration) mobileMeta.push('<span>' + fmtDur(t.duration) + '</span>');
+    if (cols.addedAt) mobileMeta.push('<span>' + fmtAgo(t.addedAt) + '</span>');
     var remoteOps = t.remoteState === 'failed' ? '<button class="btn-icon warn" data-action="track-retry-upload" data-id="' + esc(t.id) + '" title="' + tr('library.m159') + '">' + icon('upload') + '</button>' : '';
-    return '<div class="pl-row lib-track-row' + (sel ? ' pl-selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
+    return '<div class="tbl-row lib-track-row' + (sel ? ' selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
       '<label class="sel-box"><input type="checkbox" data-sel-check="lib" data-sel-id="' + esc(t.id) + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
-      '<span class="grip lib-icon">' + icon('music') + '</span>' +
-      '<div class="info"><b>' + esc(t.title) + '</b>' + lines.join('') + '</div>' +
+      '<span class="lib-icon">' + icon('music') + '</span>' +
+      '<div class="t-title"><b>' + esc(t.title) + '</b>' + lines + '</div>' +
+      meta.join('') +
       '<div class="ops">' + remoteOps +
       '<button class="btn-icon" data-action="track-queue" data-id="' + esc(t.id) + '" title="' + tr('library.m005') + '">' + icon('layers') + '</button>' +
       '<button class="btn-icon" data-action="lib-more" data-id="' + esc(t.id) + '" title="' + tr('library.m006') + '">' + icon('more') + '</button>' +
-      '</div></div>';
+      '</div>' +
+      '<div class="meta-mobile">' + mobileMeta.join('') + '</div>' +
+      '</div>';
+  }
+
+  function libraryTableHTML(tracks) {
+    var cols = libraryColumns();
+    return '<div class="tbl lib-table" style="' + libGridStyle(cols) + '">' +
+      libraryTableHeadHTML(cols) +
+      '<div class="lib-tbody">' + tracks.map(function (t, i) { return libraryTrackRow(t, i, cols); }).join('') + '</div>' +
+      '</div>';
   }
 
   function libraryListHTML() {
@@ -3784,7 +3902,7 @@
         '<div class="ops"></div></div>';
     }
     out += folders.map(libraryFolderRow).join('');
-    out += tracks.map(libraryTrackRow).join('');
+    if (tracks.length) out += libraryTableHTML(tracks);
     return out;
   }
 
@@ -3829,6 +3947,7 @@
       batchToggleHTML('lib') +
       '<button class="btn btn-sm" data-action="lib-refresh">' + icon('refresh') + tr('library.m083') + '</button>' +
       '</div><div class="page-actions">' +
+      '<button class="btn btn-sm" data-action="lib-settings">' + icon('settings') + tr('settings.m168') + '</button>' +
       '<button class="btn btn-sm" data-action="new-dir">' + icon('plus') + tr('library.m010') + '</button>' +
       '<button class="btn btn-sm" data-action="lib-upload">' + icon('upload') + tr('library.m011') + '</button>' +
       '</div></div></div>' +
@@ -3836,11 +3955,12 @@
       '<div class="lib-crumb-row">' + libraryBreadcrumb() +
       '<button class="btn-icon lib-dir-more" data-action="dir-more" data-dir="' + esc(ui.libraryDir) + '" title="' + tr('library.m071') + '">' + icon('more') + '</button>' +
       '</div>' +
-      '<div class="panel-head" style="gap:12px;flex-wrap:wrap">' +
+      '<div class="panel-head lib-toolbar">' +
       '<div class="search grow" style="max-width:300px">' + icon('search') + '<input class="input" id="lib-search" placeholder="' + tr('library.m169') + '" value="' + esc(ui.search) + '"></div>' +
+      '<div class="lib-toolbar-end">' +
       '<select class="select" id="lib-sort" style="max-width:170px">' + sortOpts + '</select>' +
       '<span class="dim" style="font-size:12.5px" id="lib-visible-count">' + libraryVisibleTracks().length + ' ' + tr('library.m026') + '</span>' +
-      '</div>' +
+      '</div></div>' +
       '<div class="lib-list" id="lib-rows">' + libraryListHTML() + '</div>' +
       '</section>' +
       batchbarSlot('lib');
@@ -3854,6 +3974,39 @@
     var count = $('#lib-visible-count');
     if (count) count.textContent = libraryVisibleTracks().length + ' ' + tr('library.m026');
     syncSelectionUI('lib');
+  }
+
+  function openLibrarySettings() {
+    var c = libraryColumns();
+    function setting(id, title, desc, checked) {
+      return '<div class="set-field"><div class="info"><b>' + title + '</b><span>' + desc + '</span></div><label class="switch"><input type="checkbox" id="' + id + '"' + (checked ? ' checked' : '') + '><span class="track"></span></label></div>';
+    }
+    openModal(
+      modalHead(tr('settings.m168'), tr('library.m194')) +
+      '<div class="modal-body">' +
+      setting('lib-set-artist', tr('library.m154'), tr('library.m155'), c.artist) +
+      setting('lib-set-album', tr('library.m156'), tr('library.m157'), c.album) +
+      setting('lib-set-bitrate', tr('library.m195'), tr('library.m198'), c.bitrate) +
+      setting('lib-set-duration', tr('library.m196'), tr('library.m198'), c.duration) +
+      setting('lib-set-added', tr('library.m197'), tr('library.m198'), c.addedAt) +
+      '<p class="hint">' + tr('library.m199') + '</p>' +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="lib-settings-save">' + tr('library.m146') + '</button></div>'
+    );
+  }
+
+  async function saveLibrarySettings() {
+    state.settings.libraryColumns = {
+      version: 1,
+      artist: $('#lib-set-artist').checked,
+      album: $('#lib-set-album').checked,
+      bitrate: $('#lib-set-bitrate').checked,
+      duration: $('#lib-set-duration').checked,
+      addedAt: $('#lib-set-added').checked
+    };
+    if (!(await persistSettingsNow())) return;
+    closeModal();
+    render();
   }
 
   function runLibrarySearch() {
@@ -5283,6 +5436,10 @@
       case 'dir-del-create': createDirDeleteTarget(); break;
       case 'dir-delete-all': doDirDelete('delete'); break;
       case 'dir-delete-merge': doDirDelete('merge'); break;
+      case 'lib-settings': openLibrarySettings(); break;
+      case 'lib-settings-save': saveLibrarySettings(); break;
+      case 'lib-sort-col': toggleLibrarySort(el.getAttribute('data-key')); break;
+      case 'lib-col-grip': break;
       case 'lib-refresh':
         Promise.all([refreshDirs(), refreshTracks()]).then(function () {
           if (ui.search.trim()) runLibrarySearch();
@@ -5369,6 +5526,32 @@
       case 'picker-ok': submitPlaylistPicker(); break;
       case 'picker-create': createPickerPlaylist(); break;
     }
+  });
+
+  document.addEventListener('pointerdown', function (e) {
+    var grip = e.target.closest('.col-grip');
+    if (!grip) return;
+    var table = grip.closest('.lib-table');
+    var col = grip.getAttribute('data-col');
+    if (!table || !col) return;
+    e.preventDefault();
+    e.stopPropagation();
+    var varName = '--lib-' + col + '-w';
+    var startX = e.clientX;
+    var startWidth = libColWidths[col] || 96;
+    document.body.classList.add('col-resizing');
+    function move(ev) {
+      var width = Math.max(60, Math.min(320, startWidth + ev.clientX - startX));
+      libColWidths[col] = width;
+      table.style.setProperty(varName, width + 'px');
+    }
+    function up() {
+      document.removeEventListener('pointermove', move);
+      document.body.classList.remove('col-resizing');
+      try { localStorage.setItem(LIB_WIDTH_KEY, JSON.stringify(libColWidths)); } catch (err) { /* 忽略 */ }
+    }
+    document.addEventListener('pointermove', move);
+    document.addEventListener('pointerup', up, { once: true });
   });
 
   document.addEventListener('change', function (e) {
@@ -5747,6 +5930,7 @@
       };
     });
     state.cacheInfo = s.cache || null;
+    state.playCount = Number(s.shuffleCount) || 0;
     adminState.prefetch = null;
   }
 
@@ -5877,7 +6061,7 @@
       language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheExtended: !!s.cacheExtended, cacheMode: s.cacheMode,
       playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
-      displayOrder: s.displayOrder, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
+      displayOrder: s.displayOrder, libraryColumns: s.libraryColumns, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
       idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
       appearance: {
         mode: s.appearance.mode,
@@ -6339,7 +6523,7 @@
       '<div class="modal-body">' +
       '<div class="field"><label for="dir-name">' + tr('library.m061') + '</label><input class="input" id="dir-name" value="' + esc(dir.name) + '"' + (dir.system ? ' disabled' : '') + '>' +
       (dir.system ? '<span class="hint">' + tr('library.m170') + '</span>' : '') + '</div>' +
-      '<div class="field"><label for="dir-parent">' + tr('library.m063') + '</label><select class="select" id="dir-parent"><option value="">' + tr('library.m064') + '</option>' + parents + '</select></div>' +
+      '<div class="field"><label for="dir-parent">' + tr('library.m063') + '</label><select class="select" id="dir-parent"' + (dir.system ? ' disabled' : '') + '>' + parents + '</select></div>' +
       '<div class="row" style="margin-top:6px"><button class="btn btn-sm" data-action="dir-new-child">' + icon('plus') + tr('library.m094') + '</button><span class="grow"></span>' + (dir.system ? '' : '<button class="btn btn-sm btn-danger" data-action="dir-delete-open">' + icon('trash') + tr('library.m095') + '</button>') + '</div>' +
       '<p class="hint" id="dir-modal-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +

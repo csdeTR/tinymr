@@ -631,6 +631,17 @@ input[type="file"]::file-selector-button:hover { background: var(--panel); }
 .col-grip::after { content: ""; position: absolute; top: 8px; bottom: 8px; left: 4px; width: 1px; background: transparent; }
 .col-grip:hover::after, .col-grip:active::after { background: var(--accent); }
 .tbl-head { font-size: 12px; color: var(--text-2); border-bottom: 1px solid var(--line); background: var(--panel); }
+.tbl-head .lib-col { display: flex; align-items: center; gap: 3px; width: 100%; min-width: 0; padding: 0; border: 0; background: transparent; color: inherit; font: inherit; text-align: left; white-space: nowrap; cursor: pointer; }
+.tbl-head .lib-col:hover { color: var(--text); }
+.tbl-head .lib-sort-mark { color: var(--accent); font-size: 11px; line-height: 1; }
+.tbl-head .ops-head { justify-self: end; }
+.tbl-row .lib-icon { display: grid; place-items: center; color: var(--text-2); }
+.tbl-row .lib-icon svg { width: 16px; height: 16px; }
+.tbl-row .num { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lib-toolbar { gap: 12px; flex-wrap: wrap; }
+.lib-toolbar-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+#lib-visible-count { white-space: nowrap; }
+body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-select: none; }
 .tbl-row { border-bottom: 1px solid var(--line); font-size: 13.5px; }
 .tbl-row:hover { background: var(--panel); }
 .tbl-row.selected { background: var(--panel-2); }
