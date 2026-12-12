@@ -162,6 +162,30 @@ func TestSettingsPartialPatchKeepsFields(t *testing.T) {
 	if payload.Settings.Brand != "Renamed" || payload.Settings.CacheSeconds != 180 || payload.Settings.Dock.Active.BgAlpha != 0.72 {
 		t.Fatalf("partial patch lost defaults: %+v", payload.Settings)
 	}
+	if !payload.Settings.LibraryColumns.Artist || !payload.Settings.LibraryColumns.AddedAt {
+		t.Fatalf("partial patch lost library columns: %+v", payload.Settings.LibraryColumns)
+	}
+}
+
+func TestSettingsLibraryColumns(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	req := jsonRequest("PATCH", "/api/admin/settings", []byte(`{"libraryColumns":{"version":1,"artist":true,"album":false,"bitrate":true,"duration":true,"addedAt":false}}`), admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("patch status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings settings.Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	c := payload.Settings.LibraryColumns
+	if c.Version != 1 || !c.Artist || c.Album || !c.Bitrate || !c.Duration || c.AddedAt {
+		t.Fatalf("library columns not saved: %+v", c)
+	}
 }
 
 func TestSettingsCacheExtended(t *testing.T) {

@@ -66,9 +66,10 @@ type CacheStatus struct {
 }
 
 type Status struct {
-	Current Current     `json:"current"`
-	Queue   []QueueItem `json:"queue"`
-	Cache   CacheStatus `json:"cache"`
+	Current      Current     `json:"current"`
+	Queue        []QueueItem `json:"queue"`
+	Cache        CacheStatus `json:"cache"`
+	ShuffleCount int         `json:"shuffleCount"`
 }
 
 type HistoryItem struct {
@@ -456,6 +457,7 @@ func (e *Engine) statusLocked(ctx context.Context, now time.Time) (Status, error
 	}
 	status := Status{Queue: queue}
 	if e.current != nil {
+		status.ShuffleCount = e.current.shuffleCount
 		position := e.current.positionMS
 		if e.current.playing {
 			position += now.Sub(e.current.anchor).Milliseconds()

@@ -83,6 +83,9 @@ func TestPlaybackTransitionsPauseStop(t *testing.T) {
 	if len(status.Queue) != 1 || status.Queue[0].TrackID != "a" {
 		t.Fatalf("queue after transition: %+v", status.Queue)
 	}
+	if status.ShuffleCount != 1 {
+		t.Fatalf("shuffle count after transition = %d", status.ShuffleCount)
+	}
 	history, err := e.History(ctx)
 	if err != nil {
 		t.Fatal(err)

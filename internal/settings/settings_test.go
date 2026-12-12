@@ -17,6 +17,29 @@ func TestDefaultsValidate(t *testing.T) {
 	if s.Brand == "" || len(s.Storages) != 1 || s.Storages[0].ID != "local" {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
+	c := s.LibraryColumns
+	if c.Version != 1 || !c.Artist || !c.Album || !c.Bitrate || !c.Duration || !c.AddedAt {
+		t.Fatalf("unexpected library columns defaults: %+v", c)
+	}
+}
+
+func TestLoadMigratesLibraryColumns(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, settings.Key, `{"brand":"Old"}`); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.LibraryColumns.Artist || !loaded.LibraryColumns.Album || !loaded.LibraryColumns.Bitrate || !loaded.LibraryColumns.Duration || !loaded.LibraryColumns.AddedAt {
+		t.Fatalf("legacy settings lost library columns: %+v", loaded.LibraryColumns)
+	}
 }
 
 func TestLoadSave(t *testing.T) {

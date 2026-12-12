@@ -61,26 +61,36 @@ type Storage struct {
 	SecretSet bool   `json:"secretSet,omitempty"`
 }
 
+type LibraryColumns struct {
+	Version  int  `json:"version"`
+	Artist   bool `json:"artist"`
+	Album    bool `json:"album"`
+	Bitrate  bool `json:"bitrate"`
+	Duration bool `json:"duration"`
+	AddedAt  bool `json:"addedAt"`
+}
+
 type Settings struct {
-	Brand               string     `json:"brand"`
-	PageInfo            string     `json:"pageInfo"`
-	Language            string     `json:"language"`
-	Bitrate             int        `json:"bitrate"`
-	CacheSeconds        int        `json:"cacheSeconds"`
-	CacheExtended       bool       `json:"cacheExtended"`
-	CacheMode           string     `json:"cacheMode"`
-	PlayPasswordOn      bool       `json:"playPasswordOn"`
-	AutoShuffle         bool       `json:"autoShuffle"`
-	KeepOriginal        bool       `json:"keepOriginal"`
-	KeepOriginalStorage string     `json:"keepOriginalStorage"`
-	DisplayOrder        string     `json:"displayOrder"`
-	Motion              bool       `json:"motion"`
-	ShowAdmin           bool       `json:"showAdmin"`
-	IdleWakePx          int        `json:"idleWakePx"`
-	SidebarWidth        int        `json:"sidebarWidth"`
-	Dock                Dock       `json:"dock"`
-	Appearance          Appearance `json:"appearance"`
-	Storages            []Storage  `json:"storages"`
+	Brand               string         `json:"brand"`
+	PageInfo            string         `json:"pageInfo"`
+	Language            string         `json:"language"`
+	Bitrate             int            `json:"bitrate"`
+	CacheSeconds        int            `json:"cacheSeconds"`
+	CacheExtended       bool           `json:"cacheExtended"`
+	CacheMode           string         `json:"cacheMode"`
+	PlayPasswordOn      bool           `json:"playPasswordOn"`
+	AutoShuffle         bool           `json:"autoShuffle"`
+	KeepOriginal        bool           `json:"keepOriginal"`
+	KeepOriginalStorage string         `json:"keepOriginalStorage"`
+	DisplayOrder        string         `json:"displayOrder"`
+	LibraryColumns      LibraryColumns `json:"libraryColumns"`
+	Motion              bool           `json:"motion"`
+	ShowAdmin           bool           `json:"showAdmin"`
+	IdleWakePx          int            `json:"idleWakePx"`
+	SidebarWidth        int            `json:"sidebarWidth"`
+	Dock                Dock           `json:"dock"`
+	Appearance          Appearance     `json:"appearance"`
+	Storages            []Storage      `json:"storages"`
 
 	// 旧页面仍会发送资料库列设置，解码后直接丢弃，避免升级后保存设置报错。
 	LegacyLibraryDisplay json.RawMessage `json:"libraryDisplay,omitempty"`
@@ -99,6 +109,7 @@ func Default() Settings {
 		KeepOriginal:        false,
 		KeepOriginalStorage: "local",
 		DisplayOrder:        "stacked",
+		LibraryColumns:      LibraryColumns{Version: 1, Artist: true, Album: true, Bitrate: true, Duration: true, AddedAt: true},
 		Motion:              true,
 		ShowAdmin:           true,
 		IdleWakePx:          500,
@@ -205,6 +216,9 @@ func (s *Settings) normalize() {
 	if s.DisplayOrder == "" {
 		s.DisplayOrder = "stacked"
 	}
+	if s.LibraryColumns.Version == 0 {
+		s.LibraryColumns = Default().LibraryColumns
+	}
 	if s.IdleWakePx == 0 {
 		s.IdleWakePx = 500
 	}
@@ -265,6 +279,9 @@ func (s Settings) Validate() error {
 	}
 	if !oneOf(s.DisplayOrder, "stacked", "artist-title", "title-artist", "title-only") {
 		return errors.New("invalid display_order")
+	}
+	if s.LibraryColumns.Version != 1 {
+		return errors.New("invalid library_columns version")
 	}
 	if s.IdleWakePx < 100 || s.IdleWakePx > 2000 {
 		return errors.New("idle_wake_px must be between 100 and 2000")
