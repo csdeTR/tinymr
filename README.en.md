@@ -1,0 +1,79 @@
+> English translation. If anything differs, the Chinese [README.md](README.md) is authoritative.
+
+# Tiny MusicRadio
+
+A self-hosted continuous music radio. The server maintains one global playback timeline, so listeners can hear the current content as soon as they open the page, without seeking or skipping. It runs as a single static binary, stores data in SQLite, and uses the system ffmpeg for transcoding.
+
+The core structure references [cheatsnake/airstation](https://github.com/cheatsnake/airstation) (MIT): upload then transcode, library, playlists, queue, and HLS streaming follow the same shape. The current feature set goes beyond that base; the projects share the core structure, not code.
+
+## Features
+
+- First visit starts setup: language, ffmpeg and ffprobe detection, brand and admin account (including the server timezone), remote storage, and original file policy. The interface supports Simplified Chinese and English; Simplified Chinese is the default and can be changed during setup or in appearance settings.
+- The listening page uses hls.js for HLS fMP4 playback, with live and cached streams, local caching, offline resume, and Media Session.
+- The admin page covers the queue, playlists, nested library folders, import and transcoding, original file management, settings, account, and online listeners.
+- Original files can stay local or go to remote storage (S3 compatible, including Cloudflare R2, and WebDAV), with migration, a transfer queue, and failure cleanup.
+- An optional listening password, admin sessions in SQLite, and online listeners counted per playback tab.
+- Appearance supports dark and light themes, accent colors, page backgrounds, fonts, favicons, and one global album artwork. Narrow screens switch layout automatically. The artwork appears on the lock screen, notifications, and system media controls.
+
+See [docs/design.md](docs/design.md) for details and APIs (Chinese).
+
+## Requirements
+
+- Build: Go 1.27.4. `go.mod` declares the toolchain, downloaded automatically on the first build.
+- Runtime: ffmpeg and ffprobe 7.0 or newer, available in `PATH` or configured with absolute paths.
+- The database is pure Go, needs no cgo, and supports static builds.
+
+## Quick start
+
+Copy the config template and start:
+
+```bash
+cp config.conf.example config.conf
+./start.sh
+```
+
+The script reads `config.conf` in the same directory, builds to `.build/tinymr`, and starts the service. It listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts.
+
+You can also run it directly:
+
+```bash
+go run ./cmd/tinymr
+```
+
+### Docker
+
+```bash
+mkdir -p tinymr/data
+cd tinymr
+wget -O docker-compose.yml \
+  https://raw.githubusercontent.com/csdeTR/tinymr/main/docker-compose-runner.yml
+docker compose up -d
+```
+
+The address follows the latest pushed commit on `main`; local commits do not appear.
+
+The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag or manually running the image workflow publishes to GHCR. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
+
+## Documentation
+
+- Design and API: [docs/design.md](docs/design.md) (Chinese)
+- Configuration, deployment, and backup: [docs/operations.md](docs/operations.md) (Chinese)
+- Prototype notes: [prototype/README.md](prototype/README.md) (Chinese)
+
+## Reference project
+
+The core structure references [cheatsnake/airstation](https://github.com/cheatsnake/airstation) (MIT): upload then transcode, library, playlists, queue, and HLS streaming follow the same shape. The single server timeline, no seeking or skipping on the listener side, played tracks returning to the end of the queue, and the separation of listener and admin interfaces also come from that project. Both projects share the core structure, not code. This version adds nested library folders, original file management, remote storage and migration, transfer history, cached stream and local cache, direct media links, responsive layout, and more. The feature set now goes beyond the reference project core flow; the actual capabilities are defined by `docs/design.md` (Chinese).
+
+## License
+
+The project code is licensed under MIT. See [LICENSE](LICENSE).
+
+The default background `web/assets/bg.webp` is not covered by MIT. Its copyright belongs to Nexon and Yostar, and it is included only as the default visual.
+
+This project does not include audio content. Users are solely responsible for any copyright issues arising from audio files they upload and distribute through this project.
+
+## Third-party components
+
+- hls.js 1.7.4, Apache-2.0, license at `web/vendor/hls.LICENSE`.
+- SortableJS 1.15.7, MIT, license at `web/vendor/Sortable.LICENSE`.
+- Go, SQLite (modernc.org/sqlite), minio-go, ffmpeg, and the MiSans font; see their respective project pages for licenses.
