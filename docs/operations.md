@@ -91,20 +91,20 @@ compose 支持以下环境变量：
 | `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
 | `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP |
 | `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限 |
-| `GOPROXY` | `https://proxy.golang.org,direct` | 构建阶段 Go 模块代理 |
+| `GOPROXY` | `https://goproxy.cn,direct` | 构建阶段 Go 模块代理，可改为其它可达代理 |
 | `GOLANG_IMAGE` | `golang:1.27.4-alpine` | 构建阶段基础镜像 |
 | `ALPINE_IMAGE` | `alpine:3.23` | 运行阶段基础镜像 |
 
-网络不可达时，通过环境变量替换基础镜像与 Go 代理后重建：
+默认 Go 模块代理为 `https://goproxy.cn,direct`。基础镜像不可达或需要改用官方代理时，通过环境变量覆盖后重建：
 
 ```bash
 GOLANG_IMAGE=<可达镜像>/golang:1.27.4-alpine \
 ALPINE_IMAGE=<可达镜像>/alpine:3.23 \
-GOPROXY=https://goproxy.cn,direct \
+GOPROXY=https://proxy.golang.org,direct \
 docker compose up -d --build
 ```
 
-环境变量需要同时用于构建与启动，避免后续 `up --build` 又回到不可达的默认代理。
+环境变量需要同时用于构建与启动，避免后续 `up --build` 又回到默认代理。
 
 健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，命名卷保留；`docker compose down -v` 会连同数据库、分片与本机原始文件一起删除，执行前必须确认。
 
