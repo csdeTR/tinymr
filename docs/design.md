@@ -596,7 +596,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 - macOS 最低 13 Ventura，这是 Go 1.27 的要求。
 - 默认监听 `0.0.0.0:6044`。
 - `/admin` 与 `/admin/` 直接返回前端入口，前端按默认页进入 `/admin/queue`，保证关闭底栏管理入口后仍可进入管理页。
-- 附 systemd 单元示例与 Dockerfile 参考示例，Docker 示例镜像内安装 ffmpeg。
+- 附 systemd 单元示例、Dockerfile 与 docker-compose.yml。运行镜像基于 Alpine 3.23，内装 ffmpeg，以 UID 10001 的非 root 用户运行，并提供 `/api/health` 健康检查。
 - ffmpeg 最低 7.0，实际使用发行版自带版本，不锁定具体小版本。
 
 内存预算（512MB 机器）：

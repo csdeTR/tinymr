@@ -40,6 +40,14 @@ cp config.conf.example config.conf
 go run ./cmd/tinymr
 ```
 
+### Docker
+
+```bash
+docker compose up -d --build
+```
+
+默认映射 `6044:6044`，数据保存在命名卷 `tinymr-data`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与卷权限见部署文档。
+
 ## 文档
 
 - 设计与接口：[docs/design.md](docs/design.md)

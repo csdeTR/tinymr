@@ -1,0 +1,39 @@
+services:
+  tinymr:
+    build:
+      context: .
+      args:
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+        GOLANG_IMAGE: ${GOLANG_IMAGE:-golang:1.27.4-alpine}
+        ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.23}
+    image: tinymr:local
+    ports:
+      - "${TINYMR_PORT:-6044}:6044"
+    environment:
+      TZ: ${TZ:-UTC}
+      TINYMR_LISTEN: 0.0.0.0:6044
+      TINYMR_DATA_DIR: /data
+      TINYMR_CONFIG: /data/config.json
+      TINYMR_LOG_LEVEL: ${TINYMR_LOG_LEVEL:-info}
+      TINYMR_TRUST_PROXY: ${TINYMR_TRUST_PROXY:-false}
+      TINYMR_MAX_UPLOAD_MB: ${TINYMR_MAX_UPLOAD_MB:-1024}
+    volumes:
+      - tinymr-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-T", "3", "-O", "/dev/null", "http://127.0.0.1:6044/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  tinymr-data:

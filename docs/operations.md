@@ -69,18 +69,62 @@ sudo systemctl enable --now tinymr
 
 ### 3.2 Docker
 
+仓库提供 `Dockerfile` 与 `docker-compose.yml`，镜像基于 Alpine 3.23，包含 ffmpeg 8、ca-certificates 与 tzdata，以 UID 与 GID 均为 10001 的非 root 用户运行。
+
+```bash
+docker compose up -d --build
+```
+
+默认映射 `6044:6044`，数据保存在命名卷 `tinymr-data`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，首次访问完成初始化。查看状态与日志：
+
+```bash
+docker compose ps
+docker compose logs -f tinymr
+```
+
+compose 支持以下环境变量：
+
+| 变量 | 默认值 | 说明 |
+|---|---|---|
+| `TINYMR_PORT` | `6044` | 宿主机映射端口 |
+| `TZ` | `UTC` | 容器时区，例如 `Asia/Shanghai` |
+| `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
+| `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP |
+| `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限 |
+| `GOPROXY` | `https://proxy.golang.org,direct` | 构建阶段 Go 模块代理 |
+| `GOLANG_IMAGE` | `golang:1.27.4-alpine` | 构建阶段基础镜像 |
+| `ALPINE_IMAGE` | `alpine:3.23` | 运行阶段基础镜像 |
+
+网络不可达时，通过环境变量替换基础镜像与 Go 代理后重建：
+
+```bash
+GOLANG_IMAGE=<可达镜像>/golang:1.27.4-alpine \
+ALPINE_IMAGE=<可达镜像>/alpine:3.23 \
+GOPROXY=https://goproxy.cn,direct \
+docker compose up -d --build
+```
+
+环境变量需要同时用于构建与启动，避免后续 `up --build` 又回到不可达的默认代理。
+
+健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，命名卷保留；`docker compose down -v` 会连同数据库、分片与本机原始文件一起删除，执行前必须确认。
+
+默认使用命名卷，不要直接把宿主目录挂到 `/data` 而不处理权限。改用 bind mount 时，先创建目录并把属主改为 `10001:10001`，否则非 root 进程无法写入：
+
+```bash
+mkdir -p /srv/tinymr-data
+sudo chown -R 10001:10001 /srv/tinymr-data
+```
+
+然后在 compose 中把 `tinymr-data:/data` 改为 `/srv/tinymr-data:/data`。数据目录权限为 0700，数据库包含明文远端密钥，备份与访问都应按私有数据处理。
+
+仍然可以直接运行镜像：
+
 ```bash
 docker build -t tinymr .
 docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
 ```
 
-构建阶段默认使用 `proxy.golang.org`。网络不可达时通过构建参数改用可达代理：
-
-```bash
-docker build --build-arg GOPROXY=https://goproxy.cn,direct -t tinymr .
-```
-
-镜像基于 Alpine 3.23，包含 ffmpeg 8 与 ca-certificates，以非 root 用户运行。
+构建阶段与运行阶段的默认镜像与 compose 相同。升级时执行 `docker compose up -d --build`；进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
 ### 3.3 反向代理
 
