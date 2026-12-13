@@ -68,7 +68,7 @@ docker compose up -d
 
 项目代码采用 MIT 许可，见 [LICENSE](LICENSE)。
 
-默认背景图 `web/assets/bg.webp` 不适用 MIT 许可，版权归 NEXON Games Co., Ltd. 与 Shanghai Yostar Co., Ltd.（上海悠星网络科技有限公司）所有，保留所有权利，仅作默认展示用途。
+默认背景图（`web/assets/bg.webp`、`prototype/assets/bg.webp` 以及原型截图中出现的同一背景）不适用 MIT 许可，版权归 NEXON Games Co., Ltd. 与 Shanghai Yostar Co., Ltd.（上海悠星网络科技有限公司）所有，保留所有权利，仅作默认展示用途。
 
 本项目不附带音频内容。用户自行上传的音频文件，以及通过本项目进行的分发，相关版权责任由用户自行承担。
 

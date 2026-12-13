@@ -70,7 +70,7 @@ The core structure references [cheatsnake/airstation](https://github.com/cheatsn
 
 The project code is licensed under MIT. See [LICENSE](LICENSE).
 
-`web/assets/bg.webp` is copyright © NEXON Games Co., Ltd. and Shanghai Yostar Co., Ltd. (上海悠星网络科技有限公司). All rights reserved. It is not covered by MIT and is included only as the default visual.
+The default background (`web/assets/bg.webp`, `prototype/assets/bg.webp`, and the same background shown in prototype screenshots) is copyright © NEXON Games Co., Ltd. and Shanghai Yostar Co., Ltd. (上海悠星网络科技有限公司). All rights reserved. It is not covered by MIT and is included only as the default visual.
 
 This project does not include audio content. Users are solely responsible for any copyright issues arising from audio files they upload and distribute through this project.
 
