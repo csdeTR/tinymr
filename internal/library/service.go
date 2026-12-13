@@ -16,6 +16,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
+	"github.com/csdeTR/tinymr/internal/transfer"
 )
 
 var (
@@ -37,6 +38,7 @@ type Manager struct {
 	dataDir   string
 	store     *store.Store
 	catalog   *catalog.Catalog
+	transfers *transfer.Queue
 	newRemote func(settings.Storage) (remote.Client, error)
 }
 
@@ -54,6 +56,10 @@ type trackMove struct {
 
 func New(dataDir string, st *store.Store, cat *catalog.Catalog) *Manager {
 	return &Manager{dataDir: dataDir, store: st, catalog: cat, newRemote: remote.New}
+}
+
+func (m *Manager) SetTransferQueue(queue *transfer.Queue) {
+	m.transfers = queue
 }
 
 func (m *Manager) DeleteTracks(ctx context.Context, ids []string) (int, bool, error) {
@@ -88,28 +94,45 @@ func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirI
 	if len(tracks) == 0 && len(dirIDs) == 0 {
 		return 0, false, nil
 	}
-	pending, err := m.deleteRemoteOriginals(ctx, tracks)
-	if err != nil {
-		return 0, false, err
+	ids := make([]string, len(tracks))
+	for i, track := range tracks {
+		ids[i] = track.ID
 	}
+	if m.transfers != nil && len(ids) > 0 {
+		if err := m.transfers.Hold(ctx, ids); err != nil {
+			return 0, false, err
+		}
+		reloaded, err := m.loadTracks(ctx, ids)
+		if err != nil {
+			m.transfers.Release(context.WithoutCancel(ctx), ids)
+			return 0, false, err
+		}
+		tracks = reloaded
+	}
+	pending := m.collectRemoteDeletes(ctx, tracks)
 	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", time.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
 	staged, err := m.stageTrackFiles(tracks, trashRoot)
 	if err != nil {
+		if m.transfers != nil {
+			m.transfers.Release(context.WithoutCancel(ctx), ids)
+		}
 		return 0, false, err
 	}
-	playheadCleared, err := m.deleteRows(ctx, tracks, dirIDs)
+	playheadCleared, pendingIDs, err := m.deleteRows(ctx, tracks, dirIDs, pending)
 	if err != nil {
 		m.rollbackStaged(staged)
+		if m.transfers != nil {
+			m.transfers.Release(context.WithoutCancel(ctx), ids)
+		}
 		return 0, false, err
 	}
-	m.insertPendingRemoteDeletes(ctx, pending)
+	m.attemptRemoteDeletes(context.WithoutCancel(ctx), pending, pendingIDs)
 	_ = os.RemoveAll(trashRoot)
 	return len(tracks), playheadCleared, nil
 }
 
-func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Track) ([]pendingRemote, error) {
+func (m *Manager) collectRemoteDeletes(ctx context.Context, tracks []catalog.Track) []pendingRemote {
 	cfg, cfgErr := settings.Load(ctx, m.store.DB)
-	clients := make(map[string]remote.Client)
 	var pending []pendingRemote
 	addPending := func(track catalog.Track, storageID, key, message string) {
 		pending = append(pending, pendingRemote{
@@ -143,29 +166,58 @@ func (m *Manager) deleteRemoteOriginals(ctx context.Context, tracks []catalog.Tr
 			addPending(track, storageID, key+prefix, "读取存储设置失败："+cfgErr.Error())
 			continue
 		}
-		storage, found := findRemoteStorage(cfg, storageID)
+		if _, found := findRemoteStorage(cfg, storageID); !found {
+			addPending(track, storageID, key+prefix, fmt.Sprintf("原始文件存储 %s 不存在", storageID))
+			continue
+		}
+		addPending(track, storageID, key+prefix, "")
+	}
+	return pending
+}
+
+func (m *Manager) attemptRemoteDeletes(ctx context.Context, pending []pendingRemote, ids []int64) {
+	if len(pending) != len(ids) {
+		return
+	}
+	clients := make(map[string]remote.Client)
+	for i, item := range pending {
+		if item.storageID == "" || item.storageID == "local" {
+			continue
+		}
+		cfg, err := settings.Load(ctx, m.store.DB)
+		if err != nil {
+			_ = m.UpdatePendingRemoteDelete(ctx, ids[i], "读取存储设置失败："+err.Error())
+			continue
+		}
+		storage, found := findRemoteStorage(cfg, item.storageID)
 		if !found {
-			addPending(track, storageID, key+prefix, fmt.Sprintf("源文件存储 %s 不存在", storageID))
+			_ = m.UpdatePendingRemoteDelete(ctx, ids[i], fmt.Sprintf("原始文件存储 %s 不存在", item.storageID))
 			continue
 		}
 		client := clients[storage.ID]
 		if client == nil {
-			var err error
 			client, err = m.newRemote(storage)
 			if err != nil {
-				addPending(track, storageID, key+prefix, fmt.Sprintf("存储 %s 配置无效：%v", storage.ID, err))
+				_ = m.UpdatePendingRemoteDelete(ctx, ids[i], fmt.Sprintf("存储 %s 配置无效：%v", storage.ID, err))
 				continue
 			}
 			clients[storage.ID] = client
 		}
-		deleteCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
-		err := deleteRemoteOriginal(deleteCtx, client, key, prefix)
-		cancel()
-		if err != nil {
-			addPending(track, storageID, key+prefix, fmt.Sprintf("从存储 %s 删除源文件失败：%v", storageID, err))
+		key := item.key
+		prefix := ""
+		if strings.HasSuffix(key, "/") {
+			prefix = key
+			key = ""
 		}
+		deleteCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		err = deleteRemoteOriginal(deleteCtx, client, key, prefix)
+		cancel()
+		if err != nil && !errors.Is(err, remote.ErrNotFound) {
+			_ = m.UpdatePendingRemoteDelete(ctx, ids[i], fmt.Sprintf("从存储 %s 删除原始文件失败：%v", item.storageID, err))
+			continue
+		}
+		_ = m.DeletePendingRemoteDelete(ctx, ids[i])
 	}
-	return pending, nil
 }
 
 type pendingRemote struct {
@@ -249,10 +301,10 @@ func (m *Manager) rollbackStaged(staged []movedPath) {
 	}
 }
 
-func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs []int64) (bool, error) {
+func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs []int64, pending []pendingRemote) (bool, []int64, error) {
 	tx, err := m.store.DB.BeginTx(ctx, nil)
 	if err != nil {
-		return false, err
+		return false, nil, err
 	}
 	defer tx.Rollback()
 
@@ -271,45 +323,52 @@ func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs
 			media_seq = media_seq + 1, title = '', artist = '', album = '', updated_at = ?
 			WHERE id = 1 AND track_id IN (`+placeholders(len(ids))+`)`, args...)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if affected, _ := res.RowsAffected(); affected > 0 {
 			playheadCleared = true
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM history WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM queue_items WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		playlists, err := playlistIDs(ctx, tx, ids)
 		if err != nil {
-			return false, err
+			return false, nil, err
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM playlist_items WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		for _, playlistID := range playlists {
 			if err := renumberPlaylist(ctx, tx, playlistID); err != nil {
-				return false, err
+				return false, nil, err
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `DELETE FROM tracks WHERE id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
-			return false, err
+			return false, nil, err
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM original_transfers WHERE track_id IN (`+placeholders(len(ids))+`)`, stringArgs(ids)...); err != nil {
+			return false, nil, err
 		}
 	}
+	pendingIDs, err := insertPendingRemoteDeletes(ctx, tx, pending)
+	if err != nil {
+		return false, nil, err
+	}
 	if err := clearImportJobDirRefs(ctx, tx, dirIDs); err != nil {
-		return false, err
+		return false, nil, err
 	}
 	for _, dirID := range dirIDs {
 		if _, err := tx.ExecContext(ctx, `DELETE FROM dirs WHERE id = ?`, dirID); err != nil {
-			return false, err
+			return false, nil, err
 		}
 	}
 	if err := tx.Commit(); err != nil {
-		return false, err
+		return false, nil, err
 	}
-	return playheadCleared, nil
+	return playheadCleared, pendingIDs, nil
 }
 
 func clearImportJobDirRefs(ctx context.Context, tx *sql.Tx, dirIDs []int64) error {

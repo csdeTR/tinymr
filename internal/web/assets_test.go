@@ -24,3 +24,13 @@ func TestPublicHostRejectsPrivate(t *testing.T) {
 		}
 	}
 }
+
+func TestIconAssetKindAndContentType(t *testing.T) {
+	exts := assetKinds["icon"]
+	if len(exts) != 2 || exts[0] != ".png" || exts[1] != ".ico" {
+		t.Fatalf("icon asset kinds = %v", exts)
+	}
+	if got := contentTypeFor("favicon.ico"); got != "image/x-icon" {
+		t.Fatalf("ico content type = %q", got)
+	}
+}

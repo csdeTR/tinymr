@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 )
 
@@ -38,11 +39,18 @@ type Theme struct {
 	AdminBg string `json:"adminBg"`
 }
 
+type Favicon struct {
+	Icon64  string `json:"icon64,omitempty"`
+	Icon128 string `json:"icon128,omitempty"`
+	Icon300 string `json:"icon300,omitempty"`
+}
+
 type Appearance struct {
-	Mode  string `json:"mode"`
-	Font  Font   `json:"font"`
-	Dark  Theme  `json:"dark"`
-	Light Theme  `json:"light"`
+	Mode    string  `json:"mode"`
+	Font    Font    `json:"font"`
+	Favicon Favicon `json:"favicon"`
+	Dark    Theme   `json:"dark"`
+	Light   Theme   `json:"light"`
 }
 
 type Storage struct {
@@ -68,29 +76,41 @@ type LibraryColumns struct {
 	Bitrate  bool `json:"bitrate"`
 	Duration bool `json:"duration"`
 	AddedAt  bool `json:"addedAt"`
+	Storage  bool `json:"storage"`
+}
+
+type OriginalsColumns struct {
+	Version   int  `json:"version"`
+	FileName  bool `json:"fileName"`
+	Artist    bool `json:"artist"`
+	Album     bool `json:"album"`
+	Size      bool `json:"size"`
+	Directory bool `json:"directory"`
+	AddedAt   bool `json:"addedAt"`
 }
 
 type Settings struct {
-	Brand               string         `json:"brand"`
-	PageInfo            string         `json:"pageInfo"`
-	Language            string         `json:"language"`
-	Bitrate             int            `json:"bitrate"`
-	CacheSeconds        int            `json:"cacheSeconds"`
-	CacheExtended       bool           `json:"cacheExtended"`
-	CacheMode           string         `json:"cacheMode"`
-	PlayPasswordOn      bool           `json:"playPasswordOn"`
-	AutoShuffle         bool           `json:"autoShuffle"`
-	KeepOriginal        bool           `json:"keepOriginal"`
-	KeepOriginalStorage string         `json:"keepOriginalStorage"`
-	DisplayOrder        string         `json:"displayOrder"`
-	LibraryColumns      LibraryColumns `json:"libraryColumns"`
-	Motion              bool           `json:"motion"`
-	ShowAdmin           bool           `json:"showAdmin"`
-	IdleWakePx          int            `json:"idleWakePx"`
-	SidebarWidth        int            `json:"sidebarWidth"`
-	Dock                Dock           `json:"dock"`
-	Appearance          Appearance     `json:"appearance"`
-	Storages            []Storage      `json:"storages"`
+	Brand               string           `json:"brand"`
+	PageInfo            string           `json:"pageInfo"`
+	Language            string           `json:"language"`
+	Bitrate             int              `json:"bitrate"`
+	CacheSeconds        int              `json:"cacheSeconds"`
+	CacheExtended       bool             `json:"cacheExtended"`
+	CacheMode           string           `json:"cacheMode"`
+	PlayPasswordOn      bool             `json:"playPasswordOn"`
+	AutoShuffle         bool             `json:"autoShuffle"`
+	KeepOriginal        bool             `json:"keepOriginal"`
+	KeepOriginalStorage string           `json:"keepOriginalStorage"`
+	DisplayOrder        string           `json:"displayOrder"`
+	LibraryColumns      LibraryColumns   `json:"libraryColumns"`
+	OriginalsColumns    OriginalsColumns `json:"originalsColumns"`
+	Motion              bool             `json:"motion"`
+	ShowAdmin           bool             `json:"showAdmin"`
+	IdleWakePx          int              `json:"idleWakePx"`
+	SidebarWidth        int              `json:"sidebarWidth"`
+	Dock                Dock             `json:"dock"`
+	Appearance          Appearance       `json:"appearance"`
+	Storages            []Storage        `json:"storages"`
 
 	// 旧页面仍会发送资料库列设置，解码后直接丢弃，避免升级后保存设置报错。
 	LegacyLibraryDisplay json.RawMessage `json:"libraryDisplay,omitempty"`
@@ -109,7 +129,8 @@ func Default() Settings {
 		KeepOriginal:        false,
 		KeepOriginalStorage: "local",
 		DisplayOrder:        "stacked",
-		LibraryColumns:      LibraryColumns{Version: 1, Artist: true, Album: true, Bitrate: true, Duration: true, AddedAt: true},
+		LibraryColumns:      LibraryColumns{Version: 3, Artist: true, Album: true, Bitrate: true, Duration: true},
+		OriginalsColumns:    OriginalsColumns{Version: 1, FileName: true, Artist: true, Album: true, Size: true, AddedAt: true},
 		Motion:              true,
 		ShowAdmin:           true,
 		IdleWakePx:          500,
@@ -218,6 +239,18 @@ func (s *Settings) normalize() {
 	}
 	if s.LibraryColumns.Version == 0 {
 		s.LibraryColumns = Default().LibraryColumns
+	} else {
+		if s.LibraryColumns.Version == 1 {
+			s.LibraryColumns.Version = 2
+			s.LibraryColumns.Storage = false
+		}
+		if s.LibraryColumns.Version == 2 {
+			s.LibraryColumns.Version = 3
+			s.LibraryColumns.AddedAt = false
+		}
+	}
+	if s.OriginalsColumns.Version == 0 {
+		s.OriginalsColumns = Default().OriginalsColumns
 	}
 	if s.IdleWakePx == 0 {
 		s.IdleWakePx = 500
@@ -235,6 +268,8 @@ func (s *Settings) normalize() {
 			s.Storages[i].Type = "local"
 			s.Storages[i].Builtin = true
 			localFound = true
+		} else {
+			s.Storages[i].Builtin = false
 		}
 	}
 	if !localFound {
@@ -280,8 +315,11 @@ func (s Settings) Validate() error {
 	if !oneOf(s.DisplayOrder, "stacked", "artist-title", "title-artist", "title-only") {
 		return errors.New("invalid display_order")
 	}
-	if s.LibraryColumns.Version != 1 {
+	if s.LibraryColumns.Version != 3 {
 		return errors.New("invalid library_columns version")
+	}
+	if s.OriginalsColumns.Version != 1 {
+		return errors.New("invalid originals_columns version")
 	}
 	if s.IdleWakePx < 100 || s.IdleWakePx > 2000 {
 		return errors.New("idle_wake_px must be between 100 and 2000")
@@ -291,6 +329,11 @@ func (s Settings) Validate() error {
 	}
 	if !oneOf(s.Appearance.Mode, "dark", "light", "system") {
 		return errors.New("invalid appearance mode")
+	}
+	for _, icon := range []string{s.Appearance.Favicon.Icon64, s.Appearance.Favicon.Icon128, s.Appearance.Favicon.Icon300} {
+		if icon != "" && !strings.HasPrefix(icon, "/media/icon/") {
+			return errors.New("invalid favicon url")
+		}
 	}
 	for name, st := range map[string]DockState{"active": s.Dock.Active, "hidden": s.Dock.Hidden} {
 		if st.BgAlpha < 0.1 || st.BgAlpha > 0.95 || st.Alpha < 0.1 || st.Alpha > 1 {
@@ -313,13 +356,24 @@ func (s Settings) Validate() error {
 			return fmt.Errorf("duplicate storage id %q", st.ID)
 		}
 		ids[st.ID] = true
-		switch st.Type {
-		case "local", "s3", "webdav":
-		default:
-			return fmt.Errorf("invalid storage type %q", st.Type)
-		}
 		if st.ID == "local" {
+			if st.Type != "local" {
+				return errors.New("local storage type is required")
+			}
 			localFound = true
+		} else {
+			switch st.Type {
+			case "s3":
+				if strings.TrimSpace(st.Endpoint) == "" || strings.TrimSpace(st.Bucket) == "" {
+					return fmt.Errorf("storage %q requires endpoint and bucket", st.ID)
+				}
+			case "webdav":
+				if strings.TrimSpace(st.URL) == "" {
+					return fmt.Errorf("storage %q requires url", st.ID)
+				}
+			default:
+				return fmt.Errorf("invalid storage type %q", st.Type)
+			}
 		}
 	}
 	if !localFound {
@@ -332,15 +386,32 @@ func (s Settings) Validate() error {
 }
 
 func validStorageID(id string) bool {
-	if id == "" || len(id) > 32 {
+	if id == "" || len(id) > 24 || id[0] < 'a' || id[0] > 'z' {
 		return false
 	}
 	for _, r := range id {
-		if (r < 'a' || r > 'z') && r != '_' {
+		if (r < 'a' || r > 'z') && (r < '0' || r > '9') && r != '_' {
 			return false
 		}
 	}
 	return true
+}
+
+func StorageWarnings(st Storage) []string {
+	var out []string
+	switch st.Type {
+	case "webdav":
+		u, err := url.Parse(strings.TrimSpace(st.URL))
+		if err == nil && strings.EqualFold(u.Scheme, "http") && (st.Username != "" || st.Password != "") {
+			out = append(out, "WebDAV 使用 HTTP 且携带账号密码，凭据将以明文传输。")
+		}
+	case "s3":
+		endpoint := strings.ToLower(strings.TrimSpace(st.Endpoint))
+		if strings.HasPrefix(endpoint, "http://") && (st.AccessKey != "" || st.SecretKey != "") {
+			out = append(out, "S3 端点使用 HTTP 且携带访问密钥，凭据将以明文传输。")
+		}
+	}
+	return out
 }
 
 func oneOf(value string, values ...string) bool {

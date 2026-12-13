@@ -52,7 +52,7 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 			name = filepath.Base(target)
 		}
 		if err := saveUpload(header, target); err != nil {
-			writeError(w, http.StatusInternalServerError, "upload_failed", "保存上传文件失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "upload_failed", "保存上传文件失败。", err.Error())
 			return
 		}
 		uploaded = append(uploaded, name)

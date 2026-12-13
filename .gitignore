@@ -9,6 +9,7 @@
 !/internal/store/
 !/internal/timeline/
 !/internal/transcode/
+!/internal/transfer/
 !/internal/web/
 draft/
 data/

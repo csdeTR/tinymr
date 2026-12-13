@@ -60,12 +60,12 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	setup, err := s.store.IsSetup(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。", err.Error())
 		return
 	}
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 		return
 	}
 
@@ -91,7 +91,7 @@ func (s *Server) handleSetupEnv(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	setup, err := s.store.IsSetup(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。", err.Error())
 		return
 	}
 	if setup {
@@ -194,7 +194,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	setup, err := s.store.IsSetup(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。", err.Error())
 		return
 	}
 	if setup {
@@ -234,7 +234,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	}
 	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 		return
 	}
 	if err := s.store.Setup(ctx, req.Username, hash, settingsJSON, time.Now().UnixMilli()); err != nil {
@@ -242,12 +242,12 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusConflict, "already_setup", "服务已完成初始化。")
 			return
 		}
-		writeError(w, http.StatusInternalServerError, "internal", "初始化失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "初始化失败。", err.Error())
 		return
 	}
 	token, err := auth.NewToken()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "生成会话失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成会话失败。", err.Error())
 		return
 	}
 	now := time.Now()
@@ -260,7 +260,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		IP:        clientIP(r, s.cfg.TrustProxy),
 		UserAgent: r.UserAgent(),
 	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "创建会话失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建会话失败。", err.Error())
 		return
 	}
 	setAdminCookie(w, token)
@@ -329,7 +329,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	setup, err := s.store.IsSetup(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取初始化状态失败。", err.Error())
 		return
 	}
 	if !setup {
@@ -338,7 +338,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	username, hash, err := s.store.AdminCredentials(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取账号失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取账号失败。", err.Error())
 		return
 	}
 	validPassword := auth.VerifyPassword(hash, req.Password)
@@ -348,7 +348,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := auth.NewToken()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "生成会话失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成会话失败。", err.Error())
 		return
 	}
 	now := time.Now()
@@ -361,7 +361,7 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		IP:        ip,
 		UserAgent: r.UserAgent(),
 	}); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "创建会话失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建会话失败。", err.Error())
 		return
 	}
 	setAdminCookie(w, token)
@@ -414,7 +414,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	username, hash, err := s.store.AdminCredentials(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取账号失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取账号失败。", err.Error())
 		return
 	}
 	if !auth.VerifyPassword(hash, req.CurrentPassword) {
@@ -439,17 +439,17 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		newHash, err = auth.HashPassword(req.Password)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 			return
 		}
 	}
 	if err := s.store.UpdateAdmin(ctx, newUsername, newHash); err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "更新账号失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新账号失败。", err.Error())
 		return
 	}
 	if newHash != "" {
 		if err := s.store.DeleteOtherSessions(ctx, session.IDHash); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "清理旧会话失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "清理旧会话失败。", err.Error())
 			return
 		}
 	}

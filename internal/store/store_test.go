@@ -26,7 +26,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	defer st.Close()
 
-	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items", "pending_remote_deletes"} {
+	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items", "pending_remote_deletes", "original_transfers", "storage_retirements"} {
 		var name string
 		err := st.DB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
 		if err != nil {
@@ -38,11 +38,10 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 9 {
-		t.Fatalf("applied migrations = %d, want 9", migrations)
+	if migrations != 14 {
+		t.Fatalf("applied migrations = %d, want 14", migrations)
 	}
 	for _, col := range []struct{ table, name string }{
-		{"import_jobs", "remote_state"},
 		{"tracks", "remote_state"},
 		{"playlists", "show_album"},
 		{"dirs", "system"},
@@ -55,6 +54,13 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 		if found != 1 {
 			t.Fatalf("%s.%s missing after migration", col.table, col.name)
 		}
+	}
+	var removedRemote int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name LIKE 'remote_%'`).Scan(&removedRemote); err != nil {
+		t.Fatal(err)
+	}
+	if removedRemote != 0 {
+		t.Fatalf("import_jobs remote columns were not removed")
 	}
 	var dirColumn int
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pragma_table_info('import_jobs') WHERE name = 'dir_id'`).Scan(&dirColumn); err != nil {
@@ -163,6 +169,11 @@ func TestMigratePlaylistDuplicatesAndImportJobDir(t *testing.T) {
 	}
 	if _, err := db.ExecContext(ctx, `DELETE FROM dirs WHERE id = 2`); err != nil {
 		t.Fatalf("delete directory with import job: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO original_transfers
+		(track_id, kind, target_storage, target_key, state, created_at, updated_at)
+		VALUES ('t', 'move', 'local', 'originals/t/original.mp3', 'done', 0, 0)`); err != nil {
+		t.Fatalf("done transfer rejected after migration: %v", err)
 	}
 	var dirID sql.NullInt64
 	if err := db.QueryRowContext(ctx, `SELECT dir_id FROM import_jobs WHERE id = 'j'`).Scan(&dirID); err != nil {

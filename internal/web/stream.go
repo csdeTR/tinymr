@@ -37,7 +37,7 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, timeline.ErrCacheNotReady):
 			writeError(w, http.StatusConflict, "cache_not_ready", "缓存流尚未就绪。")
 		default:
-			writeError(w, http.StatusInternalServerError, "internal", "生成播放列表失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成播放列表失败。", err.Error())
 		}
 		return
 	}

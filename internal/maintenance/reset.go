@@ -16,11 +16,15 @@ import (
 	"github.com/csdeTR/tinymr/internal/store"
 )
 
-var ErrRemotePurge = errors.New("remote purge failed")
-
 type ResetOptions struct {
 	PurgeLocalOriginals  bool
 	PurgeRemoteOriginals bool
+}
+
+type ResetReport struct {
+	Warnings      []string `json:"warnings,omitempty"`
+	RemoteDeleted int      `json:"remoteDeleted"`
+	RemoteFailed  int      `json:"remoteFailed"`
 }
 
 type resetMove struct {
@@ -28,54 +32,81 @@ type resetMove struct {
 	to   string
 }
 
-func Reset(ctx context.Context, cfg config.Config, st *store.Store, opts ResetOptions) error {
+type resetRemoteSnapshot struct {
+	storage settings.Storage
+	client  remote.Client
+	objects []remote.Object
+}
+
+func Reset(ctx context.Context, cfg config.Config, st *store.Store, opts ResetOptions) (ResetReport, error) {
+	var report ResetReport
 	settingsValue, err := settings.Load(ctx, st.DB)
 	if err != nil {
-		return fmt.Errorf("load settings: %w", err)
+		return report, fmt.Errorf("load settings: %w", err)
 	}
+	var snapshots []resetRemoteSnapshot
 	if opts.PurgeRemoteOriginals {
-		if err := purgeRemoteOriginals(ctx, settingsValue); err != nil {
-			return fmt.Errorf("%w: %v", ErrRemotePurge, err)
+		snapshots, report.Warnings = snapshotRemoteOriginals(ctx, settingsValue)
+		if err := ctx.Err(); err != nil {
+			return report, err
 		}
 	}
 	trashRoot, moved, err := stageResetFiles(cfg.DataDir, opts.PurgeLocalOriginals)
 	if err != nil {
-		return err
+		return report, err
 	}
 	if err := clearDatabase(ctx, st.DB); err != nil {
 		restoreResetFiles(moved)
 		_ = os.RemoveAll(trashRoot)
-		return err
+		return report, err
 	}
 	_ = os.RemoveAll(trashRoot)
-	for _, name := range []string{"library", "incoming", "tmp", "assets", "originals"} {
-		if err := os.MkdirAll(filepath.Join(cfg.DataDir, name), 0o755); err != nil {
-			return err
+	if len(snapshots) > 0 {
+		deleteCtx := context.WithoutCancel(ctx)
+		for _, snapshot := range snapshots {
+			for _, object := range snapshot.objects {
+				opCtx, cancel := context.WithTimeout(deleteCtx, 30*time.Second)
+				err := snapshot.client.Delete(opCtx, object.Key)
+				cancel()
+				if err != nil && !errors.Is(err, remote.ErrNotFound) {
+					report.RemoteFailed++
+					report.Warnings = append(report.Warnings, fmt.Sprintf("存储 %s 删除 %s 失败：%v", snapshot.storage.ID, object.Key, err))
+					continue
+				}
+				report.RemoteDeleted++
+			}
 		}
 	}
-	return nil
+	for _, name := range []string{"library", "incoming", "tmp", "assets", "originals"} {
+		if err := os.MkdirAll(filepath.Join(cfg.DataDir, name), 0o755); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
 }
 
-func purgeRemoteOriginals(ctx context.Context, cfg settings.Settings) error {
+func snapshotRemoteOriginals(ctx context.Context, cfg settings.Settings) ([]resetRemoteSnapshot, []string) {
+	var snapshots []resetRemoteSnapshot
+	var warnings []string
 	for _, storage := range cfg.Storages {
 		if storage.Type == "local" {
 			continue
 		}
 		client, err := remote.New(storage)
 		if err != nil {
-			return err
+			warnings = append(warnings, fmt.Sprintf("存储 %s 配置无效：%v", storage.ID, err))
+			continue
 		}
-		objects, err := client.List(ctx, "originals/")
+		listCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		objects, err := client.List(listCtx, "originals/")
+		cancel()
 		if err != nil {
-			return err
+			warnings = append(warnings, fmt.Sprintf("存储 %s 列表失败：%v", storage.ID, err))
+			continue
 		}
-		for _, object := range objects {
-			if err := client.Delete(ctx, object.Key); err != nil {
-				return err
-			}
-		}
+		snapshots = append(snapshots, resetRemoteSnapshot{storage: storage, client: client, objects: objects})
 	}
-	return nil
+	return snapshots, warnings
 }
 
 func stageResetFiles(dataDir string, purgeLocal bool) (string, []resetMove, error) {
@@ -127,9 +158,12 @@ func clearDatabase(ctx context.Context, db *sql.DB) error {
 		`DELETE FROM history`,
 		`DELETE FROM import_jobs`,
 		`DELETE FROM originals_staging`,
+		`DELETE FROM original_transfers`,
+		`DELETE FROM pending_remote_deletes`,
+		`DELETE FROM storage_retirements`,
+		`DELETE FROM playhead`,
 		`DELETE FROM tracks`,
 		`DELETE FROM sessions`,
-		`DELETE FROM playhead`,
 		`DELETE FROM settings`,
 	} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {

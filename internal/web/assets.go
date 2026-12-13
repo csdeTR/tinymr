@@ -23,6 +23,7 @@ var assetKinds = map[string][]string{
 	"bg-light": {".webp", ".png", ".jpg", ".jpeg"},
 	"bg-play":  {".webp", ".png", ".jpg", ".jpeg"},
 	"bg-admin": {".webp", ".png", ".jpg", ".jpeg"},
+	"icon":     {".png", ".ico"},
 }
 
 func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
@@ -66,18 +67,18 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := filepath.Join(s.cfg.DataDir, "assets", kind)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "创建素材目录失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "创建素材目录失败。", err.Error())
 		return
 	}
 	name, err := randomAssetName(ext)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "生成素材名失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "生成素材名失败。", err.Error())
 		return
 	}
 	target := filepath.Join(dir, name)
 	tmp, err := os.CreateTemp(dir, ".asset-*")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
 		return
 	}
 	tmpName := tmp.Name()
@@ -88,15 +89,15 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
 		return
 	}
 	if err := os.Chmod(tmpName, 0o644); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
 		return
 	}
 	if err := os.Rename(tmpName, target); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -211,17 +212,17 @@ func (s *Server) handleFontURL(w http.ResponseWriter, r *http.Request) {
 	}
 	dir := filepath.Join(s.cfg.DataDir, "assets", "font")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	name, err := randomAssetName(ext)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	tmp, err := os.CreateTemp(dir, ".asset-*")
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	tmpName := tmp.Name()
@@ -238,15 +239,15 @@ func (s *Server) handleFontURL(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	if err := os.Chmod(tmpName, 0o644); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
-		writeError(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存字体失败。", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"url": "/media/font/" + name})

@@ -1,6 +1,7 @@
 package web
 
 import (
+	"encoding/json"
 	"net/http"
 
 	"github.com/csdeTR/tinymr/internal/auth"
@@ -19,18 +20,31 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		current, err := settings.Load(ctx, s.store.DB)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
+			return
+		}
+		var raw map[string]json.RawMessage
+		if !decodeJSON(w, r, &raw) {
+			return
+		}
+		if _, ok := raw["storages"]; ok {
+			writeError(w, http.StatusBadRequest, "storages_managed_separately", "存储配置请使用存储接口单独保存。")
+			return
+		}
+		body, err := json.Marshal(raw)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_settings", "设置值无效。")
 			return
 		}
 		next := current
-		if !decodeJSON(w, r, &next) {
+		if err := json.Unmarshal(body, &next); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_settings", "设置值无效。")
 			return
 		}
 		// 旧页面没有 cacheExtended，超过 600 秒的请求按扩展窗口处理，避免升级后保存失败。
 		if next.CacheSeconds > 600 && !next.CacheExtended {
 			next.CacheExtended = true
 		}
-		preserveSecrets(&next, current)
 		fallbackKeepStorage(&next)
 		hash, hashErr := s.store.Setting(ctx, store.KeyPlayPasswordHash)
 		hasPassword := hashErr == nil && hash != ""
@@ -57,7 +71,7 @@ func (s *Server) writeSettings(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 		return
 	}
 	hash, hashErr := s.store.Setting(ctx, store.KeyPlayPasswordHash)
@@ -76,26 +90,6 @@ func fallbackKeepStorage(next *settings.Settings) {
 		}
 	}
 	next.KeepOriginalStorage = "local"
-}
-
-func preserveSecrets(next *settings.Settings, current settings.Settings) {
-	byID := make(map[string]settings.Storage, len(current.Storages))
-	for _, storage := range current.Storages {
-		byID[storage.ID] = storage
-	}
-	for i := range next.Storages {
-		old, ok := byID[next.Storages[i].ID]
-		if !ok {
-			continue
-		}
-		if next.Storages[i].SecretKey == "" {
-			next.Storages[i].SecretKey = old.SecretKey
-		}
-		if next.Storages[i].Password == "" {
-			next.Storages[i].Password = old.Password
-		}
-		next.Storages[i].SecretSet = false
-	}
 }
 
 func maskSettings(cfg settings.Settings) settings.Settings {
@@ -130,21 +124,21 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 		}
 		hash, err := auth.HashPassword(body.Password)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 			return
 		}
 		if err := s.store.SetSetting(ctx, store.KeyPlayPasswordHash, hash); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "保存收听密码失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
 			return
 		}
 		cfg, err := settings.Load(ctx, s.store.DB)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 			return
 		}
 		cfg.PlayPasswordOn = true
 		if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "保存设置失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
 			return
 		}
 		s.listeners.clear()
@@ -154,12 +148,12 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 		_ = s.store.DeleteSetting(ctx, store.KeyPlayPasswordHash)
 		cfg, err := settings.Load(ctx, s.store.DB)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 			return
 		}
 		cfg.PlayPasswordOn = false
 		if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "保存设置失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
 			return
 		}
 		s.listeners.clear()

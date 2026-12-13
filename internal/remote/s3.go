@@ -1,11 +1,11 @@
 package remote
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
-	"net"
-	"net/http"
 	"net/url"
 	"strings"
 	"time"
@@ -14,14 +14,6 @@ import (
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
 )
-
-var s3Transport = &http.Transport{
-	DialContext:           (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext,
-	TLSHandshakeTimeout:   5 * time.Second,
-	ResponseHeaderTimeout: 15 * time.Second,
-	IdleConnTimeout:       30 * time.Second,
-	MaxIdleConnsPerHost:   8,
-}
 
 type s3Client struct {
 	client *minio.Client
@@ -36,11 +28,15 @@ func newS3(st settings.Storage) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	transport, err := newHTTPTransport(15 * time.Second)
+	if err != nil {
+		return nil, err
+	}
 	client, err := minio.New(endpoint, &minio.Options{
 		Creds:     credentials.NewStaticV4(st.AccessKey, st.SecretKey, ""),
 		Secure:    secure,
 		Region:    st.Region,
-		Transport: s3Transport,
+		Transport: transport,
 	})
 	if err != nil {
 		return nil, err
@@ -50,6 +46,9 @@ func newS3(st settings.Storage) (Client, error) {
 
 func normalizeEndpoint(raw string) (host string, secure bool, err error) {
 	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", false, errors.New("invalid endpoint")
+	}
 	if !strings.Contains(raw, "://") {
 		raw = "https://" + raw
 	}
@@ -57,7 +56,27 @@ func normalizeEndpoint(raw string) (host string, secure bool, err error) {
 	if err != nil || u.Host == "" {
 		return "", false, errors.New("invalid endpoint")
 	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return "", false, errors.New("endpoint must use http or https")
+	}
+	if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", false, errors.New("endpoint must not contain a path, query, or fragment")
+	}
 	return u.Host, u.Scheme == "https", nil
+}
+
+func s3Error(op string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return err
+	}
+	response := minio.ToErrorResponse(err)
+	if response.StatusCode == 404 || response.Code == "NoSuchKey" || response.Code == "NoSuchBucket" || response.Code == "NotFound" {
+		return fmt.Errorf("%w: %v", ErrNotFound, err)
+	}
+	return &OpError{Op: op, Status: response.StatusCode, Err: err}
 }
 
 func (c *s3Client) Test(ctx context.Context) error {
@@ -65,28 +84,36 @@ func (c *s3Client) Test(ctx context.Context) error {
 	defer cancel()
 	ok, err := c.client.BucketExists(ctx, c.bucket)
 	if err != nil {
-		return err
+		return s3Error("s3 bucket check", err)
 	}
 	if !ok {
 		return errors.New("bucket does not exist")
+	}
+	key := probeKey()
+	probe := []byte("tinymr")
+	if err := PutVerified(ctx, c, key, bytes.NewReader(probe), int64(len(probe)), "text/plain"); err != nil {
+		return err
+	}
+	cleanup := context.WithoutCancel(ctx)
+	if err := c.Delete(cleanup, key); err != nil {
+		return fmt.Errorf("delete test object: %w", err)
 	}
 	return nil
 }
 
 func (c *s3Client) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
 	_, err := c.client.PutObject(ctx, c.bucket, key, body, size, minio.PutObjectOptions{ContentType: contentType})
-	return err
+	return s3Error("s3 put", err)
 }
 
 func (c *s3Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, error) {
+	info, err := c.client.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
+	if err != nil {
+		return nil, 0, s3Error("s3 stat", err)
+	}
 	obj, err := c.client.GetObject(ctx, c.bucket, key, minio.GetObjectOptions{})
 	if err != nil {
-		return nil, 0, err
-	}
-	info, err := obj.Stat()
-	if err != nil {
-		obj.Close()
-		return nil, 0, err
+		return nil, 0, s3Error("s3 get", err)
 	}
 	return obj, info.Size, nil
 }
@@ -94,7 +121,7 @@ func (c *s3Client) Get(ctx context.Context, key string) (io.ReadCloser, int64, e
 func (c *s3Client) Stat(ctx context.Context, key string) (Object, error) {
 	info, err := c.client.StatObject(ctx, c.bucket, key, minio.StatObjectOptions{})
 	if err != nil {
-		return Object{}, err
+		return Object{}, s3Error("s3 stat", err)
 	}
 	return Object{Key: key, Size: info.Size, Modified: info.LastModified}, nil
 }
@@ -103,7 +130,7 @@ func (c *s3Client) List(ctx context.Context, prefix string) ([]Object, error) {
 	var out []Object
 	for info := range c.client.ListObjects(ctx, c.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if info.Err != nil {
-			return nil, info.Err
+			return nil, s3Error("s3 list", info.Err)
 		}
 		out = append(out, Object{Key: info.Key, Size: info.Size, Modified: info.LastModified})
 	}
@@ -111,5 +138,9 @@ func (c *s3Client) List(ctx context.Context, prefix string) ([]Object, error) {
 }
 
 func (c *s3Client) Delete(ctx context.Context, key string) error {
-	return c.client.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{})
+	err := c.client.RemoveObject(ctx, c.bucket, key, minio.RemoveObjectOptions{})
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	return s3Error("s3 delete", err)
 }

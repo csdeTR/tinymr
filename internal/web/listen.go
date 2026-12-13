@@ -111,7 +111,7 @@ func (s *Server) handleListenAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	required, hash, err := s.listenRequired(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取访问设置失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取访问设置失败。", err.Error())
 		return
 	}
 	if required && (hash == "" || !auth.VerifyPassword(hash, body.Password)) {
@@ -120,7 +120,7 @@ func (s *Server) handleListenAuth(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := auth.NewToken()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。", err.Error())
 		return
 	}
 	expires := time.Now().Add(sessionTTL)
@@ -167,7 +167,7 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 	}
 	status, err := s.engine.Status(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取播放状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放状态失败。", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -205,7 +205,7 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 	}
 	required, _, err := s.listenRequired(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取访问设置失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取访问设置失败。", err.Error())
 		return
 	}
 	if required {
@@ -216,14 +216,14 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 	} else if hash == "" || !s.listeners.valid(hash, now.UnixMilli()) {
 		hash, _ = s.ensureListenToken(w, r)
 		if hash == "" {
-			writeError(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。", err.Error())
 			return
 		}
 	}
 	listener := s.presence.Touch(hash, body.TabID, clientIP(r, s.cfg.TrustProxy), r.UserAgent(), body.Mode, now)
 	status, err := s.engine.Status(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取播放状态失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放状态失败。", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -301,7 +301,7 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	items, err := s.engine.History(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取播放历史失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放历史失败。", err.Error())
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"history": items})

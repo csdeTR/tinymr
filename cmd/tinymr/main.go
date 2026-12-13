@@ -141,11 +141,18 @@ func runReset(ctx context.Context, cfg config.Config, st *store.Store) error {
 		return err
 	}
 	purgeRemote := strings.EqualFold(remote, "y") || strings.EqualFold(remote, "yes")
-	if err := maintenance.Reset(ctx, cfg, st, maintenance.ResetOptions{
+	report, err := maintenance.Reset(ctx, cfg, st, maintenance.ResetOptions{
 		PurgeLocalOriginals:  true,
 		PurgeRemoteOriginals: purgeRemote,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
+	}
+	for _, warning := range report.Warnings {
+		fmt.Println("警告：" + warning)
+	}
+	if report.RemoteFailed > 0 {
+		fmt.Printf("远端源文件删除失败 %d 个，本地数据已清空。\n", report.RemoteFailed)
 	}
 	fmt.Println("已恢复初始状态，请重新启动服务完成初始化。")
 	return nil

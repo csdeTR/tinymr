@@ -18,8 +18,15 @@ func TestDefaultsValidate(t *testing.T) {
 		t.Fatalf("unexpected defaults: %+v", s)
 	}
 	c := s.LibraryColumns
-	if c.Version != 1 || !c.Artist || !c.Album || !c.Bitrate || !c.Duration || !c.AddedAt {
+	if c.Version != 3 || !c.Artist || !c.Album || !c.Bitrate || !c.Duration || c.AddedAt || c.Storage {
 		t.Fatalf("unexpected library columns defaults: %+v", c)
+	}
+	o := s.OriginalsColumns
+	if o.Version != 1 || !o.FileName || !o.Artist || !o.Album || !o.Size || o.Directory || !o.AddedAt {
+		t.Fatalf("unexpected originals columns defaults: %+v", o)
+	}
+	if s.Appearance.Favicon.Icon64 != "" || s.Appearance.Favicon.Icon128 != "" || s.Appearance.Favicon.Icon300 != "" {
+		t.Fatalf("favicon should default empty: %+v", s.Appearance.Favicon)
 	}
 }
 
@@ -37,8 +44,35 @@ func TestLoadMigratesLibraryColumns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !loaded.LibraryColumns.Artist || !loaded.LibraryColumns.Album || !loaded.LibraryColumns.Bitrate || !loaded.LibraryColumns.Duration || !loaded.LibraryColumns.AddedAt {
+	if loaded.LibraryColumns.Version != 3 || loaded.LibraryColumns.Storage || loaded.LibraryColumns.AddedAt {
+		t.Fatalf("legacy settings not upgraded: %+v", loaded.LibraryColumns)
+	}
+	if !loaded.LibraryColumns.Artist || !loaded.LibraryColumns.Album || !loaded.LibraryColumns.Bitrate || !loaded.LibraryColumns.Duration {
 		t.Fatalf("legacy settings lost library columns: %+v", loaded.LibraryColumns)
+	}
+	if loaded.OriginalsColumns.Version != 1 || loaded.OriginalsColumns.Directory {
+		t.Fatalf("originals columns not normalized: %+v", loaded.OriginalsColumns)
+	}
+}
+
+func TestLoadMigratesVersionTwoLibraryColumns(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	raw := `{"libraryColumns":{"version":2,"artist":true,"album":false,"bitrate":true,"duration":false,"addedAt":true,"storage":true}}`
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, settings.Key, raw); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := loaded.LibraryColumns
+	if c.Version != 3 || !c.Artist || c.Album || !c.Bitrate || c.Duration || c.AddedAt || !c.Storage {
+		t.Fatalf("version two columns not upgraded: %+v", c)
 	}
 }
 
@@ -120,6 +154,8 @@ func TestValidationRanges(t *testing.T) {
 		func(s *settings.Settings) { s.IdleWakePx = 10 },
 		func(s *settings.Settings) { s.DisplayOrder = "sideways" },
 		func(s *settings.Settings) { s.Storages[0].ID = "Bad-ID" },
+		func(s *settings.Settings) { s.Appearance.Favicon.Icon64 = "https://example.com/favicon.png" },
+		func(s *settings.Settings) { s.OriginalsColumns.Version = 0 },
 	}
 	for i, mutate := range cases {
 		s := settings.Default()
@@ -127,6 +163,40 @@ func TestValidationRanges(t *testing.T) {
 		if err := s.Validate(); err == nil {
 			t.Fatalf("case %d accepted invalid settings", i)
 		}
+	}
+}
+
+func TestStorageIDAllowsDigitsAfterFirstLetter(t *testing.T) {
+	s := settings.Default()
+	s.Storages = append(s.Storages, settings.Storage{ID: "nas_2", Type: "s3", Endpoint: "https://s3.example.com", Bucket: "bucket"})
+	if err := s.Validate(); err != nil {
+		t.Fatalf("valid storage id rejected: %v", err)
+	}
+	s.Storages[1].ID = "2nas"
+	if err := s.Validate(); err == nil {
+		t.Fatal("storage id starting with a digit accepted")
+	}
+}
+
+func TestStorageWarningsForHTTPCredentials(t *testing.T) {
+	webdav := settings.Storage{Type: "webdav", URL: "http://nas.local/dav", Username: "u", Password: "p"}
+	if len(settings.StorageWarnings(webdav)) == 0 {
+		t.Fatal("expected webdav http warning")
+	}
+	s3 := settings.Storage{Type: "s3", Endpoint: "http://s3.local", AccessKey: "a", SecretKey: "s"}
+	if len(settings.StorageWarnings(s3)) == 0 {
+		t.Fatal("expected s3 http warning")
+	}
+	if len(settings.StorageWarnings(settings.Storage{Type: "webdav", URL: "https://nas.local/dav", Username: "u"})) != 0 {
+		t.Fatal("unexpected warning for https")
+	}
+}
+
+func TestStorageValidationRejectsLocalTypeOnRemoteID(t *testing.T) {
+	s := settings.Default()
+	s.Storages = append(s.Storages, settings.Storage{ID: "remote", Type: "local"})
+	if err := s.Validate(); err == nil {
+		t.Fatal("accepted local type for remote id")
 	}
 }
 

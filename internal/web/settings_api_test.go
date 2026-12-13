@@ -36,6 +36,7 @@ func TestSettingsAcceptsLegacyLibraryDisplay(t *testing.T) {
 	if err := json.Unmarshal(raw, &body); err != nil {
 		t.Fatal(err)
 	}
+	delete(body, "storages")
 	body["libraryDisplay"] = map[string]any{"artist": true, "duration": true, "version": 1}
 	raw, err = json.Marshal(body)
 	if err != nil {
@@ -62,16 +63,23 @@ func TestSettingsMaskAndPlayPassword(t *testing.T) {
 	srv := newTestServer(t)
 	admin := setupAdmin(t, srv)
 
-	cfg := settings.Default()
-	cfg.Storages = append(cfg.Storages, settings.Storage{
-		ID: "remote", Type: "s3", SecretKey: "top-secret", Endpoint: "https://example.com",
-	})
-	rec := postJSON(t, srv, "/api/admin/settings", cfg, admin)
+	rec := postJSON(t, srv, "/api/admin/storages", settings.Storage{
+		ID: "remote", Name: "Remote", Type: "s3", AccessKey: "key", SecretKey: "top-secret",
+		Endpoint: "https://example.com", Bucket: "bucket",
+	}, admin)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("storage POST status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = postJSON(t, srv, "/api/admin/settings", settings.Default(), admin)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("settings POST status = %d", rec.Code)
 	}
 
-	raw, _ := json.Marshal(cfg)
+	raw, _ := json.Marshal(settings.Default())
+	var patchBody map[string]any
+	_ = json.Unmarshal(raw, &patchBody)
+	delete(patchBody, "storages")
+	raw, _ = json.Marshal(patchBody)
 	req := jsonRequest("PATCH", "/api/admin/settings", raw, admin)
 	res := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(res, req)
@@ -162,15 +170,18 @@ func TestSettingsPartialPatchKeepsFields(t *testing.T) {
 	if payload.Settings.Brand != "Renamed" || payload.Settings.CacheSeconds != 180 || payload.Settings.Dock.Active.BgAlpha != 0.72 {
 		t.Fatalf("partial patch lost defaults: %+v", payload.Settings)
 	}
-	if !payload.Settings.LibraryColumns.Artist || !payload.Settings.LibraryColumns.AddedAt {
+	if !payload.Settings.LibraryColumns.Artist || payload.Settings.LibraryColumns.AddedAt || payload.Settings.LibraryColumns.Version != 3 {
 		t.Fatalf("partial patch lost library columns: %+v", payload.Settings.LibraryColumns)
+	}
+	if !payload.Settings.OriginalsColumns.FileName || payload.Settings.OriginalsColumns.Directory {
+		t.Fatalf("partial patch lost originals columns: %+v", payload.Settings.OriginalsColumns)
 	}
 }
 
 func TestSettingsLibraryColumns(t *testing.T) {
 	srv := newTestServer(t)
 	admin := setupAdmin(t, srv)
-	req := jsonRequest("PATCH", "/api/admin/settings", []byte(`{"libraryColumns":{"version":1,"artist":true,"album":false,"bitrate":true,"duration":true,"addedAt":false}}`), admin)
+	req := jsonRequest("PATCH", "/api/admin/settings", []byte(`{"libraryColumns":{"version":3,"artist":true,"album":false,"bitrate":true,"duration":true,"addedAt":false,"storage":true}}`), admin)
 	res := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(res, req)
 	if res.Code != http.StatusOK {
@@ -183,8 +194,42 @@ func TestSettingsLibraryColumns(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := payload.Settings.LibraryColumns
-	if c.Version != 1 || !c.Artist || c.Album || !c.Bitrate || !c.Duration || c.AddedAt {
+	if c.Version != 3 || !c.Artist || c.Album || !c.Bitrate || !c.Duration || c.AddedAt || !c.Storage {
 		t.Fatalf("library columns not saved: %+v", c)
+	}
+}
+
+func TestSettingsOriginalsColumnsAndFavicon(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	body := `{"originalsColumns":{"version":1,"fileName":true,"artist":false,"album":false,"size":true,"directory":true,"addedAt":false},` +
+		`"appearance":{"favicon":{"icon64":"/media/icon/a.png","icon128":"/media/icon/b.ico"}}}`
+	req := jsonRequest("PATCH", "/api/admin/settings", []byte(body), admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("patch status = %d body=%s", res.Code, res.Body.String())
+	}
+	var payload struct {
+		Settings settings.Settings `json:"settings"`
+	}
+	if err := json.Unmarshal(res.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	cols := payload.Settings.OriginalsColumns
+	if cols.Version != 1 || !cols.FileName || cols.Artist || cols.Album || !cols.Size || !cols.Directory || cols.AddedAt {
+		t.Fatalf("originals columns not saved: %+v", cols)
+	}
+	icon := payload.Settings.Appearance.Favicon
+	if icon.Icon64 != "/media/icon/a.png" || icon.Icon128 != "/media/icon/b.ico" || icon.Icon300 != "" {
+		t.Fatalf("favicon not saved: %+v", icon)
+	}
+
+	bad := jsonRequest("PATCH", "/api/admin/settings", []byte(`{"appearance":{"favicon":{"icon64":"https://example.com/a.png"}}}`), admin)
+	res = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, bad)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid favicon status = %d body=%s", res.Code, res.Body.String())
 	}
 }
 

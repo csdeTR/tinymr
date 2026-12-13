@@ -352,6 +352,43 @@ func TestDeleteMissingRemoteStorageRecordsPending(t *testing.T) {
 	}
 }
 
+func TestDeleteDatabaseFailureLeavesRemoteUntouched(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "remote-fail")
+	track.OriginalKept = true
+	track.OriginalStorage = "remote_a"
+	track.OriginalKey = "originals/remote-fail/source.flac"
+	track.RemoteSynced = true
+	if err := cat.UpdateOriginal(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	setRemoteSettings(t, manager, "remote_a")
+	fake := &fakeRemote{}
+	manager.newRemote = func(settings.Storage) (remote.Client, error) { return fake, nil }
+	if _, err := manager.store.DB.ExecContext(ctx, `CREATE TRIGGER fail_track_delete BEFORE DELETE ON tracks
+		BEGIN SELECT RAISE(ABORT, 'forced failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.DeleteTracks(ctx, []string{track.ID}); err == nil {
+		t.Fatal("expected delete failure")
+	}
+	if len(fake.deleted) != 0 {
+		t.Fatalf("remote delete happened before commit: %+v", fake.deleted)
+	}
+	if _, err := cat.Track(ctx, track.ID); err != nil {
+		t.Fatalf("track missing after rollback: %v", err)
+	}
+	libraryPath := filepath.Join(dataDir, "library", filepath.FromSlash(track.LibraryPath), "index.m3u8")
+	if _, err := os.Stat(libraryPath); err != nil {
+		t.Fatalf("library file missing after rollback: %v", err)
+	}
+}
+
 func TestDeleteSystemDirRejected(t *testing.T) {
 	ctx := context.Background()
 	manager, cat, _ := setupLibrary(t)

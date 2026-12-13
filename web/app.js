@@ -40,10 +40,10 @@
   var LOCAL_CACHE_KEY = 'tmr.localCache';
   var LOCAL_CACHE_VERSION = 2;
   var LIB_WIDTH_KEY = 'tmr.library.widths';
-  var libColWidths = { bitrate: 96, duration: 88, addedAt: 110 };
+  var libColWidths = { bitrate: 96, duration: 88, storage: 120, addedAt: 110 };
   try {
     var savedWidths = JSON.parse(localStorage.getItem(LIB_WIDTH_KEY) || '{}');
-    ['bitrate', 'duration', 'addedAt'].forEach(function (key) {
+    ['bitrate', 'duration', 'storage', 'addedAt'].forEach(function (key) {
       var value = Number(savedWidths[key]);
       if (value >= 60 && value <= 320) libColWidths[key] = value;
     });
@@ -118,14 +118,27 @@
     var s = pub;
     s.aboutMarkdown = pub.pageInfo || '';
     if (typeof s.cacheExtended !== 'boolean') s.cacheExtended = false;
-    if (!s.libraryColumns || s.libraryColumns.version !== 1) {
-      s.libraryColumns = { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true };
+    if (!s.libraryColumns || (s.libraryColumns.version !== 1 && s.libraryColumns.version !== 2 && s.libraryColumns.version !== 3)) {
+      s.libraryColumns = { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false };
+    } else {
+      if (s.libraryColumns.version === 1) {
+        s.libraryColumns.version = 2;
+        s.libraryColumns.storage = false;
+      }
+      if (s.libraryColumns.version === 2) {
+        s.libraryColumns.version = 3;
+        s.libraryColumns.addedAt = false;
+      }
+    }
+    if (!s.originalsColumns || s.originalsColumns.version !== 1) {
+      s.originalsColumns = { version: 1, fileName: true, artist: true, album: true, size: true, directory: false, addedAt: true };
     }
     if (!s.storages || !s.storages.length) {
-      s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }];
+      s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '', secretSet: false }];
     }
     if (!s.dock) s.dock = { alwaysActive: false, active: { bgAlpha: 0.72, alpha: 1, scale: 1 }, hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 } };
     if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
+    if (!s.appearance.favicon) s.appearance.favicon = { icon64: '', icon128: '', icon300: '' };
     state.settings = s;
   }
 
@@ -993,6 +1006,26 @@
     }
   }
 
+  var hlsLoad = null;
+
+  function ensureHls() {
+    if (window.Hls) return Promise.resolve();
+    if (hlsLoad) return hlsLoad;
+    var src = (document.body && document.body.getAttribute('data-hls-src')) || '/vendor/hls.min.js';
+    hlsLoad = new Promise(function (resolve, reject) {
+      var script = document.createElement('script');
+      script.src = src;
+      script.async = true;
+      script.onload = function () { resolve(); };
+      script.onerror = function () {
+        hlsLoad = null;
+        reject(new Error('hls load failed'));
+      };
+      document.head.appendChild(script);
+    });
+    return hlsLoad;
+  }
+
   function attachHls(mode, url, segmentCount) {
     if (!window.Hls || !Hls.isSupported()) {
       audioEl.src = url;
@@ -1083,6 +1116,7 @@
         throw new Error(head.status === 404 ? tr('play.m051') : head.status === 409 ? tr('play.m044') : tr('play.m052'));
       }
       var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
+      try { await ensureHls(); } catch (e) { console.warn('[tmr] hls load failed', e && e.message); }
       destroyPlayer();
       ensureAudio();
       player.loading = true;
@@ -1205,6 +1239,7 @@
       var head = await fetch('/api/stream/cache.m3u8', { method: 'HEAD', credentials: 'same-origin', cache: 'no-store' });
       if (!head.ok) throw new Error('stream ' + head.status);
       var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
+      try { await ensureHls(); } catch (e) { console.warn('[tmr] hls load failed', e && e.message); }
       destroyHlsOnly();
       ensureAudio();
       player.loading = false;
@@ -1389,6 +1424,7 @@
     external: '<path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M20 14v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h5"/>',
     edit: '<path d="M4 20h4l10-10-4-4L4 16z"/><path d="m14 6 4 4"/>',
     move: '<path d="M5 9V5h4"/><path d="m5 5 5 5"/><path d="M19 15v4h-4"/><path d="m19 19-5-5"/>',
+    migrate: '<path d="M5 4v16M19 4v16"/><path d="M8 8h7"/><path d="m12 5 3 3-3 3"/><path d="M16 16H9"/><path d="m12 13-3 3 3 3"/>',
     copy: '<rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/>',
     menu: '<path d="M4 7h16M4 12h16M4 17h16"/>',
     more: '<circle cx="5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.4" fill="currentColor" stroke="none"/>',
@@ -1451,7 +1487,7 @@
         keepOriginal: false,
         keepOriginalStorage: 'local',
         displayOrder: 'stacked',
-        libraryColumns: { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true },
+        libraryColumns: { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false },
         language: DEFAULT_LANG,
         motion: true,
         showAdmin: true,
@@ -1538,7 +1574,8 @@
       secretKey: '',
       url: '',
       username: '',
-      password: ''
+      password: '',
+      secretSet: false
     };
   }
 
@@ -1672,6 +1709,9 @@
       playUnlocked: false,
       playCount: 0,
       listenersCount: 0,
+      transfers: [],
+      transfersSummary: { pending: 0, running: 0, failed: 0, done: 0 },
+      transfersPaused: false,
       cacheInfo: null,
       settings: {
         bitrate: 128,
@@ -1683,7 +1723,7 @@
         keepOriginal: false,
         keepOriginalStorage: 'local',
         displayOrder: 'stacked',
-        libraryColumns: { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true },
+        libraryColumns: { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false },
         language: DEFAULT_LANG,
         motion: true,
         showAdmin: true,
@@ -1862,6 +1902,9 @@
     originalPrep: null,
     originalTrack: null,
     retransMeta: null,
+    retransQueue: null,
+    transcodePending: {},
+    transcodePolling: false,
     pickerTracks: null,
     picker: null,
     trackPickerSkip: true,
@@ -1885,6 +1928,15 @@
     envChecking: false,
     storageEditId: null,
     storageDraft: null,
+    storageTab: 'files',
+    storageTabAnim: false,
+    transferSelected: {},
+    cleanupSelected: {},
+    origSelected: {},
+    origStorage: '',
+    origSearch: '',
+    origSort: 'added-desc',
+    origMoveIds: null,
     storageSetup: false,
     setupStorageIndex: null,
     setupAccount: null,
@@ -1902,8 +1954,8 @@
     importTab: 'incoming',
     settingsTabAnim: false,
     importTabAnim: false,
-    batchMode: { lib: false, pl: false, jobs: false, incoming: false },
-    selAnchor: { lib: null, pl: null, jobs: null, incoming: null },
+    batchMode: { lib: false, pl: false, jobs: false, incoming: false, orig: false, transfer: false, cleanup: false },
+    selAnchor: { lib: null, pl: null, jobs: null, incoming: null, orig: null, transfer: null, cleanup: null },
     sidePanels: { pl: false },
     tickTimer: null,
     queueCacheOriginal: 0,
@@ -1930,8 +1982,11 @@
 
   function selectionMap(key) {
     if (key === 'lib') return ui.selected;
+    if (key === 'orig') return ui.origSelected;
     if (key === 'pl') return ui.plSelected;
     if (key === 'jobs') return ui.importSelected;
+    if (key === 'transfer') return ui.transferSelected;
+    if (key === 'cleanup') return ui.cleanupSelected;
     return ui.incomingSelected;
   }
   function selIds(key) {
@@ -1960,6 +2015,10 @@
         '<button class="btn btn-sm" data-action="batch-copy"' + dis + '>' + icon('copy') + tr('library.m152') + '</button>' +
         '<button class="btn btn-sm" data-action="batch-retranscode"' + dis + '>' + icon('refresh') + tr('library.m153') + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="batch-delete"' + dis + '>' + icon('trash') + tr('library.m085') + '</button>';
+    } else if (key === 'orig') {
+      countText = tr('storage.m079', { n: count });
+      actions = '<button class="btn btn-sm btn-primary" data-action="orig-batch-move"' + dis + '>' + icon('migrate') + tr('storage.m075') + '</button>' +
+        '<button class="btn btn-sm btn-danger" data-action="orig-batch-remove"' + dis + '>' + icon('trash') + tr('storage.m076') + '</button>';
     } else if (key === 'pl') {
       countText = tr('playlists.m062') + ' ' + count + ' ' + tr('playlists.m063');
       actions = '<button class="btn btn-sm" data-action="pl-batch-move"' + dis + '>' + icon('move') + tr('playlists.m064') + '</button>' +
@@ -1970,6 +2029,13 @@
       actions = '<button class="btn btn-sm" data-action="import-pause"' + dis + '>' + icon('pause') + tr('import.m058') + '</button>' +
         '<button class="btn btn-sm" data-action="import-resume"' + dis + '>' + icon('play') + tr('import.m059') + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="import-delete"' + dis + '>' + icon('trash') + tr('import.m060') + '</button>';
+    } else if (key === 'transfer') {
+      countText = tr('storage.m109', { n: count });
+      actions = '<button class="btn btn-sm btn-danger" data-action="transfer-remove-selected"' + dis + '>' + icon('trash') + tr('storage.m046') + '</button>';
+    } else if (key === 'cleanup') {
+      countText = tr('storage.m110', { n: count });
+      actions = '<button class="btn btn-sm btn-primary" data-action="cleanup-retry-selected"' + dis + '>' + icon('refresh') + tr('storage.m089') + '</button>' +
+        '<button class="btn btn-sm btn-danger" data-action="cleanup-remove-selected"' + dis + '>' + icon('trash') + tr('storage.m091') + '</button>';
     } else {
       countText = tr('select.m006') + ' ' + count + ' ' + tr('import.m087');
       actions = '<button class="btn btn-sm btn-danger" data-action="incoming-delete"' + dis + '>' + icon('trash') + tr('import.m090') + '</button>';
@@ -2005,7 +2071,7 @@
       var id = row.getAttribute('data-sel-id');
       var on = !!map[id];
       row.classList.toggle('selected', on);
-      if (key === 'pl' || key === 'lib') row.classList.toggle('pl-selected', on);
+      if (key === 'pl' || key === 'lib' || key === 'orig') row.classList.toggle('pl-selected', on);
       row.setAttribute('aria-selected', on ? 'true' : 'false');
       var cb = row.querySelector('[data-sel-check]');
       if (cb) cb.checked = on;
@@ -2290,6 +2356,28 @@
     el.textContent = v[0];
   }
 
+  function applyFavicon() {
+    var f = (state.settings.appearance && state.settings.appearance.favicon) || {};
+    $$('link[data-tmr-icon]').forEach(function (el) { el.remove(); });
+    var def = $('#default-favicon');
+    var any = false;
+    [['64x64', f.icon64], ['128x128', f.icon128], ['300x300', f.icon300]].forEach(function (slot) {
+      if (!slot[1]) return;
+      any = true;
+      var link = document.createElement('link');
+      link.rel = 'icon';
+      link.sizes = slot[0];
+      link.type = /\.ico($|\?)/i.test(slot[1]) ? 'image/x-icon' : 'image/png';
+      link.href = slot[1];
+      link.setAttribute('data-tmr-icon', '1');
+      document.head.appendChild(link);
+    });
+    if (def) {
+      if (any) def.removeAttribute('rel');
+      else def.setAttribute('rel', 'icon');
+    }
+  }
+
   function applyAppearance() {
     var scheme = currentScheme();
     document.documentElement.dataset.theme = scheme;
@@ -2304,6 +2392,7 @@
     document.documentElement.style.setProperty('--admin-bg', a.adminBg ? cssUrl(a.adminBg) : 'none');
     applyDockVars();
     applyFont();
+    applyFavicon();
     document.title = state.brand || DEFAULT_BRAND;
   }
 
@@ -2491,13 +2580,52 @@
   /* ---------- 路由 ---------- */
 
   function routeName() {
-    var h = (location.hash || '#/play').replace(/^#\/?/, '') || 'play';
-    if (h === 'admin' || h === 'admin/') h = 'admin/queue';
-    return h;
+    var p = location.pathname || '/';
+    if (p === '/' || p === '' || p === '/play' || p === '/play/') return 'play';
+    if (p === '/admin' || p === '/admin/') return 'admin/queue';
+    if (p.indexOf('/admin/') === 0) {
+      var sub = p.slice('/admin/'.length).replace(/\/+$/, '');
+      return 'admin/' + (sub || 'queue');
+    }
+    return 'play';
   }
-  function navigate(hash) {
-    if (location.hash === hash) renderNav();
-    else location.hash = hash;
+  function routePath(target) {
+    var value = String(target || '').trim();
+    if (!value) return '/';
+    if (value.charAt(0) === '#') {
+      value = value.replace(/^#\/?/, '');
+      return routePath(value || 'play');
+    }
+    if (value.charAt(0) === '/') {
+      if (value === '/play' || value === '/play/') return '/';
+      if (value === '/') return '/';
+      if (value === '/admin' || value === '/admin/') return '/admin/queue';
+      if (value.indexOf('/admin/') === 0) return value;
+      return '/';
+    }
+    if (value === 'play') return '/';
+    if (value === 'admin' || value === 'admin/') return '/admin/queue';
+    if (value.indexOf('admin/') === 0) return '/' + value;
+    return '/' + value;
+  }
+  function navigate(target) {
+    var next = routePath(target);
+    if (location.pathname === next && !location.search) { renderNav(); return; }
+    try {
+      history.pushState(null, '', next);
+    } catch (e) {
+      location.href = next;
+      return;
+    }
+    closeModal();
+    wakePlay();
+    renderNav();
+  }
+  function migrateLegacyRoute() {
+    if (!location.hash || location.hash.indexOf('#/') !== 0) return;
+    var legacy = location.hash.replace(/^#\/?/, '');
+    var next = routePath(legacy || 'play');
+    try { history.replaceState(null, '', next); } catch (e) { /* 忽略 */ }
   }
   async function prepareRoute(r) {
     if (!state.booted || !state.admin.setup) return;
@@ -2520,6 +2648,11 @@
     }
     if (r === 'admin/import') {
       await Promise.all([refreshDirs(), refreshJobs(), refreshIncomingFiles()]);
+      return;
+    }
+    if (r === 'admin/storage') {
+      await Promise.all([refreshSettingsOnly(), refreshTransfers(), refreshCleanup().catch(function () {})]);
+      await refreshTracks();
       return;
     }
     if (r === 'admin/settings') {
@@ -2545,10 +2678,10 @@
     } catch (e) {
       if (e.status === 401) {
         state.loggedIn = false;
-        navigate('#/admin/login');
+        navigate('/admin/login');
         return;
       }
-      toast(e.message);
+      notifyError(e);
     }
     if (seq !== ui.routeSeq) return;
     if (state.settings.motion !== false && typeof document.startViewTransition === 'function') {
@@ -2563,7 +2696,7 @@
     if (!state.booted) return;
     var r = routeName();
     if (!state.admin.setup) {
-      if (r !== 'admin/setup') { navigate('#/admin/setup'); return; }
+      if (r !== 'admin/setup') { navigate('/admin/setup'); return; }
       renderSetup();
       return;
     }
@@ -2571,8 +2704,8 @@
     if (r === 'admin/setup') { renderSetup(); return; }
     if (r === 'admin/login') { renderLogin(); return; }
     if (r.indexOf('admin') === 0) {
-      if (!state.admin.setup) { navigate('#/admin/setup'); return; }
-      if (!state.loggedIn) { navigate('#/admin/login'); return; }
+      if (!state.admin.setup) { navigate('/admin/setup'); return; }
+      if (!state.loggedIn) { navigate('/admin/login'); return; }
       renderAdmin(r.replace(/^admin\/?/, '') || 'queue');
       return;
     }
@@ -2639,10 +2772,10 @@
     playTabEnter();
     var playing = !!player.playing;
     var dock = state.settings.dock;
-    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="/admin#/admin/queue" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
+    var adminDock = state.settings.showAdmin ? '<a class="dock-btn" href="/admin/queue" aria-label="' + tr('play.m014') + '" title="' + tr('play.m015') + '">' + icon('user') + '</a>' : '';
     $('#app').innerHTML =
       '<div class="play' + (ui.idleHidden ? ' idle' : '') + '" data-play>' +
-      '<a class="brand-mini" href="#/play">' + esc(state.brand) + '</a>' +
+      '<a class="brand-mini" href="/">' + esc(state.brand) + '</a>' +
       '<header class="play-top">' + renderTopText() + '</header>' +
       '<div class="play-state" data-play-state role="status" aria-live="polite" hidden></div>' +
       '<button class="online-globe" data-action="globe-info" aria-label="' + tr('play.m004') + '">' + icon('globe') + '<b>' + (state.listenersCount || 0) + '</b></button>' +
@@ -2800,7 +2933,7 @@
       await startAudio();
     } catch (e) {
       var err = $('#pp-err');
-      if (err) err.textContent = e.message || tr('play.m055');
+      if (err) err.textContent = errorText(e) || tr('play.m055');
     }
   }
 
@@ -2810,7 +2943,7 @@
       var data = await api('/api/history');
       items = data.history || [];
     } catch (e) {
-      toast(e.message);
+      notifyError(e);
       return;
     }
     var rows = items.slice(0, 20).map(function (h, i) {
@@ -3179,9 +3312,9 @@
       await refreshAdmin();
       applyAppearance();
       toast(tr('auth.m046'));
-      navigate('#/admin/queue');
+      navigate('/admin/queue');
     } catch (e) {
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -3191,7 +3324,7 @@
       '<div class="field"><label for="lp">' + tr('auth.m051') + '</label><input class="input" id="lp" type="password" autocomplete="current-password"></div>' +
       '<p class="hint" id="le" style="color:var(--danger);min-height:16px"></p>',
       '<button class="btn btn-primary" data-action="login-submit">' + tr('auth.m052') + '</button>' +
-      '<div class="auth-foot"><a href="#/play">' + tr('auth.m054') + '</a></div>');
+      '<div class="auth-foot"><a href="/">' + tr('auth.m054') + '</a></div>');
   }
 
   async function loginSubmit() {
@@ -3202,17 +3335,17 @@
       state.loggedIn = true;
       state.admin.username = u;
       await refreshAdmin();
-      navigate('#/admin/queue');
+      navigate('/admin/queue');
     } catch (e) {
       var err = $('#le');
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
   /* ---------- 管理端骨架 ---------- */
 
   function navItem(id, label, iconName, active) {
-    return '<a class="nav-item' + (active ? ' active' : '') + '" href="#/admin/' + id + '">' + icon(iconName) + '<span>' + label + '</span></a>';
+    return '<a class="nav-item' + (active ? ' active' : '') + '" href="/admin/' + id + '">' + icon(iconName) + '<span>' + label + '</span></a>';
   }
 
   function adminShell(sub, content) {
@@ -3220,11 +3353,12 @@
     $('#app').innerHTML =
       '<div class="admin" style="--sidebar-w:' + width + 'px">' +
       '<aside class="side" id="side">' +
-      '<a class="side-brand" href="/#/play"><b>' + esc(state.brand) + '</b><em>' + tr('admin.m001') + '</em></a>' +
+      '<a class="side-brand" href="/"><b>' + esc(state.brand) + '</b><em>' + tr('admin.m001') + '</em></a>' +
       navItem('queue', tr('admin.m002'), 'layers', sub === 'queue') +
       navItem('playlists', tr('admin.m003'), 'list', sub === 'playlists') +
       navItem('library', tr('admin.m004'), 'folder', sub === 'library') +
       navItem('import', tr('admin.m005'), 'upload', sub === 'import') +
+      navItem('storage', tr('admin.m013'), 'server', sub === 'storage') +
       navItem('settings', tr('admin.m006'), 'settings', sub === 'settings') +
       '<div class="side-resizer" data-resizer></div>' +
       '</aside>' +
@@ -3234,7 +3368,7 @@
       '<span class="brand-label">' + esc(state.brand) + '</span>' +
       '<div class="topbar-right">' +
       '<span class="online">' + (state.listenersCount || 0) + ' ' + tr('admin.m010') + '</span>' +
-      '<a class="btn btn-ghost btn-sm" href="/#/play">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
+      '<a class="btn btn-ghost btn-sm" href="/">' + icon('external') + '<span class="lbl">' + tr('admin.m011') + '</span></a>' +
       '<button class="btn btn-ghost btn-sm" data-action="logout">' + icon('logout') + '<span class="lbl">' + tr('admin.m012') + '</span></button>' +
       '</div></header>' +
       '<main class="main"><div class="main-inner">' + content + '</div></main>' +
@@ -3280,6 +3414,7 @@
     if (sub === 'playlists') return renderPlaylists();
     if (sub === 'library') return renderLibrary();
     if (sub === 'import') return renderImport();
+    if (sub === 'storage') return renderStoragePage();
     if (sub === 'settings') return renderSettings();
     return renderQueue();
   }
@@ -3388,7 +3523,7 @@
     openModal(
       modalHead(tr('queue.m035'), tr('queue.m036')) +
       '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('queue.m037') + '</div>') + '</div></div>' +
-      '<div class="modal-foot"><a class="btn" href="#/admin/library" data-action="modal-close">' + tr('queue.m038') + '</a><button class="btn" data-action="modal-close">' + tr('queue.m039') + '</button></div>'
+      '<div class="modal-foot"><a class="btn" href="/admin/library" data-action="modal-close">' + tr('queue.m038') + '</a><button class="btn" data-action="modal-close">' + tr('queue.m039') + '</button></div>'
     );
   }
 
@@ -3465,7 +3600,7 @@
         '<button class="btn btn-sm" data-action="pl-to-queue">' + icon('layers') + tr('playlists.m011') + '</button>' +
         '<button class="btn btn-sm" data-action="pl-add-items">' + icon('plus') + tr('playlists.m012') + '</button>' +
         '</div></div>' +
-        '<div class="pl-items">' + (items || '<div class="empty"><strong>' + tr('playlists.m015') + '</strong>' + tr('playlists.m016') + '</div>') + '</div>'
+        '<div class="pl-items' + (transcodeBusy() ? ' list-locked' : '') + '">' + (items || '<div class="empty"><strong>' + tr('playlists.m015') + '</strong>' + tr('playlists.m016') + '</div>') + '</div>'
         : '<div class="empty"><strong>' + tr('playlists.m017') + '</strong>' + tr('playlists.m018') + '</div>') +
       '</section></div>' +
       batchbarSlot('pl');
@@ -3529,7 +3664,7 @@
       await refreshPlaylists();
       closeModal();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function openPlItemMore(id) {
@@ -3552,7 +3687,7 @@
       await refreshPlaylists();
       closeModal();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function deletePlItem(id) {
@@ -3566,7 +3701,7 @@
           if (!playlistById(ui.playlistId)) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
           render();
         });
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -3731,8 +3866,8 @@
 
   function libraryColumns() {
     var c = state.settings.libraryColumns;
-    if (!c || c.version !== 1) {
-      c = { version: 1, artist: true, album: true, bitrate: true, duration: true, addedAt: true };
+    if (!c || c.version !== 3) {
+      c = { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false };
     }
     return c;
   }
@@ -3755,6 +3890,10 @@
       if (key === 'bitrate' || key === 'bitrate-asc') {
         var r = b.bitrate - a.bitrate;
         return key === 'bitrate-asc' ? -r : r;
+      }
+      if (key === 'storage' || key === 'storage-desc') {
+        var st = storageName(a.originalStorage).localeCompare(storageName(b.originalStorage), 'zh-CN');
+        return key === 'storage-desc' ? -st : st;
       }
       av = Number(a.addedAt) || 0;
       bv = Number(b.addedAt) || 0;
@@ -3782,6 +3921,10 @@
       if (current === 'duration') return { active: true, desc: true };
       if (current === 'duration-asc') return { active: true, desc: false };
     }
+    if (key === 'storage') {
+      if (current === 'storage') return { active: true, desc: false };
+      if (current === 'storage-desc') return { active: true, desc: true };
+    }
     return { active: false, desc: false };
   }
 
@@ -3791,11 +3934,13 @@
     else if (key === 'title') ui.librarySort = current === 'title' ? 'title-desc' : 'title';
     else if (key === 'bitrate') ui.librarySort = current === 'bitrate' ? 'bitrate-asc' : 'bitrate';
     else if (key === 'duration') ui.librarySort = current === 'duration' ? 'duration-asc' : 'duration';
+    else if (key === 'storage') ui.librarySort = current === 'storage' ? 'storage-desc' : 'storage';
     refreshLibraryRows();
     var sel = $('#lib-sort');
     if (sel) {
       if (ui.librarySort === 'added-asc') sel.value = 'added-asc';
       else if (ui.librarySort === 'added-desc') sel.value = 'added-desc';
+      else if (ui.librarySort === 'storage' || ui.librarySort === 'storage-desc') sel.value = ui.librarySort;
       else sel.value = key === 'addedAt' ? 'added-desc' : key;
     }
   }
@@ -3824,9 +3969,10 @@
     var common = ['26px', 'minmax(180px,1fr)'];
     if (cols.bitrate) common.push('var(--lib-bitrate-w)');
     if (cols.duration) common.push('var(--lib-duration-w)');
+    if (cols.storage) common.push('var(--lib-storage-w)');
     if (cols.addedAt) common.push('var(--lib-added-w)');
     common.push('84px');
-    return '--lib-bitrate-w:' + libColWidths.bitrate + 'px;--lib-duration-w:' + libColWidths.duration + 'px;--lib-added-w:' + libColWidths.addedAt + 'px;--lib-cols:' + common.join(' ') + ';--lib-cols-batch:22px ' + common.join(' ') + ';';
+    return '--lib-bitrate-w:' + libColWidths.bitrate + 'px;--lib-duration-w:' + libColWidths.duration + 'px;--lib-storage-w:' + libColWidths.storage + 'px;--lib-added-w:' + libColWidths.addedAt + 'px;--lib-cols:' + common.join(' ') + ';--lib-cols-batch:22px ' + common.join(' ') + ';';
   }
 
   function librarySortLabel(key) {
@@ -3845,8 +3991,18 @@
       head('title', tr('library.m016'), false) +
       (cols.bitrate ? head('bitrate', tr('library.m017'), true) : '') +
       (cols.duration ? head('duration', tr('library.m018'), true) : '') +
+      (cols.storage ? head('storage', tr('library.m209'), true) : '') +
       (cols.addedAt ? head('addedAt', tr('library.m019'), true) : '') +
       '<span class="ops-head">' + tr('library.m020') + '</span></div>';
+  }
+
+  function trackStorageCell(t) {
+    if (!t.originalKept) return '<span class="num lib-storage dim">-</span>';
+    var name = t.originalPath ? tr('storage.m017') : storageName(t.originalStorage);
+    var badge = '';
+    if (t.remoteState === 'failed') badge = ' <span class="badge badge-danger">' + tr('library.m206') + '</span>';
+    else if (t.remoteState === 'pending') badge = ' <span class="badge badge-warn">' + tr('library.m207') + '</span>';
+    return '<span class="num lib-storage" title="' + esc(name) + '">' + esc(name) + badge + '</span>';
   }
 
   function libraryTrackRow(t, idx, cols) {
@@ -3858,10 +4014,12 @@
     var meta = [];
     if (cols.bitrate) meta.push('<span class="num lib-bitrate">' + t.bitrate + ' kbps</span>');
     if (cols.duration) meta.push('<span class="num lib-duration">' + fmtDur(t.duration) + '</span>');
+    if (cols.storage) meta.push(trackStorageCell(t));
     if (cols.addedAt) meta.push('<span class="num lib-addedAt">' + fmtAgo(t.addedAt) + '</span>');
     var mobileMeta = [];
     if (cols.bitrate) mobileMeta.push('<span>' + t.bitrate + ' kbps</span>');
     if (cols.duration) mobileMeta.push('<span>' + fmtDur(t.duration) + '</span>');
+    if (cols.storage) mobileMeta.push(trackStorageCell(t));
     if (cols.addedAt) mobileMeta.push('<span>' + fmtAgo(t.addedAt) + '</span>');
     var remoteOps = t.remoteState === 'failed' ? '<button class="btn-icon warn" data-action="track-retry-upload" data-id="' + esc(t.id) + '" title="' + tr('library.m159') + '">' + icon('upload') + '</button>' : '';
     return '<div class="tbl-row lib-track-row' + (sel ? ' selected' : '') + '" data-row="' + esc(t.id) + '" data-sel-key="lib" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
@@ -3938,7 +4096,9 @@
       ['artist', tr('library.m164')],
       ['album', tr('library.m165')],
       ['duration', tr('library.m166')],
-      ['bitrate', tr('library.m167')]
+      ['bitrate', tr('library.m167')],
+      ['storage', tr('library.m209') + ' ↑'],
+      ['storage-desc', tr('library.m209') + ' ↓']
     ].map(function (o) { return '<option value="' + o[0] + '"' + (ui.librarySort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('');
     var content =
       '<div class="page-head">' +
@@ -3961,7 +4121,7 @@
       '<select class="select" id="lib-sort" style="max-width:170px">' + sortOpts + '</select>' +
       '<span class="dim" style="font-size:12.5px" id="lib-visible-count">' + libraryVisibleTracks().length + ' ' + tr('library.m026') + '</span>' +
       '</div></div>' +
-      '<div class="lib-list" id="lib-rows">' + libraryListHTML() + '</div>' +
+      '<div class="lib-list' + (transcodeBusy() ? ' list-locked' : '') + '" id="lib-rows">' + libraryListHTML() + '</div>' +
       '</section>' +
       batchbarSlot('lib');
     adminShell('library', content);
@@ -3988,6 +4148,7 @@
       setting('lib-set-album', tr('library.m156'), tr('library.m157'), c.album) +
       setting('lib-set-bitrate', tr('library.m195'), tr('library.m198'), c.bitrate) +
       setting('lib-set-duration', tr('library.m196'), tr('library.m198'), c.duration) +
+      setting('lib-set-storage', tr('library.m209'), tr('library.m210'), c.storage) +
       setting('lib-set-added', tr('library.m197'), tr('library.m198'), c.addedAt) +
       '<p class="hint">' + tr('library.m199') + '</p>' +
       '</div>' +
@@ -3997,11 +4158,12 @@
 
   async function saveLibrarySettings() {
     state.settings.libraryColumns = {
-      version: 1,
+      version: 3,
       artist: $('#lib-set-artist').checked,
       album: $('#lib-set-album').checked,
       bitrate: $('#lib-set-bitrate').checked,
       duration: $('#lib-set-duration').checked,
+      storage: $('#lib-set-storage').checked,
       addedAt: $('#lib-set-added').checked
     };
     if (!(await persistSettingsNow())) return;
@@ -4024,7 +4186,7 @@
       if (ui.searchSeq !== seq) return;
       ui.searchResults = (res.tracks || []).map(adaptTrack);
       refreshLibraryRows();
-    }).catch(function (e) { toast(e.message); });
+    }).catch(function (e) { notifyError(e); });
   }
 
   function openLibTarget(move) {
@@ -4057,7 +4219,7 @@
       render();
     } catch (e) {
       var err = $('#lib-target-error');
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -4074,6 +4236,12 @@
   function openLibRetranscode() {
     var ids = Object.keys(ui.selected);
     if (!ids.length) return;
+    guardQueueForRetranscode(ids, openLibRetranscodeForm);
+  }
+
+  function openLibRetranscodeForm() {
+    var ids = Object.keys(ui.selected);
+    if (!ids.length) return;
     openModal(
       retranscodeHead(tr('library.m175', { n: ids.length })) +
       '<div class="modal-body"><div class="field"><label for="lib-retrans-rate">' + tr('library.m179') + '</label><select class="select" id="lib-retrans-rate">' + bitrateOptionsHTML(state.settings.bitrate) + '</select></div>' +
@@ -4088,14 +4256,16 @@
     if (!ids.length) return;
     try {
       var res = await api('/api/admin/tracks/batch-retranscode', { method: 'POST', body: { ids: ids, bitrate: bitrate } });
+      var skipped = res.skipped || [];
+      ids.forEach(function (id) { if (skipped.indexOf(id) < 0) ui.transcodePending[id] = true; });
       ui.selected = {};
       ui.batchMode.lib = false;
       closeModal();
-      toast(tr('library.m182', { n: res.queued || 0, skipped: res.skipped || 0 }));
-      render();
+      toast(tr('library.m182', { n: res.queued || 0, skipped: skipped.length }));
+      if (transcodeBusy()) render();
     } catch (e) {
       var err = $('#lib-retrans-error');
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -4105,7 +4275,7 @@
       await refreshTracks();
       toast(tr('library.m183'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function libraryUpload() {
@@ -4159,6 +4329,17 @@
       render();
       maybeOpenRemoteCleanup();
     } catch (e) { showErrorDetail(e); }
+  }
+
+  function errorText(e) {
+    if (!e) return '';
+    return e.detail ? (e.message || '') + '（' + e.detail + '）' : (e.message || '');
+  }
+
+  function notifyError(e) {
+    if (!e) return;
+    if (!e.detail) { toast(e.message || tr('events.m033')); return; }
+    showErrorDetail(e);
   }
 
   function showErrorDetail(e) {
@@ -4314,7 +4495,7 @@
       renderPlaylistPicker();
     } catch (e) {
       var err = $('#picker-error');
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -4360,8 +4541,8 @@
       ui.picker = null;
       render();
     } catch (e) {
-      if (err) err.textContent = e.message;
-      else toast(e.message);
+      if (err) err.textContent = errorText(e);
+      else notifyError(e);
     }
   }
 
@@ -4560,8 +4741,8 @@
     var panel = '';
     if (ui.importTab === 'incoming') {
       panel = '<div class="card" style="overflow:hidden;margin-bottom:14px">' +
-        '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m020') + '</div>' +
-        '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap"><span class="dim" style="font-size:12px">' + state.incomingFiles.length + ' ' + tr('import.m021') + '</span>' +
+        '<div class="panel-head import-head"><div class="section-title" style="margin:0">' + tr('import.m020') + '</div>' +
+        '<div class="panel-tools"><span class="dim panel-count" style="font-size:12px">' + state.incomingFiles.length + ' ' + tr('import.m021') + '</span>' +
         batchToggleHTML('incoming') +
         '<button class="btn btn-sm" data-action="import-upload">' + icon('upload') + tr('import.m012') + '</button>' +
         '<button class="btn btn-sm btn-primary" data-action="import-start">' + icon('play') + tr('import.m013') + '</button></div></div>' +
@@ -4569,10 +4750,10 @@
         '</div>';
     } else {
       panel = '<div class="card" style="overflow:hidden">' +
-        '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('import.m037') + '</div>' +
-        '<div class="row" style="align-items:center;gap:10px;flex-wrap:wrap">' +
+        '<div class="panel-head import-head"><div class="section-title" style="margin:0">' + tr('import.m037') + '</div>' +
+        '<div class="panel-tools">' +
         batchToggleHTML('jobs') +
-        '<span class="dim" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m038') + '</span>' +
+        '<span class="dim panel-count" style="font-size:12px">' + state.incoming.length + ' ' + tr('import.m038') + '</span>' +
         '<button class="btn btn-sm" data-action="import-pause-all">' + icon('pause') + tr('import.m096') + '</button>' +
         '<button class="btn btn-sm" data-action="import-resume-all">' + icon('play') + tr('import.m097') + '</button>' +
         '<button class="btn btn-sm" data-action="import-clear-finished">' + icon('trash') + tr('import.m056') + '</button></div></div>' +
@@ -4607,7 +4788,6 @@
     var tabs = [
       ['appearance', tr('settings.m001')],
       ['transcode', tr('settings.m003')],
-      ['storage', tr('settings.m004')],
       ['account', tr('settings.m005')],
       ['about', tr('settings.m006')]
     ];
@@ -4688,6 +4868,31 @@
     return tr(key) + ' / ' + en;
   }
 
+  function faviconSlotHTML(size, key, label) {
+    var f = state.settings.appearance.favicon || {};
+    var value = f[key] || '';
+    return '<div class="favicon-slot">' +
+      '<div class="favicon-preview' + (value ? '' : ' favicon-empty') + '" id="favicon-preview-' + size + '">' +
+      (value ? '<img src="' + esc(value) + '" alt="">' : icon('image')) + '</div>' +
+      '<div class="field grow"><label for="favicon-' + size + '">' + label + '</label>' +
+      '<input class="input" id="favicon-' + size + '" type="file" accept=".png,.ico,image/png,image/x-icon">' +
+      '<span class="hint">' + tr('settings.m246') + '</span></div>' +
+      '<button class="btn btn-sm" data-action="favicon-clear" data-slot="' + key + '"' + (value ? '' : ' disabled') + '>' + tr('settings.m240') + '</button>' +
+      '</div>';
+  }
+
+  function faviconBlock() {
+    return '<div class="set-block"><h3>' + icon('image') + tr('settings.m234') + '</h3>' +
+      '<p class="desc">' + tr('settings.m235') + '</p>' +
+      '<div class="favicon-grid">' +
+      faviconSlotHTML('64', 'icon64', tr('settings.m236')) +
+      faviconSlotHTML('128', 'icon128', tr('settings.m237')) +
+      faviconSlotHTML('300', 'icon300', tr('settings.m238')) +
+      '</div>' +
+      '<div class="set-actions"><button class="btn btn-sm" data-action="favicon-reset">' + tr('settings.m241') + '</button><button class="btn btn-sm btn-primary" data-action="favicon-save">' + tr('settings.m242') + '</button></div>' +
+      '</div>';
+  }
+
   function appearanceSection() {
     var ap = state.settings.appearance;
     var brandName = state.brand || DEFAULT_BRAND;
@@ -4736,6 +4941,7 @@
       '</div>' +
       '<div class="set-block"><h3>' + icon('image') + tr('settings.m046') + '</h3>' + schemePanel('dark', tr('settings.m047')) + '</div>' +
       '<div class="set-block"><h3>' + icon('image') + tr('settings.m048') + '</h3>' + schemePanel('light', tr('settings.m049')) + '</div>' +
+      faviconBlock() +
       '<div class="set-block"><h3>' + icon('type') + tr('settings.m050') + '</h3>' +
       '<div class="seg">' +
       '<button class="seg-btn' + (src !== 'local' && src !== 'system' ? ' active' : '') + '" data-action="font-source" data-source="url">URL</button>' +
@@ -4844,15 +5050,22 @@
 
   function transcodeSettingsBlocks() {
     var s = state.settings;
-    var opts = storageOptions().map(function (o) {
-      return '<option value="' + o.id + '"' + (s.keepOriginalStorage === o.id ? ' selected' : '') + '>' + esc(o.label) + '</option>';
-    }).join('');
     return '<div class="set-block"><h3>' + icon('music') + tr('settings.m089') + '</h3>' +
       '<div class="field"><label for="s-bitrate">' + tr('settings.m090') + '</label><select class="select" id="s-bitrate" data-setting="bitrate">' +
       [64, 96, 128, 160, 192, 256, 320].map(function (b) { return '<option value="' + b + '"' + (s.bitrate === b ? ' selected' : '') + '>' + b + ' kbps AAC</option>'; }).join('') +
       '</select><span class="hint">' + tr('settings.m091') + '</span></div>' +
+      '</div>';
+  }
+
+  function sourceStoragePolicyBlock() {
+    var s = state.settings;
+    var opts = storageOptions().map(function (o) {
+      return '<option value="' + o.id + '"' + (s.keepOriginalStorage === o.id ? ' selected' : '') + '>' + esc(o.label) + '</option>';
+    }).join('');
+    return '<div class="set-block"><h3>' + icon('music') + tr('storage.m001') + '</h3>' +
+      '<p class="desc">' + tr('storage.m002') + '</p>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m092') + '</b><span>' + tr('settings.m093') + '</span></div><label class="switch"><input type="checkbox" data-setting="keepOriginal"' + (s.keepOriginal ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="field"><label for="s-keep-storage">' + tr('settings.m094') + '</label><select class="select" id="s-keep-storage" data-setting="keepOriginalStorage">' + opts + '</select><span class="hint">' + tr('settings.m095') + '</span></div>' +
+      '<div class="field"><label for="s-keep-storage">' + tr('storage.m003') + '</label><select class="select" id="s-keep-storage" data-setting="keepOriginalStorage">' + opts + '</select><span class="hint">' + tr('storage.m004') + '</span></div>' +
       '</div>';
   }
 
@@ -4867,22 +5080,331 @@
     return 'S3 ' + tr('settings.m097');
   }
 
-  function storageSection() {
+  function storageListBlock() {
     var rows = state.settings.storages.map(function (s) {
       var builtin = s.builtin || s.type === 'local';
+      var actions = '';
+      if (!builtin) {
+        actions += '<button class="btn btn-sm" data-action="storage-test" data-id="' + esc(s.id) + '">' + tr('settings.m100') + '</button>' +
+          '<button class="btn btn-sm btn-ghost" data-action="storage-edit" data-id="' + esc(s.id) + '">' + tr('settings.m102') + '</button>' +
+          '<button class="btn btn-sm btn-danger" data-action="storage-delete" data-id="' + esc(s.id) + '">' + tr('settings.m103') + '</button>';
+      }
       return '<div class="storage-row">' +
         '<div class="storage-ic">' + icon(builtin ? 'monitor' : 'server') + '</div>' +
         '<div class="grow"><b>' + esc(builtin ? tr('settings.m098') : storageLabel(s)) + '</b><span>' + esc(s.id) + ' / ' + esc(storageTypeLabel(s.type)) + '</span></div>' +
-        (builtin ? '<span class="badge badge-dim">' + tr('settings.m099') + '</span>' :
-          '<div class="set-actions"><button class="btn btn-sm" data-action="storage-test" data-id="' + esc(s.id) + '">' + tr('settings.m100') + '</button><button class="btn btn-sm" data-action="storage-sync" data-id="' + esc(s.id) + '">' + tr('settings.m101') + '</button><button class="btn btn-sm btn-ghost" data-action="storage-edit" data-id="' + esc(s.id) + '">' + tr('settings.m102') + '</button><button class="btn btn-sm btn-danger" data-action="storage-delete" data-id="' + esc(s.id) + '">' + tr('settings.m103') + '</button></div>') +
+        '<div class="set-actions">' + (builtin ? '<span class="badge badge-dim">' + tr('settings.m099') + '</span>' : '') + actions + '</div>' +
         '</div>';
     }).join('');
-    return '<div class="card settings-section">' +
-      '<div class="set-block"><h3>' + icon('server') + tr('settings.m104') + '</h3>' +
-      '<p class="desc">' + tr('settings.m105') + 'id ' + tr('settings.m106') + '</p>' +
+    return '<div class="set-block"><h3>' + icon('server') + tr('storage.m005') + '</h3>' +
+      '<p class="desc">' + tr('storage.m006') + '</p>' +
       '<div class="storage-list">' + rows + '</div>' +
-      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="storage-add">' + icon('plus') + tr('settings.m107') + '</button><button class="btn btn-sm" data-action="storage-cleanup-open">' + icon('refresh') + tr('settings.m205') + '</button></div>' +
-      '</div></div>';
+      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="storage-add">' + icon('plus') + tr('settings.m107') + '</button></div>' +
+      '</div>';
+  }
+
+  function transferActionButtonsHTML(summary, paused) {
+    var failed = summary.failed || 0;
+    var done = summary.done || 0;
+    return '<button class="btn btn-sm' + (paused ? ' btn-primary' : '') + '" data-action="transfer-pause-toggle">' + icon(paused ? 'play' : 'pause') + tr(paused ? 'storage.m042' : 'storage.m043') + '</button>' +
+      batchToggleHTML('transfer') +
+      (done ? '<button class="btn btn-sm" data-action="transfer-clear-done">' + tr('storage.m106') + '</button>' : '') +
+      (failed ? '<button class="btn btn-sm" data-action="transfer-retry-all">' + tr('storage.m011') + '</button>' +
+        '<button class="btn btn-sm btn-danger" data-action="transfer-clear-all">' + tr('storage.m012') + '</button>' : '');
+  }
+
+  function transferCenterBlock() {
+    var summary = state.transfersSummary || {};
+    return '<div class="set-block"><h3>' + icon('refresh') + tr('storage.m007') + '</h3>' +
+      '<p class="desc">' + tr('storage.m008') + '</p>' +
+      '<div class="set-actions" id="transfer-actions">' + transferActionButtonsHTML(summary, state.transfersPaused) + '</div>' +
+      '<p class="hint" id="transfer-summary">' + storageTransferText(summary) + '</p>' +
+      '<p class="hint" id="transfer-paused"' + (state.transfersPaused ? '' : ' style="display:none"') + '>' + tr('storage.m048') + '</p>' +
+      '<div class="transfer-list" id="transfer-list">' + transferRowsHTML(state.transfers || []) + '</div>' +
+      '</div>';
+  }
+
+  function storageTabBar() {
+    var tabs = [
+      ['files', tr('storage.m066')],
+      ['transfers', tr('storage.m067')],
+      ['cleanup', tr('storage.m068')],
+      ['settings', tr('storage.m069')]
+    ];
+    return '<div class="settings-tabs">' + tabs.map(function (t) {
+      return '<button class="settings-tab' + (ui.storageTab === t[0] ? ' active' : '') + '" data-action="set-storage-tab" data-tab="' + t[0] + '">' + t[1] + '</button>';
+    }).join('') + '</div>';
+  }
+
+  function origSizeBytes(t) {
+    var size = Number(t.originalSizeBytes) || 0;
+    if (size <= 0) size = Math.round((Number(t.size) || 0) * 1048576);
+    return size;
+  }
+
+  function originalColumns() {
+    var c = state.settings.originalsColumns;
+    if (!c || c.version !== 1) {
+      c = { version: 1, fileName: true, artist: true, album: true, size: true, directory: false, addedAt: true };
+      state.settings.originalsColumns = c;
+    }
+    return c;
+  }
+
+  function origStorageKey(t) {
+    if (t.originalPath) return 'local';
+    return t.originalStorage || 'local';
+  }
+
+  function origSortList(list) {
+    var out = list.slice();
+    var key = ui.origSort || 'added-desc';
+    out.sort(function (a, b) {
+      if (key === 'title' || key === 'title-desc') {
+        var t = a.title.localeCompare(b.title, 'zh-CN');
+        return key === 'title-desc' ? -t : t;
+      }
+      if (key === 'size' || key === 'size-desc') {
+        var s = origSizeBytes(a) - origSizeBytes(b);
+        return key === 'size-desc' ? -s : s;
+      }
+      if (key === 'directory' || key === 'directory-desc') {
+        var d = String(a.dir || '').localeCompare(String(b.dir || ''), 'zh-CN');
+        return key === 'directory-desc' ? -d : d;
+      }
+      var av = Number(a.addedAt) || 0, bv = Number(b.addedAt) || 0;
+      return key === 'added-asc' ? av - bv : bv - av;
+    });
+    return out;
+  }
+
+  function originalsVisible() {
+    var q = ui.origSearch.trim().toLowerCase();
+    var list = state.tracks.filter(function (t) { return t.originalKept; });
+    if (ui.origStorage) list = list.filter(function (t) { return origStorageKey(t) === ui.origStorage; });
+    if (q) {
+      list = list.filter(function (t) {
+        return [t.title, t.artist, t.album, t.originalName, t.dir].some(function (v) {
+          return String(v || '').toLowerCase().indexOf(q) >= 0;
+        });
+      });
+    }
+    return origSortList(list);
+  }
+
+  function origSortState(key) {
+    var current = ui.origSort || 'added-desc';
+    var pairs = {
+      title: ['title', 'title-desc'],
+      size: ['size', 'size-desc'],
+      directory: ['directory', 'directory-desc'],
+      addedAt: ['added-asc', 'added-desc']
+    };
+    var p = pairs[key] || [];
+    if (current === p[0]) return { active: true, desc: false };
+    if (current === p[1]) return { active: true, desc: true };
+    return { active: false, desc: false };
+  }
+
+  function toggleOrigSort(key) {
+    var current = ui.origSort || 'added-desc';
+    var order = {
+      title: ['title', 'title-desc'],
+      size: ['size-desc', 'size'],
+      directory: ['directory', 'directory-desc'],
+      addedAt: ['added-desc', 'added-asc']
+    };
+    var p = order[key] || ['added-desc', 'added-asc'];
+    ui.origSort = current === p[0] ? p[1] : p[0];
+    refreshOriginalsRows();
+  }
+
+  function origGridStyle(cols) {
+    var common = ['26px', 'minmax(180px,1fr)'];
+    if (cols.size) common.push('110px');
+    if (cols.directory) common.push('160px');
+    if (cols.addedAt) common.push('110px');
+    common.push('84px');
+    return '--lib-cols:' + common.join(' ') + ';--lib-cols-batch:22px ' + common.join(' ') + ';';
+  }
+
+  function origHeadHTML(cols) {
+    function head(key, label) {
+      var st = origSortState(key);
+      return '<button type="button" class="lib-col lib-sort' + (st.active ? ' sorted' : '') + '" data-action="orig-sort-col" data-key="' + key + '">' + label +
+        '<span class="lib-sort-mark">' + (st.active ? (st.desc ? '↓' : '↑') : '') + '</span></button>';
+    }
+    return '<div class="tbl-head lib-thead">' +
+      '<span class="sel-head"></span><span class="lib-head-icon"></span>' +
+      head('title', tr('library.m016')) +
+      (cols.size ? head('size', tr('storage.m072')) : '') +
+      (cols.directory ? head('directory', tr('storage.m105')) : '') +
+      (cols.addedAt ? head('addedAt', tr('storage.m074')) : '') +
+      '<span class="ops-head">' + tr('library.m020') + '</span></div>';
+  }
+
+  function origRowHTML(t, idx, cols) {
+    var sel = !!ui.origSelected[t.id];
+    var lines = '';
+    if (cols.artist && t.artist) lines += '<span class="line">' + esc(t.artist) + '</span>';
+    if (cols.album && t.album) lines += '<span class="line">' + esc(t.album) + '</span>';
+    if (cols.fileName && t.originalName) lines += '<span class="line dim">' + esc(t.originalName) + '</span>';
+    if (ui.origSearch.trim()) lines += '<span class="line">' + tr('library.m158') + ' ' + esc(t.dir) + '</span>';
+    var size = origSizeBytes(t) ? fmtSize(origSizeBytes(t) / 1048576) : '-';
+    var meta = '';
+    if (cols.size) meta += '<span>' + size + '</span>';
+    if (cols.directory) meta += '<span>' + esc(t.dir || '-') + '</span>';
+    if (cols.addedAt) meta += '<span>' + fmtAgo(t.addedAt) + '</span>';
+    return '<div class="tbl-row lib-track-row' + (sel ? ' selected' : '') + '" data-sel-key="orig" data-sel-id="' + esc(t.id) + '" data-sel-index="' + idx + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
+      '<label class="sel-box"><input type="checkbox" data-sel-check="orig" data-sel-id="' + esc(t.id) + '"' + (sel ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
+      '<span class="lib-icon">' + icon('music') + '</span>' +
+      '<div class="t-title"><b>' + esc(t.title) + '</b>' + lines + '</div>' +
+      (cols.size ? '<span class="num">' + size + '</span>' : '') +
+      (cols.directory ? '<span class="lib-dir" title="' + esc(t.dir || '') + '">' + esc(t.dir || '-') + '</span>' : '') +
+      (cols.addedAt ? '<span class="num">' + fmtAgo(t.addedAt) + '</span>' : '') +
+      '<div class="ops">' +
+      '<button class="btn-icon" data-action="orig-move" data-id="' + esc(t.id) + '" title="' + tr('storage.m075') + '">' + icon('migrate') + '</button>' +
+      '<button class="btn-icon warn" data-action="orig-remove" data-id="' + esc(t.id) + '" title="' + tr('storage.m076') + '">' + icon('trash') + '</button>' +
+      '</div>' +
+      '<div class="meta-mobile">' + meta + '</div>' +
+      '</div>';
+  }
+
+  function originalsTableHTML() {
+    var list = originalsVisible();
+    if (!list.length) return '<div class="empty"><strong>' + tr('storage.m077') + '</strong>' + tr('storage.m078') + '</div>';
+    var cols = originalColumns();
+    return '<div class="tbl lib-table" style="' + origGridStyle(cols) + '">' +
+      origHeadHTML(cols) + '<div class="lib-tbody">' + list.map(function (t, idx) { return origRowHTML(t, idx, cols); }).join('') + '</div></div>';
+  }
+
+  function origStorageOptions() {
+    var opts = [['', tr('storage.m104')], ['local', tr('storage.m017')]];
+    state.settings.storages.forEach(function (st) {
+      if (st.id !== 'local') opts.push([st.id, storageLabel(st)]);
+    });
+    return opts.map(function (o) {
+      return '<option value="' + esc(o[0]) + '"' + (ui.origStorage === o[0] ? ' selected' : '') + '>' + esc(o[1]) + '</option>';
+    }).join('');
+  }
+
+  function origSortOptions() {
+    var opts = [
+      ['added-desc', tr('storage.m074') + ' ↓'],
+      ['added-asc', tr('storage.m074') + ' ↑'],
+      ['title', tr('library.m016')],
+      ['size-desc', tr('storage.m072') + ' ↓'],
+      ['size', tr('storage.m072') + ' ↑'],
+      ['directory', tr('storage.m105')],
+      ['directory-desc', tr('storage.m105') + ' ↓']
+    ];
+    return opts.map(function (o) {
+      return '<option value="' + o[0] + '"' + (ui.origSort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>';
+    }).join('');
+  }
+
+  function origFilesPanel() {
+    var count = originalsVisible().length;
+    return '<div class="card settings-section"><div class="panel-head lib-toolbar orig-toolbar">' +
+      '<select class="select" id="orig-storage" style="max-width:180px">' + origStorageOptions() + '</select>' +
+      '<div class="search grow" style="max-width:300px">' + icon('search') + '<input class="input" id="orig-search" placeholder="' + tr('storage.m070') + '" value="' + esc(ui.origSearch) + '"></div>' +
+      '<div class="lib-toolbar-end"><select class="select" id="orig-sort" style="max-width:170px">' + origSortOptions() + '</select>' +
+      batchToggleHTML('orig') +
+      '<span class="dim" style="font-size:12.5px" id="orig-visible-count">' + tr('storage.m079', { n: count }) + '</span></div></div>' +
+      '<div class="lib-list" id="orig-rows">' + originalsTableHTML() + '</div></div>';
+  }
+
+  function refreshOriginalsRows() {
+    var box = $('#orig-rows');
+    if (!box) { renderStoragePage(); return; }
+    box.innerHTML = originalsTableHTML();
+    var count = $('#orig-visible-count');
+    if (count) count.textContent = tr('storage.m079', { n: originalsVisible().length });
+    syncSelectionUI('orig');
+  }
+
+  function originalColumnToggle(key, label) {
+    var cols = originalColumns();
+    return '<div class="set-field"><div class="info"><b>' + label + '</b></div>' +
+      '<label class="switch"><input type="checkbox" data-setting="originalsColumns.' + key + '"' + (cols[key] ? ' checked' : '') + '><span class="track"></span></label></div>';
+  }
+
+  function originalColumnsBlock() {
+    return '<div class="set-block"><h3>' + icon('list') + tr('settings.m247') + '</h3>' +
+      '<p class="desc">' + tr('settings.m248') + '</p>' +
+      originalColumnToggle('fileName', tr('settings.m249')) +
+      originalColumnToggle('artist', tr('settings.m250')) +
+      originalColumnToggle('album', tr('settings.m251')) +
+      originalColumnToggle('size', tr('settings.m252')) +
+      originalColumnToggle('directory', tr('settings.m253')) +
+      originalColumnToggle('addedAt', tr('settings.m254')) +
+      '</div>';
+  }
+
+  function storageSettingsPanel() {
+    return '<div class="card settings-section">' + originalColumnsBlock() + sourceStoragePolicyBlock() + storageListBlock() + '</div>';
+  }
+
+  function storageTransfersPanel() {
+    return '<div class="card settings-section">' + transferCenterBlock() + '</div>';
+  }
+
+  function cleanupItems() {
+    return adminState.cleanup || [];
+  }
+
+  function cleanupGroups() {
+    var groups = {};
+    cleanupItems().forEach(function (item) {
+      var key = item.storageId || 'local';
+      if (!groups[key]) groups[key] = [];
+      groups[key].push(item);
+    });
+    return groups;
+  }
+
+  function cleanupPanelHTML() {
+    var items = cleanupItems();
+    if (!items.length) return '<p class="hint">' + tr('storage.m094') + '</p>';
+    var groups = cleanupGroups();
+    return Object.keys(groups).map(function (id) {
+      var rows = groups[id].map(function (item) {
+        var checked = !!ui.cleanupSelected[String(item.id)];
+        return '<div class="ref-item transfer-row' + (checked ? ' selected' : '') + '" data-sel-key="cleanup" data-sel-id="' + item.id + '" role="option" aria-selected="' + (checked ? 'true' : 'false') + '">' +
+          '<label class="sel-box"><input type="checkbox" data-sel-check="cleanup" data-sel-id="' + item.id + '"' + (checked ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
+          '<div class="grow"><b>' + esc(item.title || item.trackId) + '</b>' +
+          '<span style="display:block" class="dim">' + esc(item.objectKey || '-') + '</span>' +
+          '<span class="transfer-error">' + esc(item.lastError || '') + '</span></div>' +
+          '<div class="set-actions"><button class="btn btn-sm" data-action="cleanup-retry" data-id="' + item.id + '">' + tr('settings.m207') + '</button>' +
+          '<button class="btn btn-sm btn-danger" data-action="cleanup-force" data-id="' + item.id + '">' + tr('settings.m208') + '</button></div></div>';
+      }).join('');
+      return '<div class="set-block"><h3>' + icon('server') + esc(storageName(id)) + '</h3>' + rows + '</div>';
+    }).join('');
+  }
+
+  function remoteCleanupPanel() {
+    var items = cleanupItems();
+    var failed = items.filter(function (item) { return item.lastError; }).length;
+    return '<div class="card settings-section"><div class="set-block"><h3>' + icon('trash') + tr('storage.m068') + '</h3>' +
+      '<p class="desc">' + tr('storage.m088') + '</p>' +
+      '<p class="hint">' + tr('storage.m092', { n: items.length }) + ' / ' + tr('storage.m093', { n: failed }) + '</p>' +
+      '<div class="set-actions">' +
+      batchToggleHTML('cleanup') +
+      '<button class="btn btn-sm" data-action="cleanup-retry-all"' + (items.length ? '' : ' disabled') + '>' + tr('storage.m090') + '</button>' +
+      '</div><div class="transfer-list">' + cleanupPanelHTML() + '</div></div></div>';
+  }
+
+  function renderStoragePage() {
+    var content = '<div class="page-head"><div><h1>' + tr('storage.m013') + '</h1><div class="sub">' + tr('storage.m014') + '</div></div></div>' +
+      storageTabBar();
+    var section = '';
+    if (ui.storageTab === 'transfers') section = storageTransfersPanel();
+    else if (ui.storageTab === 'cleanup') section = remoteCleanupPanel();
+    else if (ui.storageTab === 'settings') section = storageSettingsPanel();
+    else section = origFilesPanel();
+    content += '<div class="tab-panel' + (ui.storageTabAnim ? ' tab-enter' : '') + '">' + section + '</div>' +
+      batchbarSlot(ui.storageTab === 'transfers' ? 'transfer' : (ui.storageTab === 'cleanup' ? 'cleanup' : 'orig'));
+    adminShell('storage', content);
+    ui.storageTabAnim = false;
   }
 
   function openStorageModal(id) {
@@ -4916,12 +5438,16 @@
       '<div class="storage-fields storage-fields-s3"' + (s3 ? '' : ' style="display:none"') + '>' +
       '<div class="field"><label for="st-endpoint">Endpoint</label><input class="input" id="st-endpoint" value="' + esc(s.endpoint) + '"></div>' +
       '<div class="set-inline"><div class="field"><label for="st-bucket">Bucket</label><input class="input" id="st-bucket" value="' + esc(s.bucket) + '"></div><div class="field"><label for="st-region">Region</label><input class="input" id="st-region" value="' + esc(s.region) + '" placeholder="R2 ' + tr('settings.m123') + ' auto"></div></div>' +
-      '<div class="set-inline"><div class="field"><label for="st-ak">Access Key</label><input class="input" id="st-ak" value="' + esc(s.accessKey) + '"></div><div class="field"><label for="st-sk">Secret Key</label><input class="input" id="st-sk" type="password" value="' + esc(s.secretKey) + '"></div></div>' +
+      '<div class="set-inline"><div class="field"><label for="st-ak">Access Key</label><input class="input" id="st-ak" value="' + esc(s.accessKey) + '"></div><div class="field"><label for="st-sk">Secret Key</label><input class="input" id="st-sk" type="password" value="' + esc(s.secretKey) + '" placeholder="' + (isNew ? '' : tr('storage.m041')) + '"></div></div>' +
       '</div>' +
       '<div class="storage-fields storage-fields-webdav"' + (s3 ? ' style="display:none"' : '') + '>' +
-      '<div class="field"><label for="st-url">WebDAV URL</label><input class="input" id="st-url" value="' + esc(s.url) + '"></div>' +
-      '<div class="set-inline"><div class="field"><label for="st-user">' + tr('settings.m124') + '</label><input class="input" id="st-user" value="' + esc(s.username) + '"></div><div class="field"><label for="st-pass">' + tr('settings.m125') + '</label><input class="input" id="st-pass" type="password" value="' + esc(s.password) + '"></div></div>' +
+      '<div class="field"><label for="st-url">WebDAV URL</label><input class="input" id="st-url" value="' + esc(s.url) + '"><span class="hint">' + tr('storage.m065') + '</span></div>' +
+      '<div class="set-inline"><div class="field"><label for="st-user">' + tr('settings.m124') + '</label><input class="input" id="st-user" value="' + esc(s.username) + '"></div><div class="field"><label for="st-pass">' + tr('settings.m125') + '</label><input class="input" id="st-pass" type="password" value="' + esc(s.password) + '" placeholder="' + (isNew ? '' : tr('storage.m041')) + '"></div></div>' +
       '</div>' +
+      (isNew ? '' : '<div class="set-inline">' +
+        (s.secretSet ? '<label><input type="checkbox" id="st-clear-secret"> ' + tr('settings.m218') + '</label>' : '') +
+        (s.type === 'webdav' && s.secretSet ? '<label><input type="checkbox" id="st-clear-pass"> ' + tr('settings.m219') + '</label>' : '') +
+        '</div>') +
       '<p class="hint" id="storage-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('settings.m126') + '</button>' +
@@ -4970,7 +5496,7 @@
     try {
       await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage } });
       toast(tr('auth.m079'));
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function testSetupStorageDraft() {
@@ -4989,7 +5515,7 @@
       await api('/api/setup/storage/test', { method: 'POST', body: { storage: storage }, timeoutMs: 12000 });
       if (err) { err.style.color = 'var(--ok)'; err.textContent = tr('auth.m079'); }
     } catch (e) {
-      if (err) { err.style.color = 'var(--danger)'; err.textContent = e.message; }
+      if (err) { err.style.color = 'var(--danger)'; err.textContent = errorText(e); }
     } finally {
       if (button) {
         button.disabled = false;
@@ -5004,7 +5530,7 @@
     var id = (($('#st-id') || {}).value || '').trim();
     var err = $('#storage-error');
     if (isNew) {
-      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
+      if (!/^[a-z][a-z0-9_]*$/.test(id) || id.length > 24) {
         if (err) err.textContent = 'id ' + tr('settings.m128');
         return;
       }
@@ -5036,19 +5562,6 @@
     closeModal();
     render();
     toast(isNew ? tr('settings.m130') : tr('settings.m131'));
-  }
-
-  function deleteStorage(id) {
-    var s = storageById(id);
-    if (!s || s.builtin || s.type === 'local') return;
-    confirmBox(tr('settings.m132'), tr('settings.m133'), tr('settings.m134'), true, function (ok) {
-      if (!ok) return;
-      state.settings.storages = state.settings.storages.filter(function (x) { return x.id !== id; });
-      if (state.settings.keepOriginalStorage === id) state.settings.keepOriginalStorage = 'local';
-      save();
-      render();
-      toast(tr('settings.m135'));
-    });
   }
 
   function sortedListeners() {
@@ -5120,7 +5633,6 @@
       settingsTabBar();
     var section = '';
     if (ui.settingsTab === 'transcode') section = transcodeSection();
-    else if (ui.settingsTab === 'storage') section = storageSection();
     else if (ui.settingsTab === 'account') section = accountSection();
     else if (ui.settingsTab === 'about') section = aboutSection();
     else section = appearanceSection();
@@ -5225,7 +5737,7 @@
       case 'logout':
         api('/api/admin/logout', { method: 'POST', body: {} }).catch(function () {}).then(function () {
           state.loggedIn = false;
-          navigate('#/admin/login');
+          navigate('/admin/login');
         });
         break;
       case 'setup-submit': setupSubmit(); break;
@@ -5277,12 +5789,30 @@
       case 'storage-edit': openStorageModal(el.getAttribute('data-id')); break;
       case 'storage-save': saveStorage(); break;
       case 'storage-delete': deleteStorage(el.getAttribute('data-id')); break;
+      case 'storage-delete-migrate': migrateStorageThenDelete(el.getAttribute('data-id')); break;
+      case 'storage-delete-purge': purgeStorageThenDelete(el.getAttribute('data-id')); break;
       case 'storage-test': testStorage(id); break;
       case 'storage-test-draft': testStorageDraft(); break;
-      case 'storage-cleanup-open': openRemoteCleanup(); break;
+      case 'set-storage-tab': goStorageTab(el.getAttribute('data-tab')); break;
+      case 'orig-sort-col': toggleOrigSort(el.getAttribute('data-key')); break;
+      case 'orig-move': openOriginalsMove([el.getAttribute('data-id')]); break;
+      case 'orig-remove': removeOriginals([el.getAttribute('data-id')]); break;
+      case 'orig-batch-move': openOriginalsMove(); break;
+      case 'orig-batch-remove': removeOriginals(); break;
+      case 'orig-move-confirm': confirmOriginalsMove(); break;
       case 'cleanup-retry': retryRemoteCleanup(Number(id), el); break;
       case 'cleanup-force': forceRemoteCleanup(Number(id)); break;
-      case 'storage-sync': syncStorage(id); break;
+      case 'cleanup-retry-selected': retryCleanupBulk(cleanupSelectedIds()); break;
+      case 'cleanup-retry-all': retryCleanupBulk([]); break;
+      case 'cleanup-remove-selected': removeCleanupBulk(cleanupSelectedIds()); break;
+      case 'transfer-pause-toggle': toggleTransferPause(); break;
+      case 'transfer-remove-selected': openRemoveTransfers(); break;
+      case 'transfer-remove-confirm': removeSelectedTransfers(); break;
+      case 'transfer-retry-all': retryAllTransfers(); break;
+      case 'transfer-clear-all': openClearTransfers(); break;
+      case 'transfer-clear-confirm': clearAllTransfers(); break;
+      case 'transfer-clear-done': openClearDoneTransfers(); break;
+      case 'transfer-clear-done-confirm': clearDoneTransfers(); break;
       case 'toggle-drawer': toggleDrawer(); break;
 
       case 'set-settings-tab':
@@ -5325,6 +5855,15 @@
           persistSettingsNow(); applyAppearance(); render();
           toast(tr('events.m017'));
         });
+        break;
+      case 'favicon-save':
+        saveFaviconSettings();
+        break;
+      case 'favicon-clear':
+        clearFaviconSlot(el.getAttribute('data-slot'));
+        break;
+      case 'favicon-reset':
+        resetFavicon();
         break;
       case 'bg-open': openBgModal(el.getAttribute('data-scheme'), el.getAttribute('data-slot')); break;
       case 'bg-reset':
@@ -5390,6 +5929,7 @@
       case 'batch-retranscode': openLibRetranscode(); break;
       case 'lib-target-ok': doLibTarget(); break;
       case 'lib-retrans-ok': doLibRetranscode(); break;
+      case 'retrans-queue-remove': retransQueueRemove(); break;
       case 'track-retry-upload': retryTrackUpload(id); break;
       case 'track-queue':
         queueAdd([{ trackId: id }]);
@@ -5445,7 +5985,7 @@
           if (ui.search.trim()) runLibrarySearch();
           else render();
           toast(tr('library.m084'));
-        }).catch(function (e) { toast(e.message); });
+        }).catch(function (e) { notifyError(e); });
         break;
       case 'lib-breadcrumb':
         ui.libraryDir = el.getAttribute('data-dir') || '';
@@ -5465,7 +6005,7 @@
         Promise.all([refreshPlaylists(), refreshTracks()]).then(function () {
           render();
           toast(tr('playlists.m061'));
-        }).catch(function (e) { toast(e.message); });
+        }).catch(function (e) { notifyError(e); });
         break;
       case 'pl-new': openNewPlaylist(); break;
       case 'pl-new-ok': createPlaylist(); break;
@@ -5562,6 +6102,17 @@
       refreshLibraryRows();
       return;
     }
+    if (t.id === 'orig-storage') {
+      ui.origStorage = t.value || '';
+      ui.origSelected = {};
+      refreshOriginalsRows();
+      return;
+    }
+    if (t.id === 'orig-sort') {
+      ui.origSort = t.value || 'added-desc';
+      refreshOriginalsRows();
+      return;
+    }
     if (t.hasAttribute && t.hasAttribute('data-sel-check')) {
       var selKey = t.getAttribute('data-sel-check');
       selToggle(selKey, t.getAttribute('data-sel-id'), false);
@@ -5580,6 +6131,16 @@
       if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB，' + tr('events.m027')); return; }
       ui.fontFile = ff;
       ui.fontDraft = ff.name;
+      return;
+    }
+    if (t.id.indexOf('favicon-') === 0 && t.files && t.files[0]) {
+      var size = t.id.split('-')[1];
+      var preview = $('#favicon-preview-' + size);
+      if (preview) {
+        preview.classList.remove('favicon-empty');
+        preview.innerHTML = '<img alt="">';
+        preview.querySelector('img').src = URL.createObjectURL(t.files[0]);
+      }
       return;
     }
     if (t.id === 'setup-keep-original') {
@@ -5674,6 +6235,11 @@
       else ui.searchTimer = setTimeout(runLibrarySearch, 250);
       return;
     }
+    if (t.id === 'orig-search') {
+      ui.origSearch = t.value;
+      refreshOriginalsRows();
+      return;
+    }
     if (t.id === 'local-cache-memory') {
       var lv = $('#local-cache-memory-val');
       if (lv) lv.textContent = t.value + ' ' + tr('play.m066');
@@ -5699,10 +6265,28 @@
     closeModal();
   });
 
-  window.addEventListener('hashchange', function () {
+  function onRouteHistory() {
     closeModal();
     wakePlay();
     renderNav();
+  }
+  window.addEventListener('popstate', onRouteHistory);
+  window.addEventListener('hashchange', function () {
+    if (location.hash.indexOf('#/') === 0) migrateLegacyRoute();
+    onRouteHistory();
+  });
+  document.addEventListener('click', function (e) {
+    if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    var link = e.target && e.target.closest ? e.target.closest('a[href]') : null;
+    if (!link || (link.target && link.target !== '_self') || link.hasAttribute('download')) return;
+    var url;
+    try { url = new URL(link.getAttribute('href'), location.href); } catch (err) { return; }
+    if (url.origin !== location.origin) return;
+    if (url.pathname === '/' || url.pathname === '/play' || url.pathname === '/admin' ||
+        url.pathname.indexOf('/admin/') === 0) {
+      e.preventDefault();
+      navigate(url.pathname);
+    }
   });
   try {
     var mq = window.matchMedia('(prefers-color-scheme: light)');
@@ -5757,10 +6341,10 @@
       });
       try { localStorage.removeItem(STORE_KEY); } catch (e) {}
       toast(res.warning || tr('settings.m202'));
-      location.hash = '#/admin/setup';
+      try { history.replaceState(null, '', '/admin/setup'); } catch (e) { /* 忽略 */ }
       setTimeout(function () { location.reload(); }, 500);
     } catch (e) {
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -5782,7 +6366,7 @@
       resetWakeTravel();
       applyAppearance();
       toast(tr('events.m036'));
-      navigate('#/play');
+      navigate('/');
     });
   }
 
@@ -5840,15 +6424,9 @@
     toast(tr('fontbg.m010'));
   }
 
-  function normalizeAdminPath() {
-    if (!/\/admin\/?$/.test(location.pathname)) return;
-    if (location.hash) return;
-    try { history.replaceState(null, '', location.pathname + '#/admin'); } catch (e) { location.hash = '#/admin'; }
-  }
-
   /* ---------- 服务端数据层 ---------- */
 
-  var adminState = { prefetch: null, dirPaths: {}, lastQueue: 0, lastImport: 0, lastListeners: 0, importSig: '', settingsTimer: null };
+  var adminState = { prefetch: null, dirPaths: {}, lastQueue: 0, lastImport: 0, lastListeners: 0, lastTransfers: 0, transferActive: false, importSig: '', settingsTimer: null, cleanup: [] };
 
   function adaptDirs(list) {
     var byID = {};
@@ -5869,6 +6447,9 @@
       bitrate: t.bitrate, sampleRate: t.sampleRate, channels: t.channels,
       size: (Number(t.sizeBytes) || 0) / 1048576, addedAt: t.createdAt,
       originalKept: !!t.originalKept, remoteSynced: !!t.remoteSynced,
+      originalStorage: t.originalStorage || 'local',
+      originalName: t.originalName || '', originalKey: t.originalKey || '', originalPath: t.originalPath || '',
+      originalSizeBytes: Number(t.originalSizeBytes) || 0, sourceSha256: t.sourceSha256 || '',
       remoteState: t.remoteState || '', remoteError: t.remoteError || '', segmentCount: t.segmentCount
     };
   }
@@ -5967,7 +6548,7 @@
     var res = await api('/api/admin/import/status');
     state.incoming = (res.jobs || []).map(adaptJob);
     adminState.lastImport = Date.now();
-    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress) + ':' + (j.remoteState || '') + ':' + (j.remoteError || ''); }).join('|');
   }
 
   async function refreshIncomingFiles() {
@@ -5980,6 +6561,22 @@
     state.adminListeners = adaptListeners(res.listeners || []);
     state.listenersCount = state.adminListeners.length;
     adminState.lastListeners = Date.now();
+  }
+
+  async function refreshTransfers() {
+    var res = await api('/api/admin/transfers', { timeoutMs: 12000 });
+    state.transfers = res.items || [];
+    state.transfersSummary = res.summary || { pending: 0, running: 0, failed: 0, done: 0 };
+    state.transfersPaused = !!res.paused;
+    adminState.lastTransfers = Date.now();
+    var active = ((state.transfersSummary.pending || 0) + (state.transfersSummary.running || 0)) > 0;
+    if (adminState.transferActive && !active) {
+      await refreshTracks();
+      await refreshCleanup().catch(function () {});
+      if (routeName() === 'admin/storage') renderStoragePage();
+    }
+    adminState.transferActive = active;
+    applyTransfers();
   }
 
   async function refreshSettingsOnly() {
@@ -6006,7 +6603,7 @@
     if (!state.dirs.some(function (d) { return d.id === ui.libraryDir; })) {
       ui.libraryDir = state.dirs[0] ? state.dirs[0].id : '';
     }
-    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
+    adminState.importSig = state.incoming.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress) + ':' + (j.remoteState || '') + ':' + (j.remoteError || ''); }).join('|');
     adminState.lastImport = Date.now();
     adminState.lastListeners = Date.now();
     applyAppearance();
@@ -6029,13 +6626,17 @@
       if (r === 'admin/import' && Date.now() - adminState.lastImport > 900) {
         var res = await api('/api/admin/import/status');
         var jobs = (res.jobs || []).map(adaptJob);
-        var sig = jobs.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress); }).join('|');
+        var sig = jobs.map(function (j) { return j.jobId + ':' + j.status + ':' + fmtPct(j.progress) + ':' + (j.remoteState || '') + ':' + (j.remoteError || ''); }).join('|');
         adminState.lastImport = Date.now();
         state.incoming = jobs;
         if (sig !== adminState.importSig && routeName() === 'admin/import' && ui.importTab === 'jobs') {
           adminState.importSig = sig;
           renderImport();
         }
+        return;
+      }
+      if (r === 'admin/storage' && Date.now() - adminState.lastTransfers > 1500) {
+        await refreshTransfers();
         return;
       }
       if (r.indexOf('admin') === 0 && Date.now() - adminState.lastListeners > 1800) {
@@ -6048,7 +6649,7 @@
     } catch (e) {
       if (e.status === 401) {
         state.loggedIn = false;
-        navigate('#/admin/login');
+        navigate('/admin/login');
       }
     }
   }
@@ -6061,7 +6662,8 @@
       language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheExtended: !!s.cacheExtended, cacheMode: s.cacheMode,
       playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
-      displayOrder: s.displayOrder, libraryColumns: s.libraryColumns, motion: s.motion !== false, showAdmin: s.showAdmin !== false,
+      displayOrder: s.displayOrder, libraryColumns: s.libraryColumns, originalsColumns: s.originalsColumns,
+      motion: s.motion !== false, showAdmin: s.showAdmin !== false,
       idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
       appearance: {
         mode: s.appearance.mode,
@@ -6071,17 +6673,14 @@
           family: s.appearance.font.family || DEFAULT_FONT_FAMILY,
           fileName: s.appearance.font.fileName || ''
         },
+        favicon: {
+          icon64: (s.appearance.favicon || {}).icon64 || '',
+          icon128: (s.appearance.favicon || {}).icon128 || '',
+          icon300: (s.appearance.favicon || {}).icon300 || ''
+        },
         dark: s.appearance.dark,
         light: s.appearance.light
-      },
-      storages: (s.storages || []).map(function (st) {
-        return {
-          id: st.id, name: st.name || '', type: st.type === 'r2' ? 's3' : st.type,
-          builtin: !!st.builtin, endpoint: st.endpoint || '', bucket: st.bucket || '', region: st.region || '',
-          accessKey: st.accessKey || '', secretKey: st.secretKey || '', url: st.url || '',
-          username: st.username || '', password: st.password || ''
-        };
-      })
+      }
     };
   }
 
@@ -6095,7 +6694,7 @@
       }
       return true;
     } catch (e) {
-      toast(e.message);
+      notifyError(e);
       try { await refreshSettingsOnly(); } catch (e2) { /* 保持当前界面 */ }
       if (routeName() === 'admin/settings') renderSettings();
       return false;
@@ -6115,7 +6714,7 @@
       toast(tr('settings.m194'));
       if (routeName() === 'admin/settings') renderSettings();
     } catch (e) {
-      toast(e.message);
+      notifyError(e);
     }
   }
 
@@ -6146,7 +6745,7 @@
       });
       await refreshStatus();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function queuePlayToggle() {
@@ -6155,7 +6754,7 @@
       await api('/api/admin/queue/' + action, { method: 'POST', body: {} });
       await refreshStatus();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function queueStop() {
@@ -6164,7 +6763,7 @@
       api('/api/admin/queue/stop', { method: 'POST', body: {} }).then(refreshStatus).then(function () {
         toast(tr('playback.m007'));
         render();
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -6174,7 +6773,7 @@
       await api('/api/admin/queue/append', { method: 'POST', body: { trackIds: entries.map(function (e) { return e.trackId; }) } });
       await refreshStatus();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function queueRemoveAt(idx) {
@@ -6199,7 +6798,7 @@
       await refreshStatus();
       toast(tr('queue.m041'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function queueClear() {
@@ -6208,7 +6807,7 @@
       api('/api/admin/queue/clear', { method: 'POST', body: {} }).then(refreshStatus).then(function () {
         toast(tr('queue.m045'));
         render();
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -6221,7 +6820,7 @@
       closeModal();
       toast(tr('queue.m031') + ' ' + pl.items.length + ' ' + tr('queue.m032'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function bindQueueDrag() {
@@ -6294,7 +6893,7 @@
       await refreshPlaylists();
       closeModal();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function deletePlaylist() {
@@ -6306,7 +6905,7 @@
         if (ui.playlistId === pl.id) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
         toast(tr('playlists.m032'));
         render();
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -6328,7 +6927,7 @@
       var extra = res.skipped ? '，' + tr('playlists.m079', { n: res.skipped }) : '';
       toast(tr('playlists.m038') + ' ' + (res.added || 0) + ' ' + tr('playlists.m039') + extra);
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function plToQueue() {
@@ -6357,7 +6956,7 @@
       closeModal();
       toast(tr('playlists.m058'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function removePlItem(idx) {
@@ -6370,7 +6969,7 @@
       closeModal();
       toast(tr('playlists.m059'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function selectedPlItemIDs() {
@@ -6392,7 +6991,7 @@
           toast(tr('playlists.m071', { n: res.removed || 0 }));
           render();
         });
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -6414,7 +7013,7 @@
     try {
       await api('/api/admin/playlists/' + pl.id + '/items', { method: 'PATCH', body: { itemIds: pl.items.map(function (it) { return it.id; }) } });
       render();
-    } catch (e) { toast(e.message); await refreshPlaylists(); render(); }
+    } catch (e) { notifyError(e); await refreshPlaylists(); render(); }
   }
 
   function applyPlSelection(ids) {
@@ -6468,7 +7067,7 @@
           ui.selAnchor.pl = null;
           render();
         }).catch(function (e) {
-          toast(e.message);
+          notifyError(e);
           refreshPlaylists().then(render);
         });
       }
@@ -6628,7 +7227,7 @@
       closeModal();
       toast(tr('library.m082'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function chooseOriginalUpload(id) {
@@ -6659,7 +7258,7 @@
         return;
       }
       await commitPreparedOriginal();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function openReplaceOriginalConfirm(info, prep) {
@@ -6682,23 +7281,31 @@
     var pending = ui.originalPrep;
     if (!pending) return;
     try {
-      await api('/api/admin/tracks/' + pending.trackId + '/original/commit', { method: 'POST', body: { token: pending.prep.token } });
+      var res = await api('/api/admin/tracks/' + pending.trackId + '/original/commit', { method: 'POST', body: { token: pending.prep.token } });
       ui.originalPrep = null;
       await refreshTracks();
-      toast(tr('library.m133'));
+      var track = res && res.track;
+      if (track && track.remoteState === 'pending') toast(tr('library.m204'));
+      else if (track && track.remoteState === 'failed') toast(track.remoteError || tr('library.m205'));
+      else toast(tr('library.m133'));
       openLibMore(pending.trackId);
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function removeOriginalAudio(id) {
     confirmBox(tr('library.m124'), tr('library.m134'), tr('library.m124'), true, function (ok) {
       if (!ok) return;
-      api('/api/admin/tracks/' + id + '/original', { method: 'DELETE' }).then(function () {
+      api('/api/admin/tracks/' + id + '/original', { method: 'DELETE' }).then(function (res) {
         return refreshTracks().then(function () {
-          toast(tr('library.m135'));
+          if (res && res.warning) {
+            toast(res.warning);
+            maybeOpenRemoteCleanup();
+          } else {
+            toast(tr('library.m135'));
+          }
           openLibMore(id);
         });
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -6712,7 +7319,84 @@
     return modalHead(tr('library.m153'), sub || tr('library.m180'));
   }
 
-  async function retranscodeTrack(id) {
+  function queuedTracksAmong(ids) {
+    return ids.filter(function (id) {
+      return state.queue.some(function (e) { return e.trackId === id; });
+    });
+  }
+
+  function guardQueueForRetranscode(ids, next) {
+    var queued = queuedTracksAmong(ids);
+    if (!queued.length) { next(); return; }
+    ui.retransQueue = { ids: ids, queued: queued, next: next };
+    var names = queued.map(function (id) {
+      var t = trackById(id);
+      return t ? t.title : id;
+    });
+    openModal(
+      retranscodeHead(tr('library.m200')) +
+      '<div class="modal-body"><p class="hint">' + esc(tr('library.m201', { names: names.join('、') })) + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="retrans-queue-remove">' + tr('library.m202') + '</button></div>'
+    );
+  }
+
+  async function retransQueueRemove() {
+    var info = ui.retransQueue;
+    if (!info) return;
+    try {
+      var items = state.queue.filter(function (e) { return info.queued.indexOf(e.trackId) < 0; });
+      await api('/api/admin/queue', {
+        method: 'PATCH',
+        body: { items: items.map(function (e) { return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '' }; }) }
+      });
+      await refreshStatus();
+      ui.retransQueue = null;
+      closeModal();
+      toast(tr('library.m203', { n: info.queued.length }));
+      info.next();
+    } catch (e) { notifyError(e); }
+  }
+
+  function transcodeBusy() {
+    return Object.keys(ui.transcodePending).length > 0;
+  }
+
+  async function pollTranscodes() {
+    if (ui.transcodePolling || !transcodeBusy()) return;
+    ui.transcodePolling = true;
+    try {
+      var res = await api('/api/admin/import/status');
+      var jobs = res.jobs || [];
+      var active = {};
+      jobs.forEach(function (j) {
+        if (!j.trackId || !ui.transcodePending[j.trackId]) return;
+        if (j.status === 'pending' || j.status === 'probing' || j.status === 'transcoding' || j.status === 'paused') {
+          active[j.trackId] = true;
+        }
+      });
+      var before = transcodeBusy();
+      var changed = false;
+      Object.keys(ui.transcodePending).forEach(function (id) {
+        if (!active[id]) { delete ui.transcodePending[id]; changed = true; }
+      });
+      if (changed) {
+        if (before && !transcodeBusy()) {
+          await Promise.all([refreshTracks(), refreshPlaylists()]);
+          if (routeName() === 'admin/library' || routeName() === 'admin/playlists') render();
+        }
+      }
+    } catch (e) {
+      // 轮询失败时保留锁定状态，等待下一次重试。
+    } finally {
+      ui.transcodePolling = false;
+    }
+  }
+
+  function retranscodeTrack(id) {
+    guardQueueForRetranscode([id], function () { retranscodeTrackForm(id); });
+  }
+
+  async function retranscodeTrackForm(id) {
     var track = trackById(id);
     if (!track) return;
     if (!track.originalKept) {
@@ -6782,11 +7466,12 @@
     try {
       await api('/api/admin/tracks/' + id + '/retranscode', { method: 'POST', body: { metadata: meta, bitrate: bitrate || 0 } });
       ui.retransMeta = null;
+      ui.transcodePending[id] = true;
       await Promise.all([refreshTracks(), refreshJobs()]);
       toast(tr('events.m021'));
       closeModal();
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function deleteTrack() {
@@ -6829,7 +7514,7 @@
       }
       renderRefsModal();
       toast(tr('library.m047'));
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   /* ---------- 导入动作 ---------- */
@@ -6838,7 +7523,7 @@
     try {
       await Promise.all([refreshJobs(), refreshIncomingFiles()]);
       if (routeName() === 'admin/import') renderImport();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function selectedJobIDs() {
@@ -6866,7 +7551,7 @@
       await refreshIncomingFiles();
       toast(tr('import.m091') + ' ' + (res.removed || 0) + ' ' + tr('import.m092'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function openImportDir() {
@@ -6899,7 +7584,7 @@
       toast(tr('import.m085'));
     } catch (e) {
       var err = $('#import-dir-error');
-      if (err) err.textContent = e.message;
+      if (err) err.textContent = errorText(e);
     }
   }
 
@@ -6912,7 +7597,7 @@
       ui.importTabAnim = true;
       toast(tr('import.m028') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function importDirOk() {
@@ -6950,7 +7635,7 @@
       await refreshJobs();
       toast(tr('import.m101', { n: res.paused || 0 }));
       renderImport();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function resumeAllImports() {
@@ -6959,7 +7644,7 @@
       await refreshJobs();
       toast(tr('import.m102', { n: res.resumed || 0 }));
       renderImport();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function retryImportUpload(idx) {
@@ -6970,7 +7655,7 @@
       await Promise.all([refreshJobs(), refreshTracks()]);
       toast(tr('import.m103'));
       renderImport();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function openImportPause() {
@@ -6999,7 +7684,7 @@
       await refreshJobs();
       toast(tr('import.m067', { n: res.paused || 0 }));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function importResume() {
@@ -7013,7 +7698,7 @@
       await refreshJobs();
       toast(tr('import.m068', { n: res.resumed || 0 }));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function openImportDelete() {
@@ -7045,7 +7730,7 @@
       await Promise.all([refreshJobs(), refreshIncomingFiles()]);
       toast(tr('import.m073', { n: res.deleted || 0 }));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function clearFinishedJobs() {
@@ -7059,7 +7744,7 @@
           toast(tr('import.m076', { n: res.removed || 0 }));
           render();
         });
-      }).catch(function (e) { toast(e.message); });
+      }).catch(function (e) { notifyError(e); });
     });
   }
 
@@ -7071,7 +7756,7 @@
       await refreshJobs();
       toast(tr('import.m033'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function uploadStatusText(item) {
@@ -7171,7 +7856,7 @@
         updateUploadRow(run, i);
         if (e.status === 401) {
           unauthorized = true;
-          navigate('#/admin/login');
+          navigate('/admin/login');
           break;
         }
         continue;
@@ -7194,7 +7879,7 @@
       await Promise.all([refreshIncomingFiles(), refreshJobs()]);
       if (run.done && routeName() === 'admin/import') ui.importTab = 'incoming';
       if (routeName() === 'admin/import') renderImport();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   function importUpload() {
@@ -7260,7 +7945,7 @@
       state.admin.username = username;
       toast(tr('events.m032'));
       render();
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   async function kickListener(id) {
@@ -7270,7 +7955,7 @@
       await refreshListeners();
       render();
       toast(tr('events.m023'));
-    } catch (e) { toast(e.message); }
+    } catch (e) { notifyError(e); }
   }
 
   /* ---------- 存储与素材 ---------- */
@@ -7283,7 +7968,7 @@
     var type = ($('#st-type') || {}).value || 's3';
     var err = $('#storage-error');
     if (isNew) {
-      if (!/^[a-z][a-z_]*$/.test(id) || id.length > 24) {
+      if (!/^[a-z][a-z0-9_]*$/.test(id) || id.length > 24) {
         if (err) err.textContent = 'id ' + tr('settings.m128');
         return;
       }
@@ -7294,66 +7979,138 @@
     } else {
       id = ui.storageEditId;
     }
-    var st = isNew ? storageDefaults(id, name, type, false) : storageById(id);
-    st.name = name;
-    st.type = type;
-    st.endpoint = (($('#st-endpoint') || {}).value || '').trim();
-    st.bucket = (($('#st-bucket') || {}).value || '').trim();
-    st.region = (($('#st-region') || {}).value || '').trim();
-    st.accessKey = (($('#st-ak') || {}).value || '').trim();
-    st.secretKey = ($('#st-sk') || {}).value || '';
-    st.url = (($('#st-url') || {}).value || '').trim();
-    st.username = (($('#st-user') || {}).value || '').trim();
-    st.password = ($('#st-pass') || {}).value || '';
-    if (isNew) state.settings.storages.push(st);
-    var ok = await persistSettingsNow();
-    if (!ok) { if (err) err.textContent = tr('settings.m196'); return; }
-    closeModal();
-    render();
-    toast(isNew ? tr('settings.m130') : tr('settings.m131'));
+    var form = readStorageForm(isNew ? storageDefaults(id, name, type, false) : storageById(id));
+    var payload = {
+      name: form.name, type: form.type, endpoint: form.endpoint, bucket: form.bucket,
+      region: form.region, accessKey: form.accessKey, secretKey: form.secretKey,
+      url: form.url, username: form.username, password: form.password
+    };
+    if (isNew) {
+      payload.id = id;
+    } else {
+      payload.clearSecret = !!(document.getElementById('st-clear-secret') || {}).checked;
+      payload.clearPassword = !!(document.getElementById('st-clear-pass') || {}).checked;
+    }
+    try {
+      var res = isNew
+        ? await api('/api/admin/storages', { method: 'POST', body: payload })
+        : await api('/api/admin/storages/' + encodeURIComponent(id), { method: 'PATCH', body: payload });
+      await refreshSettingsOnly();
+      closeModal();
+      render();
+      var warnings = (res && res.warnings) || [];
+      toast(warnings.length ? warnings.join(' ') : (isNew ? tr('settings.m130') : tr('settings.m131')));
+    } catch (e) {
+      if (err) err.textContent = e.detail ? e.message + '\n' + e.detail : e.message;
+    }
   }
 
-  function deleteStorage(id) {
+  async function deleteStorage(id) {
     var s = storageById(id);
     if (!s || s.builtin || s.type === 'local') return;
-    confirmBox(tr('settings.m132'), tr('settings.m133'), tr('settings.m134'), true, function (ok) {
-      if (!ok) return;
-      state.settings.storages = state.settings.storages.filter(function (x) { return x.id !== id; });
-      if (state.settings.keepOriginalStorage === id) state.settings.keepOriginalStorage = 'local';
-      persistSettingsNow().then(function (saved) {
-        if (saved) {
-          render();
-          toast(tr('settings.m135'));
-        }
-      });
-    });
-  }
-
-  async function openRemoteCleanup() {
-    var items;
+    var res;
     try {
-      var res = await api('/api/admin/storage-cleanup', { timeoutMs: 12000 });
-      items = res.items || [];
-    } catch (e) {
-      showErrorDetail(e);
+      res = await api('/api/admin/storages/' + encodeURIComponent(id) + '/sources', { timeoutMs: 15000 });
+    } catch (e) { notifyError(e); return; }
+    var items = res.items || [];
+    if (!items.length) {
+      confirmBox(tr('settings.m132'), tr('settings.m133'), tr('settings.m134'), true, function (ok) {
+        if (!ok) return;
+        deleteStorageDirect(id, '');
+      });
       return;
     }
-    var rows = items.length ? items.map(function (item) {
-      return '<div class="ref-item"><div class="grow"><b>' + esc(item.title || item.trackId) + '</b><span style="display:block">' + esc(item.storageId) + ' / ' + esc(item.objectKey || '-') + '</span><span style="display:block">' + esc(item.lastError) + '</span></div>' +
-        '<div class="set-actions"><button class="btn btn-sm" data-action="cleanup-retry" data-id="' + item.id + '">' + tr('settings.m207') + '</button><button class="btn btn-sm btn-danger" data-action="cleanup-force" data-id="' + item.id + '">' + tr('settings.m208') + '</button></div></div>';
-    }).join('') : '<p class="hint">' + tr('settings.m206') + '</p>';
+    var targets = state.settings.storages.filter(function (item) { return item.id !== id; });
+    var options = targets.map(function (item) {
+      return '<option value="' + esc(item.id) + '">' + esc(storageLabel(item)) + ' (' + esc(item.id) + ')</option>';
+    }).join('');
     openModal(
-      modalHead(tr('settings.m205'), tr('settings.m209')) +
-      '<div class="modal-body">' + rows + '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button></div>',
-      true
+      modalHead(tr('settings.m132'), esc(storageLabel(s))) +
+      '<div class="modal-body">' +
+      '<p class="hint">' + tr('storage.m057', { n: items.length }) + '</p>' +
+      (targets.length ? '<div class="field"><label for="st-del-target">' + tr('storage.m060') + '</label><select class="select" id="st-del-target">' + options + '</select></div>' : '') +
+      '</div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button>' +
+      (targets.length ? '<button class="btn btn-primary" data-action="storage-delete-migrate" data-id="' + esc(id) + '">' + tr('storage.m058') + '</button>' : '') +
+      '<button class="btn btn-danger" data-action="storage-delete-purge" data-id="' + esc(id) + '">' + tr('storage.m059') + '</button></div>'
     );
   }
 
+  async function migrateStorageThenDelete(id) {
+    var select = document.getElementById('st-del-target');
+    if (!select || !select.value) return;
+    try {
+      var res = await api('/api/admin/storages/' + encodeURIComponent(id) + '?mode=migrate&target=' + encodeURIComponent(select.value), { method: 'DELETE', timeoutMs: 40000 });
+      closeModal();
+      toast(res.retiring ? tr('storage.m061') : tr('settings.m135'));
+      await Promise.all([refreshSettingsOnly(), refreshTransfers(), refreshTracks()]);
+      render();
+    } catch (e) { notifyError(e); }
+  }
+
+  function purgeStorageThenDelete(id) {
+    confirmBox(tr('settings.m132'), tr('storage.m062'), tr('storage.m059'), true, function (ok) {
+      if (!ok) return;
+      (async function () {
+        try {
+          var res = await api('/api/admin/storages/' + encodeURIComponent(id) + '?mode=purge', { method: 'DELETE', timeoutMs: 60000 });
+          closeModal();
+          toast(tr('storage.m063'));
+          await Promise.all([refreshSettingsOnly(), refreshTracks()]);
+          render();
+        } catch (e) { notifyError(e); }
+      })();
+    });
+  }
+
+  function deleteStorageDirect(id, query) {
+    api('/api/admin/storages/' + encodeURIComponent(id) + (query || ''), { method: 'DELETE' }).then(function () {
+      return refreshSettingsOnly().then(function () {
+        render();
+        toast(tr('settings.m135'));
+      });
+    }).catch(function (e) { notifyError(e); });
+  }
+
+  async function refreshCleanup() {
+    var res = await api('/api/admin/storage-cleanup', { timeoutMs: 12000 });
+    adminState.cleanup = res.items || [];
+    var ids = {};
+    adminState.cleanup.forEach(function (item) { ids[String(item.id)] = true; });
+    Object.keys(ui.cleanupSelected).forEach(function (id) { if (!ids[id]) delete ui.cleanupSelected[id]; });
+  }
+
+  function goStorageTab(tab) {
+    if (tab !== 'files') {
+      ui.origSelected = {};
+      ui.batchMode.orig = false;
+      ui.selAnchor.orig = null;
+    }
+    if (tab !== 'transfers') {
+      ui.transferSelected = {};
+      ui.batchMode.transfer = false;
+      ui.selAnchor.transfer = null;
+    }
+    if (tab !== 'cleanup') {
+      ui.cleanupSelected = {};
+      ui.batchMode.cleanup = false;
+      ui.selAnchor.cleanup = null;
+    }
+    ui.storageTab = tab;
+    ui.storageTabAnim = true;
+    if (routeName() !== 'admin/storage') {
+      navigate('/admin/storage');
+      return;
+    }
+    if (tab === 'cleanup') {
+      refreshCleanup().then(function () { renderStoragePage(); }).catch(function (e) { notifyError(e); });
+    } else {
+      renderStoragePage();
+    }
+  }
+
   function maybeOpenRemoteCleanup() {
-    api('/api/admin/storage-cleanup', { timeoutMs: 12000 }).then(function (res) {
-      if (res.items && res.items.length) openRemoteCleanup();
-    }).catch(function () { /* 忽略 */ });
+    goStorageTab('cleanup');
   }
 
   async function retryRemoteCleanup(id, button) {
@@ -7366,7 +8123,8 @@
     try {
       await api('/api/admin/storage-cleanup/' + id + '/retry', { method: 'POST', body: {}, timeoutMs: 20000 });
       toast(tr('settings.m211'));
-      openRemoteCleanup();
+      await refreshCleanup();
+      renderStoragePage();
     } catch (e) {
       showErrorDetail(e);
       if (button) {
@@ -7376,14 +8134,38 @@
     }
   }
 
-  function forceRemoteCleanup(id) {
-    confirmBox(tr('settings.m208'), tr('settings.m209'), tr('settings.m208'), true, function (ok) {
+  function cleanupSelectedIds() {
+    return Object.keys(ui.cleanupSelected).map(function (id) { return Number(id); });
+  }
+
+  async function retryCleanupBulk(ids) {
+    try {
+      var res = await api('/api/admin/storage-cleanup/retry', { method: 'POST', body: { ids: ids || [] }, timeoutMs: 60000 });
+      toast(tr('storage.m095', { done: res.done || 0, failed: res.failed || 0 }));
+      await refreshCleanup();
+      renderStoragePage();
+    } catch (e) { showErrorDetail(e); }
+  }
+
+  function removeCleanupBulk(ids) {
+    if (!ids.length) return;
+    confirmBox(tr('storage.m091'), tr('storage.m088'), tr('storage.m091'), true, function (ok) {
       if (!ok) return;
-      api('/api/admin/storage-cleanup/' + id, { method: 'DELETE', timeoutMs: 12000 }).then(function () {
-        toast(tr('settings.m210'));
-        openRemoteCleanup();
+      api('/api/admin/storage-cleanup/remove', { method: 'POST', body: { ids: ids }, timeoutMs: 20000 }).then(async function (res) {
+        toast(tr('storage.m096', { n: res.removed || 0 }));
+        await refreshCleanup();
+        if (!cleanupItems().length) {
+          ui.batchMode.cleanup = false;
+          ui.cleanupSelected = {};
+          ui.selAnchor.cleanup = null;
+        }
+        renderStoragePage();
       }).catch(function (e) { showErrorDetail(e); });
     });
+  }
+
+  function forceRemoteCleanup(id) {
+    removeCleanupBulk([id]);
   }
 
   async function testStorage(id) {
@@ -7443,17 +8225,240 @@
     }
   }
 
-  async function syncStorage(id) {
+  function storageName(id) {
+    var found = storageByIdIn(state.settings.storages, id);
+    return found ? storageLabel(found) : (id || tr('storage.m017'));
+  }
+
+  function storageTransferText(summary) {
+    return tr('settings.m223', {
+      pending: summary.pending || 0,
+      running: summary.running || 0,
+      failed: summary.failed || 0,
+      done: summary.done || 0
+    });
+  }
+
+  function transferKindLabel(kind) {
+    return (kind === 'migrate' || kind === 'move') ? tr('storage.m015') : tr('storage.m016');
+  }
+
+  function transferStateLabel(state) {
+    if (state === 'running') return tr('storage.m019');
+    if (state === 'failed') return tr('storage.m020');
+    if (state === 'done') return tr('storage.m103');
+    return tr('storage.m018');
+  }
+
+  function transferStateClass(state) {
+    if (state === 'failed') return 'badge-danger';
+    if (state === 'running') return 'badge-warn';
+    if (state === 'done') return 'badge-ok';
+    return 'badge-dim';
+  }
+
+  function skipReasonLabel(code) {
+    var labels = {
+      no_local_original: tr('storage.m021'),
+      already_on_target: tr('storage.m022'),
+      not_on_source: tr('storage.m023'),
+      already_queued: tr('storage.m024'),
+      no_original: tr('storage.m077'),
+      queue_error: tr('storage.m025')
+    };
+    return labels[code] || code;
+  }
+
+  function transferRowHTML(it) {
+    var source = (it.kind === 'migrate' || it.kind === 'move') ? storageName(it.sourceStorage) : tr('storage.m017');
+    var target = storageName(it.targetStorage);
+    var pct = it.sizeBytes ? Math.min(100, Math.round((it.transferredBytes || 0) * 100 / it.sizeBytes)) : 0;
+    var progress = it.sizeBytes && it.state !== 'failed' ? ' / ' + pct + '%' : '';
+    var checked = !!ui.transferSelected[String(it.id)];
+    return '<div class="ref-item transfer-row' + (checked ? ' selected' : '') + '" data-sel-key="transfer" data-sel-id="' + it.id + '" role="option" aria-selected="' + (checked ? 'true' : 'false') + '">' +
+      '<label class="sel-box"><input type="checkbox" data-sel-check="transfer" data-sel-id="' + it.id + '"' + (checked ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label><div class="grow">' +
+      '<b>' + esc(it.title || it.trackId) + '</b>' +
+      '<span class="transfer-dir">' + esc(source) + ' → ' + esc(target) + '</span>' +
+      '<span>' + transferKindLabel(it.kind) + ' / <span class="badge ' + transferStateClass(it.state) + '">' + transferStateLabel(it.state) + '</span>' + progress + '</span>' +
+      (it.lastError ? '<span class="transfer-error">' + esc(it.lastError) + '</span>' : '') +
+      '</div></div>';
+  }
+
+  function transferRowsHTML(items) {
+    if (!items.length) return '<p class="hint">' + tr('settings.m231') + '</p>';
+    return items.map(transferRowHTML).join('');
+  }
+
+  function applyTransfers() {
+    var summary = state.transfersSummary || {};
+    var before = selCount('transfer');
+    var ids = {};
+    (state.transfers || []).forEach(function (it) { ids[String(it.id)] = true; });
+    Object.keys(ui.transferSelected).forEach(function (id) { if (!ids[id]) delete ui.transferSelected[id]; });
+    var summaryEl = document.getElementById('transfer-summary');
+    if (summaryEl) summaryEl.textContent = storageTransferText(summary);
+    var pausedEl = document.getElementById('transfer-paused');
+    if (pausedEl) pausedEl.style.display = state.transfersPaused ? '' : 'none';
+    var actionsEl = document.getElementById('transfer-actions');
+    if (actionsEl) actionsEl.innerHTML = transferActionButtonsHTML(summary, state.transfersPaused);
+    var listEl = document.getElementById('transfer-list');
+    if (listEl) listEl.innerHTML = transferRowsHTML(state.transfers || []);
+    if (ui.batchMode.transfer && before !== selCount('transfer')) syncBatchbar('transfer');
+  }
+
+  async function toggleTransferPause() {
     try {
-      var res = await api('/api/admin/storages/' + id + '/sync', { method: 'POST', body: {} });
-      var text = tr('events.m005') + ' ' + (res.synced || 0) + ' ' + tr('events.m006');
-      if (res.failed) text += '，' + (res.failed || 0) + ' ' + tr('events.m037');
-      toast(text);
-      await refreshTracks();
-      render();
-    } catch (e) {
-      toast(e.message);
+      await api('/api/admin/transfers/' + (state.transfersPaused ? 'resume' : 'pause'), { method: 'POST', body: {}, timeoutMs: 20000 });
+      await refreshTransfers();
+    } catch (e) { notifyError(e); }
+  }
+
+  function openRemoveTransfers() {
+    var ids = Object.keys(ui.transferSelected).filter(function (id) { return ui.transferSelected[id]; });
+    if (!ids.length) { toast(tr('storage.m050')); return; }
+    ui.transferRemoveIds = ids;
+    openModal(
+      modalHead(tr('storage.m046'), tr('storage.m049', { n: ids.length })) +
+      '<div class="modal-body"><p class="hint">' + tr('storage.m049', { n: ids.length }) + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="transfer-remove-confirm">' + tr('storage.m046') + '</button></div>'
+    );
+  }
+
+  async function removeSelectedTransfers() {
+    var ids = ui.transferRemoveIds || [];
+    if (!ids.length) return;
+    try {
+      var res = await api('/api/admin/transfers/remove', { method: 'POST', body: { ids: ids.map(Number) }, timeoutMs: 40000 });
+      ui.transferRemoveIds = null;
+      ui.transferSelected = {};
+      ui.batchMode.transfer = false;
+      ui.selAnchor.transfer = null;
+      syncBatchbar('transfer');
+      closeModal();
+      toast(tr('storage.m047', { n: res.removed || 0 }));
+      await Promise.all([refreshTransfers(), refreshTracks()]);
+    } catch (e) { notifyError(e); }
+  }
+
+  function remoteStorages() {
+    return state.settings.storages.filter(function (s) {
+      return !s.builtin && s.type !== 'local';
+    });
+  }
+
+  function originalsSelectedIds() {
+    return Object.keys(ui.origSelected).filter(function (id) { return ui.origSelected[id]; });
+  }
+
+  function openOriginalsMove(ids) {
+    if (!ids || !ids.length) ids = originalsSelectedIds();
+    if (!ids.length) { toast(tr('storage.m078')); return; }
+    ui.origMoveIds = ids;
+    var options = state.settings.storages.map(function (s) {
+      return '<option value="' + esc(s.id) + '">' + esc(storageLabel(s)) + ' (' + esc(s.id) + ')</option>';
+    }).join('');
+    openModal(
+      modalHead(tr('storage.m080'), tr('storage.m079', { n: ids.length })) +
+      '<div class="modal-body"><div class="field"><label for="orig-move-target">' + tr('storage.m081') + '</label><select class="select" id="orig-move-target">' + options + '</select>' +
+      '<span class="hint">' + tr('storage.m098') + '</span></div></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="orig-move-confirm">' + tr('storage.m075') + '</button></div>'
+    );
+  }
+
+  async function confirmOriginalsMove() {
+    var ids = ui.origMoveIds || [];
+    var target = $('#orig-move-target');
+    if (!ids.length || !target || !target.value) return;
+    try {
+      var res = await api('/api/admin/originals/move', { method: 'POST', body: { trackIds: ids, targetStorage: target.value }, timeoutMs: 30000 });
+      ui.origMoveIds = null;
+      ui.origSelected = {};
+      ui.batchMode.orig = false;
+      closeModal();
+      if (res.queued) toast(tr('storage.m082', { n: res.queued }));
+      else if (res.skipped) toast(tr('storage.m083', { n: res.skipped }));
+      await Promise.all([refreshTransfers(), refreshTracks(), refreshCleanup().catch(function () {})]);
+      goStorageTab('transfers');
+    } catch (e) { notifyError(e); }
+  }
+
+  function removeOriginals(ids) {
+    if (!ids || !ids.length) ids = originalsSelectedIds();
+    if (!ids.length) { toast(tr('storage.m078')); return; }
+    confirmBox(tr('storage.m084', { n: ids.length }), tr('storage.m085'), tr('storage.m076'), true, function (ok) {
+      if (!ok) return;
+      api('/api/admin/originals/remove', { method: 'POST', body: { trackIds: ids }, timeoutMs: 60000 }).then(async function (res) {
+        ui.origSelected = {};
+        ui.batchMode.orig = false;
+        await Promise.all([refreshTracks(), refreshTransfers(), refreshCleanup().catch(function () {})]);
+        if (res.warnings && res.warnings.length) {
+          toast(res.warnings[0]);
+          goStorageTab('cleanup');
+          return;
+        }
+        toast(tr('storage.m086', { n: res.removed || 0 }));
+        renderStoragePage();
+      }).catch(function (e) { notifyError(e); });
+    });
+  }
+
+  function showEnqueueResult(title, res) {
+    var reasons = res.skipReasons || {};
+    var codes = Object.keys(reasons);
+    if (!codes.length) {
+      toast(tr('storage.m033', { queued: res.queued || 0 }));
+      return;
     }
+    var rows = codes.map(function (code) {
+      return '<div class="kv-row"><span>' + esc(skipReasonLabel(code)) + '</span><b>' + reasons[code] + '</b></div>';
+    }).join('');
+    openModal(
+      modalHead(title, tr('storage.m034', { queued: res.queued || 0, skipped: res.skipped || 0 })) +
+      '<div class="modal-body"><div class="kv-list">' + rows + '</div></div>' +
+      '<div class="modal-foot"><button class="btn btn-primary" data-action="modal-close">' + tr('library.m079') + '</button></div>'
+    );
+  }
+
+  async function retryAllTransfers() {
+    try {
+      var res = await api('/api/admin/transfers/retry', { method: 'POST', body: {}, timeoutMs: 20000 });
+      toast(tr('storage.m035', { n: res.queued || 0 }));
+      await refreshTransfers();
+    } catch (e) { notifyError(e); }
+  }
+
+  function openClearTransfers() {
+    openModal(
+      modalHead(tr('storage.m012'), tr('storage.m040')) +
+      '<div class="modal-body"><p class="hint">' + tr('storage.m037') + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="transfer-clear-confirm">' + tr('storage.m012') + '</button></div>'
+    );
+  }
+
+  async function clearAllTransfers() {
+    try {
+      var res = await api('/api/admin/transfers/clear-failed', { method: 'POST', body: {}, timeoutMs: 20000 });
+      closeModal();
+      toast(tr('storage.m038', { n: res.removed || 0 }));
+      await Promise.all([refreshTransfers(), refreshTracks()]);
+    } catch (e) { notifyError(e); }
+  }
+
+  function openClearDoneTransfers() {
+    openModal(
+      modalHead(tr('storage.m106')) +
+      '<div class="modal-body"><p class="hint">' + tr('storage.m107') + '</p></div>' +
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="transfer-clear-done-confirm">' + tr('storage.m106') + '</button></div>'
+    );
+  }
+
+  async function clearDoneTransfers() {
+    try {
+      var res = await api('/api/admin/transfers/clear-done', { method: 'POST', body: {}, timeoutMs: 20000 });
+      closeModal();
+      toast(tr('storage.m108', { n: res.removed || 0 }));
+      await Promise.all([refreshTransfers(), refreshTracks()]);
+    } catch (e) { notifyError(e); }
   }
 
   async function uploadAsset(kind, file) {
@@ -7479,7 +8484,7 @@
           url = uploaded.url;
           f.fileName = ui.fontFile.name;
           ui.fontFile = null;
-        } catch (e) { toast(e.message); return; }
+        } catch (e) { notifyError(e); return; }
       }
       if (!url && !f.dataUrl) { toast(tr('fontbg.m002')); return; }
       f.url = url;
@@ -7495,7 +8500,7 @@
           var mirrored = await api('/api/admin/assets/font-url', { method: 'POST', body: { url: fontURL } });
           f.url = mirrored.url;
           f.source = 'url';
-        } catch (e) { toast(e.message); return; }
+        } catch (e) { notifyError(e); return; }
       } else {
         f.url = fontURL;
       }
@@ -7505,6 +8510,48 @@
     if (!saved) return;
     render();
     toast(tr('fontbg.m005'));
+  }
+
+  async function saveFaviconSettings() {
+    var f = state.settings.appearance.favicon;
+    var slots = [['favicon-64', 'icon64'], ['favicon-128', 'icon128'], ['favicon-300', 'icon300']];
+    var changed = false;
+    for (var i = 0; i < slots.length; i++) {
+      var input = $('#' + slots[i][0]);
+      var file = input && input.files ? input.files[0] : null;
+      if (!file) continue;
+      try {
+        var uploaded = await uploadAsset('icon', file);
+        f[slots[i][1]] = uploaded.url;
+        changed = true;
+      } catch (e) { notifyError(e); return; }
+    }
+    if (!changed) { toast(tr('settings.m244')); return; }
+    if (!(await persistSettingsNow())) return;
+    applyAppearance();
+    render();
+    toast(tr('settings.m243'));
+  }
+
+  async function clearFaviconSlot(key) {
+    if (!state.settings.appearance.favicon[key]) return;
+    state.settings.appearance.favicon[key] = '';
+    if (!(await persistSettingsNow())) return;
+    applyAppearance();
+    render();
+    toast(tr('settings.m243'));
+  }
+
+  async function resetFavicon() {
+    var f = state.settings.appearance.favicon;
+    if (!f.icon64 && !f.icon128 && !f.icon300) return;
+    f.icon64 = '';
+    f.icon128 = '';
+    f.icon300 = '';
+    if (!(await persistSettingsNow())) return;
+    applyAppearance();
+    render();
+    toast(tr('settings.m245'));
   }
 
   async function applyBg() {
@@ -7519,7 +8566,7 @@
         value = uploaded.url;
         ui.bgFile = null;
         ui.bgDraft = value;
-      } catch (e) { toast(e.message); return; }
+      } catch (e) { notifyError(e); return; }
     } else {
       var input = $('#bg-url');
       value = (input ? input.value : '').trim();
@@ -7535,15 +8582,12 @@
 
   /* ---------- 启动 ---------- */
 
-  normalizeAdminPath();
+  migrateLegacyRoute();
   applyAppearance();
   bindPlayIdle();
 
   async function boot() {
     cacheHandleBoot();
-    if (!location.hash) {
-      try { history.replaceState(null, '', '#/play'); } catch (e) { location.hash = '#/play'; }
-    }
     try {
       var data = await api('/api/bootstrap');
       state.admin.setup = !!data.setup;
@@ -7554,20 +8598,21 @@
       state.booted = true;
       var r = routeName();
       if (!data.setup) {
-        if (r !== 'admin/setup') { navigate('#/admin/setup'); return; }
+        if (r !== 'admin/setup') { navigate('/admin/setup'); return; }
         render();
         return;
       }
       if (data.setup && r === 'admin/setup') {
-        navigate('#/admin/queue');
+        navigate('/admin/queue');
         return;
       }
       if (r.indexOf('admin') === 0 && !data.authenticated) {
-        navigate('#/admin/login');
+        navigate('/admin/login');
         return;
       }
       if (r.indexOf('admin') === 0 && data.authenticated && typeof refreshAdmin === 'function') {
         await refreshAdmin();
+        if (r === 'admin/storage') await refreshTransfers();
       }
       if (r === 'play') await pingPlay();
       ui.route = r;
@@ -7595,6 +8640,7 @@
         if (playCounter % 2 === 0) pingPlay();
       } else if (r.indexOf('admin') === 0 && state.loggedIn && typeof pollAdmin === 'function') {
         pollAdmin();
+        pollTranscodes();
       }
     }, 1000);
   }

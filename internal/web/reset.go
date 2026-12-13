@@ -1,7 +1,6 @@
 package web
 
 import (
-	"errors"
 	"log/slog"
 	"net/http"
 
@@ -33,7 +32,7 @@ func (s *Server) handleFactoryReset(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	_, hash, err := s.store.AdminCredentials(ctx)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取账号失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取账号失败。", err.Error())
 		return
 	}
 	if !auth.VerifyPassword(hash, body.Password) {
@@ -41,19 +40,16 @@ func (s *Server) handleFactoryReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	wasStarted := s.stopServices()
-	if err := maintenance.Reset(ctx, s.cfg, s.store, maintenance.ResetOptions{
+	report, err := maintenance.Reset(ctx, s.cfg, s.store, maintenance.ResetOptions{
 		PurgeLocalOriginals:  body.PurgeLocalOriginals,
 		PurgeRemoteOriginals: body.PurgeRemoteOriginals,
-	}); err != nil {
+	})
+	if err != nil {
 		if wasStarted {
 			_ = s.restartServices(ctx)
 		}
-		if errors.Is(err, maintenance.ErrRemotePurge) {
-			writeError(w, http.StatusBadGateway, "remote_purge_failed", "远端源文件清理失败："+err.Error())
-			return
-		}
 		slog.Error("factory reset failure", "error", err)
-		writeError(w, http.StatusInternalServerError, "reset_failed", "清空数据失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "reset_failed", "清空数据失败。", err.Error())
 		return
 	}
 	var restartErr error
@@ -61,7 +57,10 @@ func (s *Server) handleFactoryReset(w http.ResponseWriter, r *http.Request) {
 		restartErr = s.restartServices(ctx)
 	}
 	clearAdminCookie(w)
-	response := map[string]any{"ok": true}
+	response := map[string]any{"ok": true, "remoteDeleted": report.RemoteDeleted, "remoteFailed": report.RemoteFailed}
+	if len(report.Warnings) > 0 {
+		response["warnings"] = report.Warnings
+	}
 	if restartErr != nil {
 		slog.Error("restart services after reset", "error", restartErr)
 		response["warning"] = "数据已清空，但服务重启失败，请重启进程。"

@@ -77,7 +77,8 @@ python3 -m http.server 8137
 ## 关于
 
 - 仓库地址：`https://github.com/csdeTR/tinymr`。
-- 参考项目包含 cheatsnake/airstation、hls.js、SortableJS、ffmpeg、modernc.org/sqlite、minio-go、MiSans、Go、SQLite。
+- 核心结构参考 cheatsnake/airstation：上传转码、资料库、播放列表、队列与 HLS 推流。
+- 第三方组件包含 hls.js、SortableJS、ffmpeg、modernc.org/sqlite、minio-go、MiSans、Go、SQLite。
 
 ## 视觉约束
 

@@ -17,6 +17,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
+	"github.com/csdeTR/tinymr/internal/transfer"
 )
 
 type Metadata struct {
@@ -146,6 +147,23 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 	if err != nil {
 		return catalog.Track{}, err
 	}
+	held := false
+	if s.transfers != nil {
+		if err := s.transfers.Hold(ctx, []string{trackID}); err != nil {
+			return catalog.Track{}, err
+		}
+		held = true
+		track, err = s.catalog.Track(ctx, trackID)
+		if err != nil {
+			return catalog.Track{}, err
+		}
+	}
+	committed := false
+	defer func() {
+		if held && !committed {
+			s.transfers.Release(context.WithoutCancel(ctx), []string{trackID})
+		}
+	}()
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
 		return catalog.Track{}, err
@@ -162,111 +180,124 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 		return catalog.Track{}, err
 	}
 	ext := strings.ToLower(filepath.Ext(staging.OriginalName))
+	target := filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return catalog.Track{}, err
+	}
+	backup := ""
+	if _, err := os.Stat(target); err == nil {
+		backup = filepath.Join(s.cfg.DataDir, "tmp", "orig-backup-"+catalog.NewID())
+		if err := os.Rename(target, backup); err != nil {
+			return catalog.Track{}, err
+		}
+	}
+	if err := os.Rename(staging.Path, target); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, target)
+		}
+		return catalog.Track{}, err
+	}
 	updated := track
 	updated.SourceSHA256 = staging.SHA256
 	updated.OriginalSizeBytes = staging.SizeBytes
 	updated.OriginalName = staging.OriginalName
 	updated.OriginalKept = true
 	updated.OriginalStorage = storageID
-	if storage.Type == "local" {
-		target := filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
-		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			return catalog.Track{}, err
-		}
-		backup := ""
-		if _, err := os.Stat(target); err == nil {
-			backup = filepath.Join(s.cfg.DataDir, "tmp", "orig-backup-"+catalog.NewID())
-			if err := os.Rename(target, backup); err != nil {
-				return catalog.Track{}, err
-			}
-		}
-		if err := os.Rename(staging.Path, target); err != nil {
-			if backup != "" {
-				_ = os.Rename(backup, target)
-			}
-			return catalog.Track{}, err
-		}
-		updated.OriginalPath = target
-		updated.OriginalKey = ""
-		updated.RemoteSynced = false
-		if err := s.catalog.UpdateOriginal(ctx, updated); err != nil {
-			_ = os.Remove(target)
-			if backup != "" {
-				_ = os.Rename(backup, target)
-			}
-			return catalog.Track{}, err
-		}
+	updated.OriginalPath = target
+	updated.OriginalKey = ""
+	updated.RemoteSynced = false
+	updated.RemoteState = ""
+	updated.RemoteError = ""
+	if storage.Type != "local" {
+		updated.RemoteState = "pending"
+	}
+	if err := s.catalog.UpdateOriginal(ctx, updated); err != nil {
+		_ = os.Remove(target)
 		if backup != "" {
-			_ = os.Remove(backup)
+			_ = os.Rename(backup, target)
 		}
-	} else {
-		file, err := os.Open(staging.Path)
-		if err != nil {
-			return catalog.Track{}, err
-		}
-		key := "originals/" + trackID + "/original" + ext
-		client, err := remote.New(storage)
-		if err != nil {
-			file.Close()
-			return catalog.Track{}, err
-		}
-		err = client.Put(ctx, key, file, staging.SizeBytes, contentTypeForName(key))
-		file.Close()
-		if err != nil {
-			return catalog.Track{}, err
-		}
-		updated.OriginalPath = ""
-		updated.OriginalKey = key
-		updated.RemoteSynced = true
-		if err := s.catalog.UpdateOriginal(ctx, updated); err != nil {
-			_ = client.Delete(context.WithoutCancel(ctx), key)
-			return catalog.Track{}, err
-		}
+		return catalog.Track{}, err
+	}
+	committed = true
+	if backup != "" {
+		_ = os.Remove(backup)
 	}
 	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM originals_staging WHERE token = ?`, token)
 	_ = os.Remove(staging.Path)
-	if track.OriginalPath != "" && track.OriginalPath != updated.OriginalPath {
+	if track.OriginalPath != "" && track.OriginalPath != target {
 		_ = os.Remove(track.OriginalPath)
 	}
-	if track.OriginalStorage != "" && track.OriginalStorage != "local" && track.OriginalKey != "" &&
-		(track.OriginalStorage != storageID || track.OriginalKey != updated.OriginalKey) {
-		if oldStorage, err := findStorage(cfg, track.OriginalStorage); err == nil && oldStorage.Type != "local" {
-			if client, err := remote.New(oldStorage); err == nil {
-				_ = client.Delete(context.WithoutCancel(ctx), track.OriginalKey)
+
+	oldStorageID := track.OriginalStorage
+	oldKey := track.OriginalKey
+	targetKey := "originals/" + trackID + "/original" + ext
+	if storage.Type == "local" {
+		if s.transfers != nil {
+			s.transfers.RemoveTrack(context.WithoutCancel(ctx), trackID)
+		}
+		if oldStorageID != "" && oldStorageID != "local" && oldKey != "" {
+			if err := s.deleteRemoteStorageKey(ctx, oldStorageID, oldKey); err != nil && !errors.Is(err, remote.ErrNotFound) {
+				s.recordPendingRemoteDelete(ctx, trackID, track.Title, oldStorageID, oldKey, err.Error())
 			}
 		}
+		return s.catalog.Track(ctx, trackID)
+	}
+
+	cleanupStorage, cleanupKey := "", ""
+	if oldStorageID != "" && oldStorageID != "local" && oldKey != "" && (oldStorageID != storageID || oldKey != targetKey) {
+		cleanupStorage = oldStorageID
+		cleanupKey = oldKey
+	}
+	if s.transfers == nil {
+		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", "远端传输队列不可用")
+		return s.catalog.Track(ctx, trackID)
+	}
+	queued, queueErr := s.transfers.EnqueueUpload(ctx, transfer.UploadRequest{
+		TrackID:        trackID,
+		TargetStorage:  storageID,
+		SourcePath:     target,
+		TargetKey:      targetKey,
+		CleanupStorage: cleanupStorage,
+		CleanupKey:     cleanupKey,
+	})
+	if queueErr != nil {
+		s.transfers.RemoveTrack(context.WithoutCancel(ctx), trackID)
+		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", truncateError(queueErr))
+		if cleanupStorage != "" {
+			s.recordPendingRemoteDelete(ctx, trackID, track.Title, cleanupStorage, cleanupKey, queueErr.Error())
+		}
+	} else if !queued {
+		s.transfers.RemoveTrack(context.WithoutCancel(ctx), trackID)
+		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", "该曲目已有传输任务")
 	}
 	return s.catalog.Track(ctx, trackID)
 }
 
-func (s *Service) RemoveOriginal(ctx context.Context, trackID string) error {
+func (s *Service) RemoveOriginal(ctx context.Context, trackID string) (string, error) {
 	track, err := s.catalog.Track(ctx, trackID)
 	if err != nil {
-		return err
+		return "", err
 	}
-	if track.OriginalStorage != "" && track.OriginalStorage != "local" && track.OriginalKey != "" {
-		cfg, err := settings.Load(ctx, s.store.DB)
-		if err != nil {
-			return err
+	held := false
+	if s.transfers != nil {
+		if err := s.transfers.Hold(ctx, []string{trackID}); err != nil {
+			return "", err
 		}
-		storage, err := findStorage(cfg, track.OriginalStorage)
+		held = true
+		track, err = s.catalog.Track(ctx, trackID)
 		if err != nil {
-			return err
-		}
-		client, err := remote.New(storage)
-		if err != nil {
-			return err
-		}
-		if err := client.Delete(ctx, track.OriginalKey); err != nil {
-			return fmt.Errorf("remove remote original: %w", err)
+			return "", err
 		}
 	}
-	if track.OriginalPath != "" {
-		if err := os.Remove(track.OriginalPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
+	committed := false
+	defer func() {
+		if held && !committed {
+			s.transfers.Release(context.WithoutCancel(ctx), []string{trackID})
 		}
-		_ = os.Remove(filepath.Dir(track.OriginalPath))
-	}
+	}()
+	oldStorage := track.OriginalStorage
+	oldKey := track.OriginalKey
+	oldPath := track.OriginalPath
 	track.SourceSHA256 = ""
 	track.OriginalPath = ""
 	track.OriginalStorage = "local"
@@ -275,7 +306,121 @@ func (s *Service) RemoveOriginal(ctx context.Context, trackID string) error {
 	track.OriginalSizeBytes = 0
 	track.OriginalKept = false
 	track.RemoteSynced = false
-	return s.catalog.UpdateOriginal(ctx, track)
+	track.RemoteState = ""
+	track.RemoteError = ""
+	if err := s.catalog.UpdateOriginal(ctx, track); err != nil {
+		return "", err
+	}
+	committed = true
+	if s.transfers != nil {
+		s.transfers.RemoveTrack(context.WithoutCancel(ctx), trackID)
+	}
+	if oldPath != "" {
+		_ = os.Remove(oldPath)
+		_ = os.Remove(filepath.Dir(oldPath))
+	}
+	warning := ""
+	if oldStorage != "" && oldStorage != "local" && oldKey != "" {
+		if err := s.deleteRemoteStorageKey(ctx, oldStorage, oldKey); err != nil && !errors.Is(err, remote.ErrNotFound) {
+			s.recordPendingRemoteDelete(ctx, trackID, track.Title, oldStorage, oldKey, err.Error())
+			warning = "远端原始文件删除失败：" + err.Error()
+		}
+	}
+	return warning, nil
+}
+
+func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (int, []string, error) {
+	if storageID == "" || storageID == "local" {
+		return 0, nil, errors.New("local storage cannot be purged")
+	}
+	cfg, err := settings.Load(ctx, s.store.DB)
+	if err != nil {
+		return 0, nil, err
+	}
+	storage, err := findStorage(cfg, storageID)
+	if err != nil {
+		return 0, nil, err
+	}
+	client, err := remote.New(storage)
+	if err != nil {
+		return 0, nil, err
+	}
+	objects, err := client.List(ctx, "originals/")
+	if err != nil {
+		return 0, nil, err
+	}
+	type sourceTrack struct {
+		id    string
+		title string
+		key   string
+	}
+	var tracks []sourceTrack
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, title, original_key FROM tracks
+		WHERE original_kept = 1 AND original_storage = ?`, storageID)
+	if err != nil {
+		return 0, nil, err
+	}
+	for rows.Next() {
+		var item sourceTrack
+		if err := rows.Scan(&item.id, &item.title, &item.key); err != nil {
+			rows.Close()
+			return 0, nil, err
+		}
+		tracks = append(tracks, item)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, nil, err
+	}
+	ids := make([]string, 0, len(tracks))
+	for _, item := range tracks {
+		ids = append(ids, item.id)
+	}
+	if s.transfers != nil {
+		if err := s.transfers.Hold(ctx, ids); err != nil {
+			return 0, nil, err
+		}
+	}
+	deleted := make(map[string]bool)
+	var failures []string
+	for _, object := range objects {
+		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := client.Delete(opCtx, object.Key)
+		cancel()
+		if err == nil || errors.Is(err, remote.ErrNotFound) {
+			deleted[object.Key] = true
+		} else {
+			failures = append(failures, object.Key+"："+err.Error())
+		}
+	}
+	purged := 0
+	for _, item := range tracks {
+		if item.key != "" && !deleted[item.key] {
+			failed := false
+			for _, message := range failures {
+				if strings.HasPrefix(message, item.key+"：") {
+					failed = true
+					break
+				}
+			}
+			if failed {
+				continue
+			}
+		}
+		if _, err := s.store.DB.ExecContext(ctx, `UPDATE tracks SET source_sha256 = '', original_path = '',
+			original_storage = 'local', original_key = '', original_name = '', original_size_bytes = 0,
+			original_kept = 0, remote_synced = 0, remote_state = '', remote_error = '', updated_at = ?
+			WHERE id = ?`, time.Now().UnixMilli(), item.id); err != nil {
+			return purged, failures, err
+		}
+		purged++
+	}
+	if s.transfers != nil {
+		for _, id := range ids {
+			s.transfers.RemoveTrack(context.WithoutCancel(ctx), id)
+		}
+	}
+	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM pending_remote_deletes WHERE storage_id = ?`, storageID)
+	return purged, failures, nil
 }
 
 func (s *Service) OriginalInfo(ctx context.Context, trackID string) (OriginalInfo, error) {
@@ -313,7 +458,10 @@ func (s *Service) OriginalInfo(ctx context.Context, trackID string) (OriginalInf
 	if storageID != "local" && track.OriginalKey != "" {
 		if storage, err := findStorage(cfg, storageID); err == nil {
 			if client, err := remote.New(storage); err == nil {
-				if object, err := client.Stat(ctx, track.OriginalKey); err == nil {
+				statCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				object, statErr := client.Stat(statCtx, track.OriginalKey)
+				cancel()
+				if statErr == nil {
 					info.RemoteExists = true
 					if info.OriginalSizeBytes == 0 {
 						info.OriginalSizeBytes = object.Size
@@ -354,14 +502,16 @@ func (s *Service) originalPath(ctx context.Context, track catalog.Track) (string
 	if !track.OriginalKept {
 		return "", func() {}, ErrOriginalUnavailable
 	}
+	if track.OriginalPath != "" {
+		if _, err := os.Stat(track.OriginalPath); err == nil {
+			return track.OriginalPath, func() {}, nil
+		}
+	}
 	if track.OriginalStorage == "" || track.OriginalStorage == "local" {
-		if track.OriginalPath == "" {
-			return "", func() {}, ErrOriginalUnavailable
-		}
-		if _, err := os.Stat(track.OriginalPath); err != nil {
-			return "", func() {}, ErrOriginalUnavailable
-		}
-		return track.OriginalPath, func() {}, nil
+		return "", func() {}, ErrOriginalUnavailable
+	}
+	if track.OriginalKey == "" {
+		return "", func() {}, ErrOriginalUnavailable
 	}
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
@@ -375,11 +525,16 @@ func (s *Service) originalPath(ctx context.Context, track catalog.Track) (string
 	if err != nil {
 		return "", func() {}, err
 	}
-	body, _, err := client.Get(ctx, track.OriginalKey)
+	opCtx, cancel := context.WithTimeout(ctx, 6*time.Hour)
+	body, _, err := client.Get(opCtx, track.OriginalKey)
 	if err != nil {
+		cancel()
 		return "", func() {}, err
 	}
-	defer body.Close()
+	defer func() {
+		body.Close()
+		cancel()
+	}()
 	dir := filepath.Join(s.cfg.DataDir, "tmp", "orig")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", func() {}, err
@@ -410,6 +565,15 @@ func (s *Service) RetryUploadTrack(ctx context.Context, trackID string) (catalog
 	if err != nil {
 		return catalog.Track{}, err
 	}
+	if s.transfers != nil {
+		retried, err := s.transfers.RetryTrack(ctx, trackID)
+		if err != nil {
+			return catalog.Track{}, err
+		}
+		if retried {
+			return s.catalog.Track(ctx, trackID)
+		}
+	}
 	if track.RemoteSynced && track.OriginalPath == "" {
 		return track, nil
 	}
@@ -419,39 +583,16 @@ func (s *Service) RetryUploadTrack(ctx context.Context, trackID string) (catalog
 	if _, err := os.Stat(track.OriginalPath); err != nil {
 		return catalog.Track{}, ErrOriginalUnavailable
 	}
-	originalName := track.OriginalName
-	if originalName == "" {
-		originalName = track.Title + filepath.Ext(track.OriginalPath)
+	if s.transfers == nil {
+		return catalog.Track{}, errors.New("remote transfer queue is not available")
 	}
-	_ = s.catalog.SetRemoteState(ctx, trackID, "uploading", "")
-	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = '', updated_at = ?
-		WHERE track_id = ?`, "uploading", time.Now().UnixMilli(), trackID)
-	key, err := s.uploadOriginalFile(ctx, track.OriginalStorage, trackID, track.OriginalPath, originalName)
-	if err != nil {
-		message := truncateError(err)
-		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
-		_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = ?, updated_at = ?
-			WHERE track_id = ?`, "failed", message, time.Now().UnixMilli(), trackID)
+	if _, err := s.transfers.EnqueueUpload(ctx, transfer.UploadRequest{
+		TrackID:       trackID,
+		TargetStorage: track.OriginalStorage,
+		SourcePath:    track.OriginalPath,
+	}); err != nil {
 		return catalog.Track{}, err
 	}
-	localPath := track.OriginalPath
-	track.OriginalPath = ""
-	track.OriginalKey = key
-	track.RemoteSynced = true
-	track.RemoteState = "done"
-	track.RemoteError = ""
-	if err := s.catalog.UpdateOriginal(ctx, track); err != nil {
-		s.deleteRemoteKey(context.WithoutCancel(ctx), track.OriginalStorage, key)
-		message := truncateError(err)
-		_ = s.catalog.SetRemoteState(ctx, trackID, "failed", message)
-		return catalog.Track{}, err
-	}
-	_ = s.catalog.SetRemoteState(ctx, trackID, "done", "")
-	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET remote_state = ?, remote_error = '',
-		remote_key = ?, remote_storage = ?, updated_at = ? WHERE track_id = ?`,
-		"done", key, track.OriginalStorage, time.Now().UnixMilli(), trackID)
-	_ = os.Remove(localPath)
-	_ = os.Remove(filepath.Dir(localPath))
 	return s.catalog.Track(ctx, trackID)
 }
 
@@ -469,51 +610,32 @@ func (s *Service) RetryUploadJob(ctx context.Context, jobID string) (catalog.Tra
 	return s.RetryUploadTrack(ctx, trackID)
 }
 
-func (s *Service) uploadOriginalFile(ctx context.Context, storageID, trackID, path, originalName string) (string, error) {
+func (s *Service) deleteRemoteStorageKey(ctx context.Context, storageID, key string) error {
+	if storageID == "" || storageID == "local" || key == "" {
+		return nil
+	}
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
-		return "", err
+		return err
 	}
 	storage, err := findStorage(cfg, storageID)
 	if err != nil {
-		return "", err
+		return err
 	}
 	client, err := remote.New(storage)
 	if err != nil {
-		return "", err
+		return err
 	}
-	file, err := os.Open(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return "", err
-	}
-	ext := strings.ToLower(filepath.Ext(originalName))
-	key := "originals/" + trackID + "/original" + ext
-	if err := client.Put(ctx, key, file, info.Size(), contentTypeForName(key)); err != nil {
-		return "", err
-	}
-	return key, nil
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	return client.Delete(opCtx, key)
 }
 
-func (s *Service) deleteRemoteKey(ctx context.Context, storageID, key string) {
-	if storageID == "" || storageID == "local" || key == "" {
-		return
-	}
-	cfg, err := settings.Load(ctx, s.store.DB)
-	if err != nil {
-		return
-	}
-	storage, err := findStorage(cfg, storageID)
-	if err != nil {
-		return
-	}
-	if client, err := remote.New(storage); err == nil {
-		_ = client.Delete(ctx, key)
-	}
+func (s *Service) recordPendingRemoteDelete(ctx context.Context, trackID, title, storageID, key, message string) {
+	now := time.Now().UnixMilli()
+	_, _ = s.store.DB.ExecContext(ctx, `INSERT INTO pending_remote_deletes
+		(track_id, title, storage_id, object_key, last_error, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)`, trackID, title, storageID, key, truncateError(errors.New(message)), now, now)
 }
 
 func (s *Service) staging(ctx context.Context, token, trackID string) (stagingRecord, error) {
@@ -548,21 +670,4 @@ func directorySize(root string) int64 {
 		return nil
 	})
 	return total
-}
-
-func contentTypeForName(name string) string {
-	switch strings.ToLower(filepath.Ext(name)) {
-	case ".mp3":
-		return "audio/mpeg"
-	case ".flac":
-		return "audio/flac"
-	case ".ogg", ".opus":
-		return "audio/ogg"
-	case ".wav":
-		return "audio/wav"
-	case ".m4a", ".mp4", ".aac":
-		return "audio/mp4"
-	default:
-		return "application/octet-stream"
-	}
 }

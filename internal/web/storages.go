@@ -3,8 +3,8 @@ package web
 import (
 	"context"
 	"net/http"
-	"os"
-	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -42,16 +42,18 @@ func mergeStorageSecrets(st settings.Storage, cfg settings.Settings) settings.St
 }
 
 type storagePatch struct {
-	Name      *string `json:"name"`
-	Type      *string `json:"type"`
-	Endpoint  *string `json:"endpoint"`
-	Bucket    *string `json:"bucket"`
-	Region    *string `json:"region"`
-	AccessKey *string `json:"accessKey"`
-	SecretKey *string `json:"secretKey"`
-	URL       *string `json:"url"`
-	Username  *string `json:"username"`
-	Password  *string `json:"password"`
+	Name          *string `json:"name"`
+	Type          *string `json:"type"`
+	Endpoint      *string `json:"endpoint"`
+	Bucket        *string `json:"bucket"`
+	Region        *string `json:"region"`
+	AccessKey     *string `json:"accessKey"`
+	SecretKey     *string `json:"secretKey"`
+	URL           *string `json:"url"`
+	Username      *string `json:"username"`
+	Password      *string `json:"password"`
+	ClearSecret   bool    `json:"clearSecret"`
+	ClearPassword bool    `json:"clearPassword"`
 }
 
 func maskStorage(st settings.Storage) settings.Storage {
@@ -63,11 +65,33 @@ func maskStorage(st settings.Storage) settings.Storage {
 	return st
 }
 
+func trimStorage(st *settings.Storage) {
+	st.ID = strings.TrimSpace(st.ID)
+	st.Name = strings.TrimSpace(st.Name)
+	st.Type = strings.TrimSpace(st.Type)
+	st.Endpoint = strings.TrimSpace(st.Endpoint)
+	st.Bucket = strings.TrimSpace(st.Bucket)
+	st.Region = strings.TrimSpace(st.Region)
+	st.AccessKey = strings.TrimSpace(st.AccessKey)
+	st.URL = strings.TrimSpace(st.URL)
+	st.Username = strings.TrimSpace(st.Username)
+}
+
+func validateStorage(st settings.Storage) error {
+	next := settings.Default()
+	next.Storages = append(next.Storages, st)
+	if err := next.Validate(); err != nil {
+		return err
+	}
+	_, err := remote.New(st)
+	return err
+}
+
 func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []string) {
 	ctx := r.Context()
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "internal", "读取设置失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 		return
 	}
 	if len(parts) == 1 && parts[0] == "test-draft" {
@@ -78,17 +102,26 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 		switch r.Method {
 		case http.MethodGet:
 			out := make([]settings.Storage, len(cfg.Storages))
+			warnings := make(map[string][]string, len(cfg.Storages))
 			for i := range cfg.Storages {
 				out[i] = maskStorage(cfg.Storages[i])
+				warnings[cfg.Storages[i].ID] = settings.StorageWarnings(cfg.Storages[i])
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"storages": out})
+			writeJSON(w, http.StatusOK, map[string]any{"storages": out, "warnings": warnings})
 		case http.MethodPost:
 			var added settings.Storage
 			if !decodeJSON(w, r, &added) {
 				return
 			}
+			trimStorage(&added)
+			added.Builtin = false
+			added.SecretSet = false
 			if added.Type == "" {
 				added.Type = "s3"
+			}
+			if added.ID == "local" || added.Type == "local" {
+				writeError(w, http.StatusBadRequest, "builtin_storage", "本机存储由系统内置。")
+				return
 			}
 			for _, existing := range cfg.Storages {
 				if existing.ID == added.ID {
@@ -96,12 +129,19 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 					return
 				}
 			}
-			cfg.Storages = append(cfg.Storages, added)
-			if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid_settings", "存储配置无效。")
+			if err := validateStorage(added); err != nil {
+				writeErrorDetail(w, http.StatusBadRequest, "storage_config", "存储配置无效。", err.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"storage": maskStorage(added)})
+			cfg.Storages = append(cfg.Storages, added)
+			if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
+				writeErrorDetail(w, http.StatusBadRequest, "invalid_settings", "存储配置无效。", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"storage":  maskStorage(added),
+				"warnings": settings.StorageWarnings(added),
+			})
 		default:
 			methodNotAllowed(w)
 		}
@@ -133,54 +173,130 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 			if !decodeJSON(w, r, &patch) {
 				return
 			}
-			if patch.Name != nil {
-				target.Name = *patch.Name
+			if patch.Type != nil {
+				nextType := strings.TrimSpace(*patch.Type)
+				if nextType == "local" {
+					writeError(w, http.StatusBadRequest, "invalid_storage_type", "不能将存储改为本机类型。")
+					return
+				}
+				if nextType != "" && nextType != target.Type {
+					tracks, pending, transfers, err := s.storageReferenceCounts(ctx, id)
+					if err != nil {
+						writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取存储引用失败。", err.Error())
+						return
+					}
+					if tracks+pending+transfers > 0 {
+						writeErrorDetail(w, http.StatusConflict, "storage_in_use", "仍有数据引用该存储，不能修改类型。", referenceDetail(tracks, pending, transfers))
+						return
+					}
+				}
+				if nextType != "" {
+					target.Type = nextType
+				}
 			}
-			if patch.Type != nil && *patch.Type != "" {
-				target.Type = *patch.Type
+			if patch.Name != nil {
+				target.Name = strings.TrimSpace(*patch.Name)
 			}
 			if patch.Endpoint != nil {
-				target.Endpoint = *patch.Endpoint
+				target.Endpoint = strings.TrimSpace(*patch.Endpoint)
 			}
 			if patch.Bucket != nil {
-				target.Bucket = *patch.Bucket
+				target.Bucket = strings.TrimSpace(*patch.Bucket)
 			}
 			if patch.Region != nil {
-				target.Region = *patch.Region
+				target.Region = strings.TrimSpace(*patch.Region)
 			}
 			if patch.AccessKey != nil {
-				target.AccessKey = *patch.AccessKey
+				target.AccessKey = strings.TrimSpace(*patch.AccessKey)
 			}
 			if patch.SecretKey != nil && *patch.SecretKey != "" {
 				target.SecretKey = *patch.SecretKey
 			}
 			if patch.URL != nil {
-				target.URL = *patch.URL
+				target.URL = strings.TrimSpace(*patch.URL)
 			}
 			if patch.Username != nil {
-				target.Username = *patch.Username
+				target.Username = strings.TrimSpace(*patch.Username)
 			}
 			if patch.Password != nil && *patch.Password != "" {
 				target.Password = *patch.Password
 			}
-			cfg.Storages[index] = target
-			if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
-				writeError(w, http.StatusBadRequest, "invalid_settings", "存储配置无效。")
+			if patch.ClearSecret {
+				target.SecretKey = ""
+			}
+			if patch.ClearPassword {
+				target.Password = ""
+			}
+			if err := validateStorage(target); err != nil {
+				writeErrorDetail(w, http.StatusBadRequest, "storage_config", "存储配置无效。", err.Error())
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"storage": maskStorage(target)})
+			cfg.Storages[index] = target
+			if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
+				writeErrorDetail(w, http.StatusBadRequest, "invalid_settings", "存储配置无效。", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"storage":  maskStorage(target),
+				"warnings": settings.StorageWarnings(target),
+			})
 		case http.MethodDelete:
 			if target.Builtin || target.Type == "local" {
 				writeError(w, http.StatusBadRequest, "builtin_storage", "本机存储不可删除。")
 				return
 			}
-			var references int
-			if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE original_storage = ? AND original_kept = 1`, id).Scan(&references); err != nil {
-				writeError(w, http.StatusInternalServerError, "internal", "读取源文件引用失败。")
+			mode := r.URL.Query().Get("mode")
+			targetID := strings.TrimSpace(r.URL.Query().Get("target"))
+			purged := 0
+			if mode == "purge" {
+				count, failures, err := s.transcode.PurgeOriginalStorage(ctx, id)
+				if err != nil {
+					writeErrorDetail(w, http.StatusBadGateway, "storage_purge_failed", "清空原始文件失败。", err.Error())
+					return
+				}
+				if len(failures) > 0 {
+					writeErrorDetail(w, http.StatusBadGateway, "storage_purge_failed", "部分原始文件删除失败，存储配置已保留。", strings.Join(failures, "；"))
+					return
+				}
+				purged = count
+			}
+			if mode == "migrate" {
+				if targetID == "" || targetID == id {
+					writeError(w, http.StatusBadRequest, "invalid_target", "请选择不同的目标存储。")
+					return
+				}
+				destination := false
+				for _, storage := range cfg.Storages {
+					if storage.ID == targetID {
+						destination = true
+						break
+					}
+				}
+				if !destination {
+					writeError(w, http.StatusBadRequest, "invalid_target", "目标存储不存在。")
+					return
+				}
+				result, err := s.transfers.EnqueueMoveAll(ctx, id, targetID)
+				if err != nil {
+					writeErrorDetail(w, http.StatusBadGateway, "storage_migrate_failed", "迁移入队失败。", err.Error())
+					return
+				}
+				if result.Queued > 0 {
+					if err := s.transfers.RetireStorage(ctx, id, targetID); err != nil {
+						writeErrorDetail(w, http.StatusInternalServerError, "internal", "记录待删除存储失败。", err.Error())
+						return
+					}
+					writeJSON(w, http.StatusOK, map[string]any{"queued": result.Queued, "skipped": result.Skipped, "retiring": true})
+					return
+				}
+			}
+			tracks, pending, transfers, err := s.storageReferenceCounts(ctx, id)
+			if err != nil {
+				writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取存储引用失败。", err.Error())
 				return
 			}
-			if references > 0 {
-				writeError(w, http.StatusConflict, "storage_in_use", "仍有音频源文件存放在该存储中，请先迁移或移除源文件。")
+			if tracks+pending+transfers > 0 {
+				writeErrorDetail(w, http.StatusConflict, "storage_in_use", "仍有数据引用该存储，不能删除。", referenceDetail(tracks, pending, transfers))
 				return
 			}
 			cfg.Storages = append(cfg.Storages[:index], cfg.Storages[index+1:]...)
@@ -191,18 +307,27 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 				writeError(w, http.StatusBadRequest, "invalid_settings", "存储配置无效。")
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "retiring": false, "removed": purged})
 		default:
 			methodNotAllowed(w)
 		}
 		return
 	}
 
-	if len(parts) != 2 {
-		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+	action := parts[1]
+	if action == "sources" {
+		if len(parts) != 2 || r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		items, err := s.listStorageSources(ctx, id)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取原始文件列表失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"items": items})
 		return
 	}
-	action := parts[1]
 	if target.Type == "local" {
 		writeError(w, http.StatusBadRequest, "local_storage", "本机存储无需远端连接。")
 		return
@@ -214,7 +339,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 	}
 	switch action {
 	case "test":
-		if r.Method != http.MethodPost {
+		if len(parts) != 2 || r.Method != http.MethodPost {
 			methodNotAllowed(w)
 			return
 		}
@@ -230,25 +355,136 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 			writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	case "sync":
-		if r.Method != http.MethodPost {
-			methodNotAllowed(w)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": settings.StorageWarnings(target)})
+	case "transfers":
+		if len(parts) == 2 && r.Method == http.MethodGet {
+			summary, err := s.transfers.Status(ctx, target.ID)
+			if err != nil {
+				writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取传输状态失败。", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"summary": map[string]int{"pending": summary.Pending, "running": summary.Running, "failed": summary.Failed, "done": summary.Done},
+				"items":   summary.Items,
+			})
 			return
 		}
-		synced, failed := s.syncOriginals(r, client, target.ID)
-		writeJSON(w, http.StatusOK, map[string]any{"synced": synced, "failed": failed})
+		if len(parts) == 3 && r.Method == http.MethodPost {
+			switch parts[2] {
+			case "retry":
+				count, err := s.transfers.RetryFailed(ctx, target.ID)
+				if err != nil {
+					writeErrorDetail(w, http.StatusInternalServerError, "internal", "重试传输失败。", err.Error())
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"queued": count})
+				return
+			case "clear-failed":
+				count, err := s.transfers.ClearFailed(ctx, target.ID)
+				if err != nil {
+					writeErrorDetail(w, http.StatusInternalServerError, "internal", "清除失败记录失败。", err.Error())
+					return
+				}
+				writeJSON(w, http.StatusOK, map[string]any{"removed": count})
+				return
+			}
+		}
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	case "list":
-		if r.Method != http.MethodGet {
+		if len(parts) != 2 || r.Method != http.MethodGet {
 			methodNotAllowed(w)
 			return
 		}
-		objects, err := client.List(ctx, "originals/")
+		listCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+		objects, err := client.List(listCtx, "originals/")
 		if err != nil {
 			writeError(w, http.StatusBadGateway, "storage_list_failed", "读取远端列表失败："+err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"objects": objects})
+	default:
+		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
+	}
+}
+
+func (s *Server) handleTransfers(w http.ResponseWriter, r *http.Request, parts []string) {
+	ctx := r.Context()
+	if len(parts) == 0 {
+		if r.Method != http.MethodGet {
+			methodNotAllowed(w)
+			return
+		}
+		summary, err := s.transfers.StatusAll(ctx)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取传输状态失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"summary": map[string]int{"pending": summary.Pending, "running": summary.Running, "failed": summary.Failed, "done": summary.Done},
+			"items":   summary.Items,
+			"paused":  !s.transfers.Running(),
+		})
+		return
+	}
+	if len(parts) != 1 || r.Method != http.MethodPost {
+		methodNotAllowed(w)
+		return
+	}
+	switch parts[0] {
+	case "pause":
+		s.transfers.Stop()
+		writeJSON(w, http.StatusOK, map[string]any{"paused": true})
+	case "resume":
+		s.lifecycleMu.Lock()
+		root := s.rootCtx
+		s.lifecycleMu.Unlock()
+		if root == nil {
+			root = context.Background()
+		}
+		if err := s.transfers.Start(root); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "恢复传输失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"paused": false})
+	case "remove":
+		var body struct {
+			IDs []int64 `json:"ids"`
+		}
+		if !decodeJSON(w, r, &body) {
+			return
+		}
+		if len(body.IDs) == 0 {
+			writeError(w, http.StatusBadRequest, "empty_ids", "请选择要移除的传输条目。")
+			return
+		}
+		removed, err := s.transfers.Remove(ctx, body.IDs)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "移除传输条目失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"removed": removed})
+	case "retry":
+		count, err := s.transfers.RetryAllFailed(ctx)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "重试传输失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"queued": count})
+	case "clear-failed":
+		count, err := s.transfers.ClearAllFailed(ctx)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "清除失败记录失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"removed": count})
+	case "clear-done":
+		count, err := s.transfers.ClearAllDone(ctx)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "清除已完成记录失败。", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"removed": count})
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	}
@@ -266,6 +502,8 @@ func (s *Server) handleStorageTestDraft(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	storage := mergeStorageSecrets(body.Storage, cfg)
+	trimStorage(&storage)
+	storage.Builtin = false
 	if storage.Type == "local" || storage.ID == "local" {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
@@ -281,7 +519,7 @@ func (s *Server) handleStorageTestDraft(w http.ResponseWriter, r *http.Request, 
 	defer s.releaseStorageTest(lockKey)
 	client, err := remote.New(storage)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "storage_config", "存储配置无效。")
+		writeErrorDetail(w, http.StatusBadRequest, "storage_config", "存储配置无效。", err.Error())
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), storageTestTimeout)
@@ -290,47 +528,53 @@ func (s *Server) handleStorageTestDraft(w http.ResponseWriter, r *http.Request, 
 		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": settings.StorageWarnings(storage)})
 }
 
-func (s *Server) syncOriginals(r *http.Request, client remote.Client, storageID string) (int, int) {
-	ctx := r.Context()
-	tracks, _, err := s.catalog.Tracks(ctx, nil, "", 0, 0)
+type storageSource struct {
+	TrackID      string `json:"trackId"`
+	Title        string `json:"title"`
+	Artist       string `json:"artist"`
+	OriginalName string `json:"originalName"`
+	Key          string `json:"key"`
+	SizeBytes    int64  `json:"sizeBytes"`
+	RemoteState  string `json:"remoteState"`
+}
+
+func (s *Server) listStorageSources(ctx context.Context, id string) ([]storageSource, error) {
+	rows, err := s.store.DB.QueryContext(ctx, `SELECT id, title, artist, original_name, original_key,
+		original_size_bytes, remote_state FROM tracks
+		WHERE original_kept = 1 AND original_storage = ? ORDER BY title, id`, id)
 	if err != nil {
-		return 0, 0
+		return nil, err
 	}
-	synced, failed := 0, 0
-	for _, track := range tracks {
-		if !track.OriginalKept || track.OriginalPath == "" {
-			continue
+	defer rows.Close()
+	var items []storageSource
+	for rows.Next() {
+		var item storageSource
+		if err := rows.Scan(&item.TrackID, &item.Title, &item.Artist, &item.OriginalName, &item.Key,
+			&item.SizeBytes, &item.RemoteState); err != nil {
+			return nil, err
 		}
-		file, err := os.Open(track.OriginalPath)
-		if err != nil {
-			failed++
-			continue
-		}
-		info, err := file.Stat()
-		if err != nil {
-			file.Close()
-			failed++
-			continue
-		}
-		key := "originals/" + track.ID + "/" + filepath.Base(track.OriginalPath)
-		err = client.Put(ctx, key, file, info.Size(), contentTypeFor(key))
-		file.Close()
-		if err != nil {
-			failed++
-			continue
-		}
-		track.OriginalStorage = storageID
-		track.OriginalKey = key
-		track.RemoteSynced = true
-		if err := s.catalog.UpdateOriginal(ctx, track); err == nil {
-			_ = s.catalog.SetRemoteState(ctx, track.ID, "done", "")
-			synced++
-		} else {
-			failed++
-		}
+		items = append(items, item)
 	}
-	return synced, failed
+	return items, rows.Err()
+}
+
+func (s *Server) storageReferenceCounts(ctx context.Context, id string) (int, int, int, error) {
+	var tracks, pending, transfers int
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE original_storage = ? AND original_kept = 1`, id).Scan(&tracks); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_remote_deletes WHERE storage_id = ?`, id).Scan(&pending); err != nil {
+		return 0, 0, 0, err
+	}
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_transfers WHERE target_storage = ? OR source_storage = ?`, id, id).Scan(&transfers); err != nil {
+		return 0, 0, 0, err
+	}
+	return tracks, pending, transfers, nil
+}
+
+func referenceDetail(tracks, pending, transfers int) string {
+	return "曲目原始文件 " + strconv.Itoa(tracks) + " 条，待清理记录 " + strconv.Itoa(pending) + " 条，传输任务 " + strconv.Itoa(transfers) + " 条。"
 }

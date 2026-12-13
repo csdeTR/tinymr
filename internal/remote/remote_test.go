@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -18,8 +19,10 @@ import (
 )
 
 type fakeDAV struct {
-	mu      sync.Mutex
-	objects map[string][]byte
+	mu       sync.Mutex
+	objects  map[string][]byte
+	mkcol    int
+	failHead bool
 }
 
 func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -27,12 +30,26 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer f.mu.Unlock()
 	key := strings.TrimPrefix(r.URL.Path, "/dav/")
 	switch r.Method {
+	case "MKCOL":
+		f.mkcol++
+		w.WriteHeader(http.StatusCreated)
 	case "PROPFIND":
 		depth := r.Header.Get("Depth")
-		if depth == "0" || key == "" {
+		if key == "" {
 			w.Header().Set("Content-Type", "application/xml")
 			w.WriteHeader(http.StatusMultiStatus)
 			fmt.Fprintf(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:getcontentlength>0</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>`)
+			return
+		}
+		if depth == "0" {
+			body, ok := f.objects[key]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			fmt.Fprintf(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"><d:response><d:href>/dav/%s</d:href><d:propstat><d:prop><d:getcontentlength>%d</d:getcontentlength></d:prop></d:propstat></d:response></d:multistatus>`, xmlEscape(key), len(body))
 			return
 		}
 		var keys []string
@@ -65,6 +82,10 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		w.Write(body)
 	case http.MethodHead:
+		if f.failHead {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
 		body, ok := f.objects[key]
 		if !ok {
 			http.NotFound(w, r)
@@ -148,6 +169,9 @@ func TestNormalizeEndpoint(t *testing.T) {
 		{"https://s3.example.com", "s3.example.com", true, true},
 		{"http://127.0.0.1:9000", "127.0.0.1:9000", false, true},
 		{"s3.example.com", "s3.example.com", true, true},
+		{"https://s3.example.com/bucket", "", false, false},
+		{"https://s3.example.com/?x=1", "", false, false},
+		{"ftp://s3.example.com", "", false, false},
 		{"", "", false, false},
 	}
 	for _, c := range cases {
@@ -176,5 +200,209 @@ func TestWebDAVTestTimeout(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Fatalf("timeout took %s", elapsed)
+	}
+}
+
+func TestWebDAVURLEncoding(t *testing.T) {
+	client, err := newWebDAV(settings.Storage{Type: "webdav", URL: "http://nas.local/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := client.(*webdavClient).objectURL("originals/t1/My Song 你好#1.mp3").String()
+	if strings.Contains(raw, "%2520") || strings.Contains(raw, "%25E4") {
+		t.Fatalf("path was double encoded: %s", raw)
+	}
+	if !strings.Contains(raw, "My%20Song") || !strings.Contains(raw, "%23") {
+		t.Fatalf("path was not encoded correctly: %s", raw)
+	}
+}
+
+func TestWebDAVPutCreatesDirsOnce(t *testing.T) {
+	fake := &fakeDAV{objects: map[string][]byte{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for _, key := range []string{"originals/t1/a.mp3", "originals/t1/b.mp3"} {
+		body := bytes.NewReader([]byte("audio"))
+		if err := client.Put(ctx, key, body, 5, "audio/mpeg"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if fake.mkcol != 2 {
+		t.Fatalf("mkcol calls = %d, want 2", fake.mkcol)
+	}
+}
+
+func TestWebDAVStatFallsBackToPropfind(t *testing.T) {
+	fake := &fakeDAV{objects: map[string][]byte{"originals/t1/song.wav": []byte("1234567")}, failHead: true}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	obj, err := client.Stat(context.Background(), "originals/t1/song.wav")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if obj.Size != 7 {
+		t.Fatalf("size = %d, want 7", obj.Size)
+	}
+}
+
+func TestWebDAVTestWritesAndDeletes(t *testing.T) {
+	fake := &fakeDAV{objects: map[string][]byte{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.Test(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	fake.mu.Lock()
+	defer fake.mu.Unlock()
+	for key := range fake.objects {
+		if strings.Contains(key, ".tinymr-test") {
+			t.Fatalf("probe left behind: %s", key)
+		}
+	}
+	if fake.mkcol == 0 {
+		t.Fatal("test did not create originals collection")
+	}
+}
+
+func TestWebDAVListBeyondFourMiB(t *testing.T) {
+	const count = 30000
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "PROPFIND" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusMultiStatus)
+		io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:">`)
+		for i := 0; i < count; i++ {
+			fmt.Fprintf(w, `<d:response><d:href>/dav/originals/t1/file-%05d-with-a-long-name-to-grow-the-response.bin</d:href><d:propstat><d:prop><d:getcontentlength>1</d:getcontentlength></d:prop></d:propstat></d:response>`, i)
+		}
+		io.WriteString(w, `</d:multistatus>`)
+	}))
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	objects, err := client.List(context.Background(), "originals/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(objects) != count {
+		t.Fatalf("objects = %d, want %d", len(objects), count)
+	}
+}
+
+func TestWebDAVDirectoryListingKeepsTrailingSlash(t *testing.T) {
+	var seen string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = r.URL.Path
+		if r.URL.Path == "/dav/originals" {
+			http.Redirect(w, r, "/dav/originals/", http.StatusMovedPermanently)
+			return
+		}
+		if r.Method != "PROPFIND" || r.URL.Path != "/dav/originals/" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/xml")
+		w.WriteHeader(http.StatusMultiStatus)
+		io.WriteString(w, `<?xml version="1.0" encoding="utf-8"?>
+<D:multistatus xmlns:D="DAV:">
+  <D:response><D:href>/dav/originals/</D:href><D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>
+</D:multistatus>`)
+	}))
+	defer srv.Close()
+	client, err := New(settings.Storage{ID: "dav", Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, err := client.List(context.Background(), "originals/")
+	if err != nil {
+		t.Fatalf("list: %v (last path %q)", err, seen)
+	}
+	if len(items) != 0 {
+		t.Fatalf("unexpected items: %+v", items)
+	}
+	if seen != "/dav/originals/" {
+		t.Fatalf("listing used path %q", seen)
+	}
+}
+
+func TestWebDAVResponsePathDecodesOnce(t *testing.T) {
+	cases := []struct{ href, want string }{
+		{"/dav/originals/t1/a%2520b.mp3", "originals/t1/a%20b.mp3"},
+		{"/dav/originals/t1/%E4%BD%A0%E5%A5%BD.mp3", "originals/t1/你好.mp3"},
+	}
+	for _, c := range cases {
+		key, isDir := responsePath("/dav", davResponse{Href: c.href})
+		if key != c.want || isDir {
+			t.Fatalf("href %q -> %q dir=%v, want %q", c.href, key, isDir, c.want)
+		}
+	}
+}
+
+func TestWebDAVRealEndpoint(t *testing.T) {
+	raw := strings.TrimSpace(os.Getenv("TINYMR_DAV_URL"))
+	if raw == "" {
+		t.Skip("set TINYMR_DAV_URL, TINYMR_DAV_USER and TINYMR_DAV_PASS to run against a real WebDAV server")
+	}
+	client, err := New(settings.Storage{
+		ID: "real", Type: "webdav", URL: raw,
+		Username: os.Getenv("TINYMR_DAV_USER"), Password: os.Getenv("TINYMR_DAV_PASS"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := client.Test(ctx); err != nil {
+		t.Fatalf("test connection: %v", err)
+	}
+	key := fmt.Sprintf("originals/tinymr-test-%d/hello world 你好.mp3", time.Now().UnixNano())
+	payload := []byte("tinymr webdav probe")
+	t.Cleanup(func() {
+		_ = client.Delete(context.WithoutCancel(ctx), key)
+	})
+	if err := client.Put(ctx, key, bytes.NewReader(payload), int64(len(payload)), "audio/mpeg"); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	rc, size, err := client.Get(ctx, key)
+	if err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	body, err := io.ReadAll(rc)
+	rc.Close()
+	if err != nil || size != int64(len(payload)) || !bytes.Equal(body, payload) {
+		t.Fatalf("get mismatch size=%d err=%v body=%q", size, err, body)
+	}
+	objects, err := client.List(ctx, "originals/")
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	found := false
+	for _, object := range objects {
+		if object.Key == key {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("uploaded key %q not listed", key)
+	}
+	if err := client.Delete(ctx, key); err != nil {
+		t.Fatalf("delete: %v", err)
 	}
 }

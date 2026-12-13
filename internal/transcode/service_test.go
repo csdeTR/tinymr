@@ -288,6 +288,49 @@ func TestScanTargetDirAndTaskControls(t *testing.T) {
 	}
 }
 
+func TestJobsOrderingWithTrackJoin(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dirID, err := cat.DefaultDirID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "track1", DirID: dirID, Title: "Track", LibraryPath: "default/track1",
+		RemoteState: "pending", CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, track_id, created_at, updated_at)
+		VALUES ('ready1', 'x', 'x.mp3', ?, 'track1', 1, 1)`, StatusReady); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, created_at, updated_at)
+		VALUES ('pending1', 'y', 'y.mp3', ?, 1, 1)`, StatusPending); err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := svc.Jobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 2 || jobs[0].ID != "pending1" || jobs[1].ID != "ready1" {
+		t.Fatalf("jobs = %+v", jobs)
+	}
+	if jobs[1].RemoteState != "pending" {
+		t.Fatalf("remote state = %q", jobs[1].RemoteState)
+	}
+}
+
 func TestOriginalLifecycleLocal(t *testing.T) {
 	ffmpeg, err := exec.LookPath("ffmpeg")
 	if err != nil {
@@ -366,7 +409,7 @@ func TestOriginalLifecycleLocal(t *testing.T) {
 	if !info.OriginalKept || !info.LocalExists || info.OriginalSizeBytes == 0 {
 		t.Fatalf("info = %+v", info)
 	}
-	if err := svc.RemoveOriginal(ctx, "track-original"); err != nil {
+	if _, err := svc.RemoveOriginal(ctx, "track-original"); err != nil {
 		t.Fatal(err)
 	}
 	cleared, err := cat.Track(ctx, "track-original")

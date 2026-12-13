@@ -20,11 +20,16 @@ func (s *Server) handleTrackOriginal(w http.ResponseWriter, r *http.Request, tra
 			}
 			writeJSON(w, http.StatusOK, map[string]any{"original": info})
 		case http.MethodDelete:
-			if err := s.transcode.RemoveOriginal(ctx, trackID); err != nil {
+			warning, err := s.transcode.RemoveOriginal(ctx, trackID)
+			if err != nil {
 				s.dataError(w, err)
 				return
 			}
-			writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+			response := map[string]any{"ok": true}
+			if warning != "" {
+				response["warning"] = warning
+			}
+			writeJSON(w, http.StatusOK, response)
 		default:
 			methodNotAllowed(w)
 		}
@@ -82,7 +87,7 @@ func (s *Server) handleTrackOriginal(w http.ResponseWriter, r *http.Request, tra
 				s.dataError(w, err)
 				return
 			}
-			writeError(w, http.StatusBadRequest, "original_invalid", "源文件处理失败："+err.Error())
+			writeError(w, http.StatusBadRequest, "original_invalid", "原始文件处理失败："+err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, prepared)

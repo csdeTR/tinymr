@@ -39,8 +39,12 @@ func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleUpload(w, r)
+	case "originals":
+		s.handleOriginals(w, r)
 	case "storages":
 		s.handleStorages(w, r, parts[1:])
+	case "transfers":
+		s.handleTransfers(w, r, parts[1:])
 	case "storage-cleanup":
 		s.handleStorageCleanup(w, r, parts[1:])
 	default:
@@ -379,12 +383,11 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 
 	id := parts[0]
 	if len(parts) == 2 && parts[1] == "retry-upload" && r.Method == http.MethodPost {
-		track, err := s.transcode.RetryUploadTrack(ctx, id)
-		if err != nil {
+		if _, err := s.transcode.RetryUploadTrack(ctx, id); err != nil {
 			s.dataError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+		writeJSON(w, http.StatusOK, map[string]any{"queued": true})
 		return
 	}
 	if len(parts) == 2 && parts[1] == "retranscode" && r.Method == http.MethodPost {
@@ -398,11 +401,13 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 		if err := s.transcode.RetranscodeBitrate(ctx, id, body.Metadata, body.Bitrate); err != nil {
 			switch {
 			case errors.Is(err, transcode.ErrOriginalUnavailable):
-				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保存音频源文件，无法重新转码。")
+				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保存原始文件，无法重新转码。")
 			case errors.Is(err, transcode.ErrTrackPlaying):
 				writeError(w, http.StatusConflict, "track_playing", "该音频正在播放，无法重新转码。")
 			case errors.Is(err, transcode.ErrAlreadyTranscoding):
 				writeError(w, http.StatusConflict, "already_transcoding", "该音频已在转码队列中。")
+			case errors.Is(err, transcode.ErrTransferActive):
+				writeError(w, http.StatusConflict, "transfer_active", "该音频有尚未完成的传输任务，请先等待完成或移除任务。")
 			default:
 				s.dataError(w, err)
 			}
@@ -859,12 +864,11 @@ func (s *Server) handleImport(w http.ResponseWriter, r *http.Request, parts []st
 		return
 	}
 	if len(parts) == 2 && parts[1] == "retry-upload" && r.Method == http.MethodPost {
-		track, err := s.transcode.RetryUploadJob(ctx, parts[0])
-		if err != nil {
+		if _, err := s.transcode.RetryUploadJob(ctx, parts[0]); err != nil {
 			s.dataError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"track": track})
+		writeJSON(w, http.StatusOK, map[string]any{"queued": true})
 		return
 	}
 	writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
@@ -878,7 +882,7 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 	var remoteDelete *library.RemoteDeleteError
 	if errors.As(err, &remoteDelete) {
 		slog.Error("remote delete failed", "error", err)
-		writeErrorDetail(w, http.StatusBadGateway, "remote_delete_failed", "删除远端源文件失败。", remoteDelete.Error())
+		writeErrorDetail(w, http.StatusBadGateway, "remote_delete_failed", "删除远端原始文件失败。", remoteDelete.Error())
 		return
 	}
 	switch {
@@ -901,15 +905,17 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 	case errors.Is(err, library.ErrInvalidMode):
 		writeError(w, http.StatusBadRequest, "invalid_mode", "目录删除方式无效。")
 	case errors.Is(err, library.ErrStorageMissing):
-		writeError(w, http.StatusConflict, "storage_missing", "音频源文件所在的远端存储不存在。")
+		writeError(w, http.StatusConflict, "storage_missing", "音频原始文件所在的远端存储不存在。")
 	case errors.Is(err, transcode.ErrOriginalUnavailable):
-		writeError(w, http.StatusConflict, "original_unavailable", "音频源文件不可用。")
+		writeError(w, http.StatusConflict, "original_unavailable", "音频原始文件不可用。")
 	case errors.Is(err, transcode.ErrIncomingUnsafePath):
 		writeError(w, http.StatusBadRequest, "invalid_path", "文件路径无效。")
 	case errors.Is(err, transcode.ErrIncomingInUse):
 		writeError(w, http.StatusConflict, "file_in_use", "文件正在转码或已有任务，无法删除。")
+	case errors.Is(err, transcode.ErrTrackQueued):
+		writeErrorDetail(w, http.StatusConflict, "track_queued", "该音频仍在播放队列中，需先从队列移除。", err.Error())
 	default:
 		slog.Error("admin data error", "error", err)
-		writeError(w, http.StatusInternalServerError, "internal", "操作失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "操作失败。", err.Error())
 	}
 }

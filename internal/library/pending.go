@@ -64,11 +64,21 @@ func (m *Manager) UpdatePendingRemoteDelete(ctx context.Context, id int64, messa
 	return err
 }
 
-func (m *Manager) insertPendingRemoteDeletes(ctx context.Context, items []pendingRemote) {
+func insertPendingRemoteDeletes(ctx context.Context, tx *sql.Tx, items []pendingRemote) ([]int64, error) {
+	now := time.Now().UnixMilli()
+	ids := make([]int64, 0, len(items))
 	for _, item := range items {
-		now := time.Now().UnixMilli()
-		_, _ = m.store.DB.ExecContext(ctx, `INSERT INTO pending_remote_deletes
+		res, err := tx.ExecContext(ctx, `INSERT INTO pending_remote_deletes
 			(track_id, title, storage_id, object_key, last_error, created_at, updated_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?)`, item.trackID, item.title, item.storageID, item.key, item.message, now, now)
+		if err != nil {
+			return nil, err
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
 	}
+	return ids, nil
 }

@@ -2,6 +2,8 @@ package web
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -88,6 +90,9 @@ func seedResetContent(t *testing.T, srv *Server) {
 	if _, err := srv.store.DB.ExecContext(ctx, `INSERT INTO queue_items (position, track_id, title) VALUES (0, 't1', 'Song')`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := srv.store.DB.ExecContext(ctx, `UPDATE playhead SET track_id = 't1'`); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func countRows(t *testing.T, srv *Server, table string) int {
@@ -135,7 +140,7 @@ func TestFactoryResetClearsEverything(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("reset status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	for _, table := range []string{"tracks", "dirs", "playlists", "playlist_items", "queue_items", "history", "import_jobs", "settings", "sessions"} {
+	for _, table := range []string{"tracks", "dirs", "playlists", "playlist_items", "queue_items", "history", "import_jobs", "settings", "sessions", "storage_retirements"} {
 		if got := countRows(t, srv, table); got != 0 {
 			t.Fatalf("%s rows after reset = %d", table, got)
 		}
@@ -196,16 +201,25 @@ func TestFactoryResetRemoteFailureKeepsData(t *testing.T) {
 	rec := postJSON(t, srv, "/api/admin/factory-reset", map[string]any{
 		"password": "tinyradio", "confirm": "RESET", "purgeRemoteOriginals": true,
 	}, cookie)
-	if rec.Code != http.StatusBadGateway {
+	if rec.Code != http.StatusOK {
 		t.Fatalf("remote failure status = %d body=%s", rec.Code, rec.Body.String())
 	}
-	if got := countRows(t, srv, "tracks"); got != 1 {
-		t.Fatalf("tracks after failed reset = %d", got)
+	var body struct {
+		Warnings []string `json:"warnings"`
 	}
-	if got := countRows(t, srv, "settings"); got == 0 {
-		t.Fatal("settings cleared by failed reset")
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(srv.cfg.DataDir, "library", "A", "t1", "index.m3u8")); err != nil {
-		t.Fatalf("library file removed by failed reset: %v", err)
+	if len(body.Warnings) == 0 {
+		t.Fatal("expected remote purge warning")
+	}
+	if got := countRows(t, srv, "tracks"); got != 0 {
+		t.Fatalf("tracks after reset = %d", got)
+	}
+	if got := countRows(t, srv, "settings"); got != 0 {
+		t.Fatalf("settings after reset = %d", got)
+	}
+	if _, err := os.Stat(filepath.Join(srv.cfg.DataDir, "library", "A", "t1", "index.m3u8")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("library file survived reset: %v", err)
 	}
 }

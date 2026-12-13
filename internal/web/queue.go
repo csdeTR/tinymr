@@ -14,7 +14,7 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, parts []str
 		case http.MethodGet:
 			status, err := s.engine.Status(ctx)
 			if err != nil {
-				writeError(w, http.StatusInternalServerError, "internal", "读取队列失败。")
+				writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取队列失败。", err.Error())
 				return
 			}
 			writeJSON(w, http.StatusOK, status)
@@ -69,13 +69,13 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, parts []str
 		writeJSON(w, http.StatusOK, map[string]any{"added": added})
 	case "shuffle":
 		if err := s.engine.ShuffleQueue(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "打乱队列失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "打乱队列失败。", err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case "clear":
 		if err := s.engine.ClearQueue(ctx); err != nil {
-			writeError(w, http.StatusInternalServerError, "internal", "清空队列失败。")
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "清空队列失败。", err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -109,6 +109,6 @@ func queueError(w http.ResponseWriter, err error) {
 	case errors.Is(err, timeline.ErrNoCurrent):
 		writeError(w, http.StatusConflict, "no_current", "当前没有播放中的曲目。")
 	default:
-		writeError(w, http.StatusInternalServerError, "internal", "播放操作失败。")
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "播放操作失败。", err.Error())
 	}
 }

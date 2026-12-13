@@ -1,6 +1,8 @@
 package web
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -21,6 +23,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/timeline"
 	"github.com/csdeTR/tinymr/internal/transcode"
+	"github.com/csdeTR/tinymr/internal/transfer"
 	webassets "github.com/csdeTR/tinymr/web"
 )
 
@@ -30,6 +33,7 @@ type Server struct {
 	catalog       *catalog.Catalog
 	library       *library.Manager
 	transcode     *transcode.Service
+	transfers     *transfer.Queue
 	engine        *timeline.Engine
 	listeners     *listenerTokens
 	presence      *Presence
@@ -42,6 +46,8 @@ type Server struct {
 	lifecycleMu     sync.Mutex
 	resetMu         sync.Mutex
 	storageTests    sync.Map
+	indexOnce       sync.Once
+	indexBody       []byte
 	rootCtx         context.Context
 	serviceCancel   context.CancelFunc
 	servicesStarted bool
@@ -49,12 +55,18 @@ type Server struct {
 
 func New(cfg config.Config, st *store.Store) *Server {
 	cat := catalog.New(st)
+	transfers := transfer.New(transfer.Config{DataDir: cfg.DataDir, Store: st, Catalog: cat})
+	service := transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat)
+	service.SetTransferQueue(transfers)
+	manager := library.New(cfg.DataDir, st, cat)
+	manager.SetTransferQueue(transfers)
 	s := &Server{
 		cfg:           cfg,
 		store:         st,
 		catalog:       cat,
-		library:       library.New(cfg.DataDir, st, cat),
-		transcode:     transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat),
+		library:       manager,
+		transcode:     service,
+		transfers:     transfers,
 		engine:        timeline.New(st.DB, cat),
 		listeners:     newListenerTokens(),
 		presence:      NewPresence(),
@@ -77,13 +89,19 @@ func (s *Server) Start(ctx context.Context) error {
 	serviceCtx, cancel := context.WithCancel(ctx)
 	s.serviceCancel = cancel
 	s.lifecycleMu.Unlock()
+	if err := s.transfers.Start(serviceCtx); err != nil {
+		cancel()
+		return err
+	}
 	if err := s.transcode.Start(serviceCtx); err != nil {
 		cancel()
+		s.transfers.Stop()
 		return err
 	}
 	if err := s.engine.Start(serviceCtx); err != nil {
 		cancel()
 		s.transcode.Stop()
+		s.transfers.Stop()
 		return err
 	}
 	s.lifecycleMu.Lock()
@@ -104,6 +122,7 @@ func (s *Server) stopServices() bool {
 	s.serviceCancel = nil
 	s.lifecycleMu.Unlock()
 	s.transcode.Stop()
+	s.transfers.Stop()
 	s.engine.Shutdown()
 	if cancel != nil {
 		cancel()
@@ -120,13 +139,19 @@ func (s *Server) restartServices(ctx context.Context) error {
 	serviceCtx, cancel := context.WithCancel(root)
 	s.serviceCancel = cancel
 	s.lifecycleMu.Unlock()
+	if err := s.transfers.Start(serviceCtx); err != nil {
+		cancel()
+		return err
+	}
 	if err := s.transcode.Start(serviceCtx); err != nil {
 		cancel()
+		s.transfers.Stop()
 		return err
 	}
 	if err := s.engine.Start(serviceCtx); err != nil {
 		cancel()
 		s.transcode.Stop()
+		s.transfers.Stop()
 		return err
 	}
 	s.lifecycleMu.Lock()
@@ -166,7 +191,13 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.handleAdmin(w, r)
-	case r.URL.Path == "/admin" || r.URL.Path == "/admin/":
+	case r.URL.Path == "/":
+		s.serveIndex(w, r)
+	case r.URL.Path == "/play" || r.URL.Path == "/play/":
+		http.Redirect(w, r, "/", http.StatusMovedPermanently)
+	case r.URL.Path == "/favicon.ico":
+		w.WriteHeader(http.StatusNoContent)
+	case r.URL.Path == "/admin" || r.URL.Path == "/admin/" || strings.HasPrefix(r.URL.Path, "/admin/"):
 		s.serveIndex(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/"):
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
@@ -224,11 +255,29 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveIndex(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w)
-		return
-	}
-	s.serveEmbedded(w, r, "index.html", "text/html; charset=utf-8")
+	s.serveContent(w, r, "index.html", "text/html; charset=utf-8", s.indexDocument())
+}
+
+func (s *Server) indexDocument() []byte {
+	s.indexOnce.Do(func() {
+		body, err := fs.ReadFile(webassets.FS, "index.html")
+		if err != nil {
+			s.indexBody = []byte("<!doctype html><title>Tiny MusicRadio</title>")
+			return
+		}
+		html := string(body)
+		for _, name := range []string{"/app.css", "/i18n.js", "/vendor/Sortable.min.js", "/vendor/hls.min.js", "/app.js"} {
+			asset, err := fs.ReadFile(webassets.FS, strings.TrimPrefix(name, "/"))
+			if err != nil {
+				continue
+			}
+			sum := sha256.Sum256(asset)
+			version := hex.EncodeToString(sum[:4])
+			html = strings.ReplaceAll(html, `"`+name+`"`, `"`+name+`?v=`+version+`"`)
+		}
+		s.indexBody = []byte(html)
+	})
+	return s.indexBody
 }
 
 func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
@@ -244,34 +293,85 @@ func (s *Server) serveStatic(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) serveEmbedded(w http.ResponseWriter, r *http.Request, name, contentType string) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		methodNotAllowed(w)
-		return
-	}
 	body, err := fs.ReadFile(webassets.FS, name)
 	if err != nil {
 		http.NotFound(w, r)
 		return
 	}
-	sum := sha256.Sum256(body)
-	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
-	w.Header().Set("ETag", etag)
-	w.Header().Set("Cache-Control", "no-cache")
-	if match := r.Header.Get("If-None-Match"); match != "" && strings.Contains(match, etag) {
-		w.WriteHeader(http.StatusNotModified)
+	s.serveContent(w, r, name, contentType, body)
+}
+
+func (s *Server) serveContent(w http.ResponseWriter, r *http.Request, name, contentType string, body []byte) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		methodNotAllowed(w)
 		return
 	}
 	if contentType == "" {
 		contentType = contentTypeFor(name)
 	}
+	sum := sha256.Sum256(body)
+	etag := `"` + hex.EncodeToString(sum[:16]) + `"`
+	w.Header().Set("ETag", etag)
+	compressible := isCompressible(contentType)
+	if compressible {
+		w.Header().Set("Vary", "Accept-Encoding")
+	}
+	if r.URL.Query().Get("v") != "" && !strings.HasPrefix(contentType, "text/html") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-cache")
+	}
+	if match := r.Header.Get("If-None-Match"); match != "" && strings.Contains(match, etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	payload := body
+	if compressible && len(body) > 1024 && acceptsGzip(r.Header.Get("Accept-Encoding")) {
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(body); err != nil {
+			http.Error(w, "compression failed", http.StatusInternalServerError)
+			return
+		}
+		if err := zw.Close(); err != nil {
+			http.Error(w, "compression failed", http.StatusInternalServerError)
+			return
+		}
+		payload = buf.Bytes()
+		w.Header().Set("Content-Encoding", "gzip")
+	}
 	w.Header().Set("Content-Type", contentType)
-	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(body)))
+	w.Header().Set("Content-Length", fmt.Sprintf("%d", len(payload)))
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	_, _ = w.Write(payload)
+}
+
+func acceptsGzip(header string) bool {
+	for _, part := range strings.Split(header, ",") {
+		fields := strings.Split(strings.TrimSpace(part), ";")
+		if !strings.EqualFold(strings.TrimSpace(fields[0]), "gzip") {
+			continue
+		}
+		disabled := false
+		for _, param := range fields[1:] {
+			if strings.TrimSpace(param) == "q=0" {
+				disabled = true
+			}
+		}
+		return !disabled
+	}
+	return false
+}
+
+func isCompressible(contentType string) bool {
+	return strings.HasPrefix(contentType, "text/") ||
+		strings.HasPrefix(contentType, "application/json") ||
+		strings.HasPrefix(contentType, "application/javascript") ||
+		strings.HasPrefix(contentType, "image/svg")
 }
 
 func contentTypeFor(name string) string {
@@ -290,6 +390,8 @@ func contentTypeFor(name string) string {
 		return "image/svg+xml"
 	case ".png":
 		return "image/png"
+	case ".ico":
+		return "image/x-icon"
 	case ".ttf":
 		return "font/ttf"
 	case ".woff2":
