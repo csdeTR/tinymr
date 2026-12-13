@@ -1,19 +1,14 @@
 # 服务器运行示例：直接拉取在线镜像，不需要源码与构建环境。
-# 首次启动前先执行 mkdir -p data，目录属主需与 TINYMR_UID 和 TINYMR_GID 一致。
-# 默认使用南京大学 GHCR 镜像，可用 TINYMR_IMAGE 覆盖。
+# 首次启动前先执行 mkdir -p data，目录属主需与 user 字段一致。
+# 默认使用南京大学 GHCR 镜像；宿主 UID 不是 1000 或端口冲突时直接编辑本文件。
 services:
   tinymr:
     # 官方 GHCR：ghcr.io/csdetr/tinymr:latest
     # 本地构建：tinymr:local
-    image: ${TINYMR_IMAGE:-ghcr.nju.edu.cn/csdetr/tinymr:latest}
-    user: "${TINYMR_UID:-1000}:${TINYMR_GID:-1000}"
+    image: ghcr.nju.edu.cn/csdetr/tinymr:latest
+    user: "1000:1000"
     ports:
-      - "${TINYMR_PORT:-6044}:6044"
-    environment:
-      TZ: ${TZ:-UTC}
-      TINYMR_LOG_LEVEL: ${TINYMR_LOG_LEVEL:-info}
-      TINYMR_TRUST_PROXY: ${TINYMR_TRUST_PROXY:-false}
-      TINYMR_MAX_UPLOAD_MB: ${TINYMR_MAX_UPLOAD_MB:-1024}
+      - "6044:6044"
     volumes:
       - ./data:/data
     restart: unless-stopped
