@@ -403,6 +403,7 @@
       "library.m192": "添加源文件",
       "library.m193": "该音频未保存源文件，无法重新转码。",
       "library.m194": "返回",
+      "library.m211": "曲目超过 {limit} 首，仅加载前 {limit} 首，请用搜索缩小范围。",
       "import.m001": "已完成",
       "import.m002": "失败",
       "import.m003": "转码中",

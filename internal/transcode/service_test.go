@@ -3,6 +3,7 @@ package transcode
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -347,6 +348,54 @@ func TestDeleteTasksRecycleRejectsExistingTarget(t *testing.T) {
 	}
 	if count != 1 {
 		t.Fatalf("job removed: %d", count)
+	}
+}
+
+func TestRetranscodeDirCoversAllPages(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	original := filepath.Join(t.TempDir(), "a.mp3")
+	if err := os.WriteFile(original, []byte("0123456789"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 501; i++ {
+		id := fmt.Sprintf("t%03d", i)
+		track := catalog.Track{
+			ID: id, DirID: dir.ID, Title: id, DurationMS: 1000, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: 1,
+			Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+			LibraryPath: "A/" + id, OriginalPath: original, OriginalName: "a.mp3",
+			OriginalKept: true, OriginalStorage: "local", OriginalSizeBytes: 10,
+			CreatedAt: int64(i + 1), UpdatedAt: 1,
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	created, err := svc.RetranscodeDirBitrate(ctx, dir.ID, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if created != 501 {
+		t.Fatalf("created = %d", created)
+	}
+	var jobs int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs`).Scan(&jobs); err != nil {
+		t.Fatal(err)
+	}
+	if jobs != 501 {
+		t.Fatalf("jobs = %d", jobs)
 	}
 }
 

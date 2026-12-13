@@ -1754,6 +1754,8 @@
       },
       onboarding: { step: 0, env: { checked: false, checking: false, ffmpeg: {}, ffprobe: {} } },
       tracks: [],
+      tracksTotal: 0,
+      tracksTruncated: false,
       dirs: [],
       playlists: [],
       queue: [],
@@ -3607,18 +3609,6 @@
   }
 
 
-  function openPlRename() {
-    var pl = playlistById(ui.playlistId);
-    if (!pl) return;
-    openModal(
-      modalHead(tr('playlists.m025')) +
-      '<div class="modal-body"><div class="field"><label for="pr">' + tr('playlists.m026') + '</label><input class="input" id="pr" value="' + esc(pl.name) + '"></div></div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('playlists.m027') + '</button><button class="btn btn-primary" data-action="pl-rename-ok">' + tr('playlists.m028') + '</button></div>'
-    );
-  }
-
-
-
   function openPlAddItems() {
     var pl = playlistById(ui.playlistId);
     if (!pl) return;
@@ -3892,6 +3882,9 @@
   }
 
   function renderLibrary() {
+    var searchActive = ui.searchResults !== null;
+    var total = searchActive ? (ui.searchTotal || ui.searchResults.length) : (state.tracksTotal || state.tracks.length);
+    var truncated = searchActive ? !!ui.searchTruncated : !!state.tracksTruncated;
     var sortOpts = [
       ['added-desc', tr('library.m161')],
       ['added-asc', tr('library.m162')],
@@ -3905,7 +3898,8 @@
     ].map(function (o) { return '<option value="' + o[0] + '"' + (ui.librarySort === o[0] ? ' selected' : '') + '>' + o[1] + '</option>'; }).join('');
     var content =
       '<div class="page-head">' +
-      '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + state.tracks.length + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div></div>' +
+      '<div><h1>' + tr('library.m007') + '</h1><div class="sub">' + total + ' ' + tr('library.m008') + state.dirs.length + ' ' + tr('library.m009') + '</div>' +
+      (truncated ? '<div class="hint" style="margin-top:4px">' + tr('library.m211', { limit: TRACK_FETCH_MAX }) + '</div>' : '') + '</div>' +
       '<div class="actions"><div class="common-tools">' +
       batchToggleHTML('lib') +
       '<button class="btn btn-sm" data-action="lib-refresh">' + icon('refresh') + tr('library.m083') + '</button>' +
@@ -3980,14 +3974,18 @@
     ui.selAnchor.lib = null;
     if (!q) {
       ui.searchResults = null;
+      ui.searchTotal = 0;
+      ui.searchTruncated = false;
       refreshLibraryRows();
       return;
     }
     var seq = (ui.searchSeq || 0) + 1;
     ui.searchSeq = seq;
-    api('/api/admin/tracks?limit=500&q=' + encodeURIComponent(q)).then(function (res) {
+    fetchAllTracks(q).then(function (res) {
       if (ui.searchSeq !== seq) return;
-      ui.searchResults = (res.tracks || []).map(adaptTrack);
+      ui.searchResults = res.tracks;
+      ui.searchTotal = res.total;
+      ui.searchTruncated = res.truncated;
       refreshLibraryRows();
     }).catch(function (e) { notifyError(e); });
   }
@@ -4440,7 +4438,7 @@
       var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + (Number(f.bitrate) || state.settings.bitrate) + ' kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
       var remoteBadge = '';
       if (f.remoteState === 'failed') remoteBadge = ' <span class="badge badge-danger">' + tr('import.m093') + '</span>';
-      else if (f.remoteState === 'uploading') remoteBadge = ' <span class="badge badge-warn">' + tr('import.m094') + '</span>';
+      else if (f.remoteState === 'pending') remoteBadge = ' <span class="badge badge-warn">' + tr('import.m046') + '</span>';
       note = (f.queueNo ? '<span class="mono">#' + f.queueNo + '</span> ' : '') + note + remoteBadge;
       var ops = f.status === 'failed' ? '<button class="btn btn-sm" data-action="import-retry" data-idx="' + i + '">' + tr('import.m009') + '</button>' : '';
       if (f.remoteState === 'failed') ops += '<button class="btn btn-sm" data-action="import-retry-upload" data-idx="' + i + '">' + tr('import.m095') + '</button>';
@@ -5690,9 +5688,6 @@
         break;
       case 'pl-new': openNewPlaylist(); break;
       case 'pl-new-ok': createPlaylist(); break;
-      case 'pl-rename': openPlRename(); break;
-      case 'pl-rename-ok': renamePlaylist(); break;
-      case 'pl-delete': deletePlaylist(); break;
       case 'pl-add-items': openPlAddItems(); break;
       case 'pl-add-ok': plAddOk(); break;
       case 'pl-to-queue': plToQueue(); break;
@@ -6154,9 +6149,31 @@
     }
   }
 
+  var TRACK_PAGE_SIZE = 500;
+  var TRACK_FETCH_MAX = 5000;
+
+  async function fetchAllTracks(query) {
+    var q = query ? '&q=' + encodeURIComponent(query) : '';
+    var first = await api('/api/admin/tracks?limit=' + TRACK_PAGE_SIZE + '&offset=0' + q);
+    var tracks = first.tracks || [];
+    var total = first.total || tracks.length;
+    var limit = Math.min(total, TRACK_FETCH_MAX);
+    if (tracks.length < limit) {
+      var offsets = [];
+      for (var offset = TRACK_PAGE_SIZE; offset < limit; offset += TRACK_PAGE_SIZE) offsets.push(offset);
+      var pages = await Promise.all(offsets.map(function (offset) {
+        return api('/api/admin/tracks?limit=' + TRACK_PAGE_SIZE + '&offset=' + offset + q);
+      }));
+      pages.forEach(function (page) { tracks = tracks.concat(page.tracks || []); });
+    }
+    return { tracks: tracks.map(adaptTrack), total: total, truncated: total > TRACK_FETCH_MAX };
+  }
+
   async function refreshTracks() {
-    var res = await api('/api/admin/tracks?limit=500');
-    state.tracks = (res.tracks || []).map(adaptTrack);
+    var res = await fetchAllTracks('');
+    state.tracks = res.tracks;
+    state.tracksTotal = res.total;
+    state.tracksTruncated = res.truncated;
   }
 
   async function refreshStatus() {
@@ -6206,12 +6223,14 @@
 
   async function refreshAdmin() {
     var results = await Promise.all([
-      api('/api/admin/dirs'), api('/api/admin/tracks'), api('/api/admin/queue'),
+      api('/api/admin/dirs'), fetchAllTracks(''), api('/api/admin/queue'),
       api('/api/admin/import/status'), api('/api/admin/listeners'), api('/api/admin/settings'),
       api('/api/admin/import/incoming')
     ]);
     state.dirs = adaptDirs(results[0].dirs || []);
-    state.tracks = (results[1].tracks || []).map(adaptTrack);
+    state.tracks = results[1].tracks;
+    state.tracksTotal = results[1].total;
+    state.tracksTruncated = results[1].truncated;
     applyStatus(results[2]);
     state.incoming = (results[3].jobs || []).map(adaptJob);
     state.incomingFiles = (results[6].files || []).map(adaptIncomingFile);
@@ -6501,31 +6520,6 @@
       toast(tr('playlists.m024'));
       render();
     } catch (e) { $('#pe').textContent = e.message; }
-  }
-
-  async function renamePlaylist() {
-    var pl = playlistById(ui.playlistId);
-    var name = (($('#pr') || {}).value || '').trim();
-    if (!pl || !name) return;
-    try {
-      await api('/api/admin/playlists/' + pl.id, { method: 'PATCH', body: { name: name } });
-      await refreshPlaylists();
-      closeModal();
-      render();
-    } catch (e) { notifyError(e); }
-  }
-
-  function deletePlaylist() {
-    var pl = playlistById(ui.playlistId);
-    if (!pl) return;
-    confirmBox(tr('playlists.m029'), tr('playlists.m030'), tr('playlists.m031'), true, function (ok) {
-      if (!ok) return;
-      api('/api/admin/playlists/' + pl.id, { method: 'DELETE' }).then(refreshPlaylists).then(function () {
-        if (ui.playlistId === pl.id) ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
-        toast(tr('playlists.m032'));
-        render();
-      }).catch(function (e) { notifyError(e); });
-    });
   }
 
   async function plAddOk() {

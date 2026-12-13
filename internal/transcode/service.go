@@ -871,17 +871,24 @@ func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) 
 }
 
 func (s *Service) RetranscodeDirBitrate(ctx context.Context, dirID int64, bitrate int) (int, error) {
-	tracks, _, err := s.catalog.Tracks(ctx, &dirID, "", 500, 0)
-	if err != nil {
-		return 0, err
-	}
 	created := 0
-	for _, track := range tracks {
-		if !track.OriginalKept {
-			continue
+	offset := 0
+	for {
+		tracks, total, err := s.catalog.Tracks(ctx, &dirID, "", 500, offset)
+		if err != nil {
+			return created, err
 		}
-		if err := s.RetranscodeBitrate(ctx, track.ID, nil, bitrate); err == nil {
-			created++
+		for _, track := range tracks {
+			if !track.OriginalKept {
+				continue
+			}
+			if err := s.RetranscodeBitrate(ctx, track.ID, nil, bitrate); err == nil {
+				created++
+			}
+		}
+		offset += len(tracks)
+		if len(tracks) == 0 || offset >= total {
+			break
 		}
 	}
 	return created, nil

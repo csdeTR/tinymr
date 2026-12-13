@@ -287,6 +287,33 @@ func TestPlaylistOperations(t *testing.T) {
 	}
 }
 
+func TestTracksPaginationWindow(t *testing.T) {
+	ctx := context.Background()
+	cat, _ := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "A")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		track := catalog.Track{
+			ID: "t" + string(rune('a'+i)), DirID: dir.ID, Title: "T", DurationMS: 1000, Bitrate: 128,
+			SampleRate: 48000, Channels: 2, SegmentCount: 1,
+			Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+			LibraryPath: "A/t", CreatedAt: int64(i + 1), UpdatedAt: 1,
+		}
+		if err := cat.CreateTrack(ctx, track); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tracks, total, err := cat.Tracks(ctx, &dir.ID, "", 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if total != 3 || len(tracks) != 2 {
+		t.Fatalf("tracks = %d, total = %d", len(tracks), total)
+	}
+}
+
 func TestDeleteSystemDirRejected(t *testing.T) {
 	ctx := context.Background()
 	cat, st := newCatalog(t)
