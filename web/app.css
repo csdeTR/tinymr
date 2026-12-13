@@ -1204,3 +1204,16 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
 
 .lib-storage { display: inline-flex; align-items: center; gap: 4px; min-width: 0; overflow: hidden; white-space: nowrap; }
 .lib-storage .badge { flex: none; }
+
+.pager { display: flex; align-items: center; justify-content: space-between; gap: 10px 16px; flex-wrap: wrap; padding: 10px 14px; border-top: 1px solid var(--line); }
+.pager-meta { color: var(--muted); font-size: 12.5px; }
+.pager-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.pager-page { color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.pager-size { display: inline-flex; align-items: center; gap: 6px; color: var(--muted); font-size: 12.5px; white-space: nowrap; }
+.pager-size .select { width: auto; min-width: 82px; padding-top: 4px; padding-bottom: 4px; }
+@media (max-width: 520px) {
+  .pager { padding: 9px 10px; }
+  .pager-meta { width: 100%; order: 2; }
+  .pager-controls { width: 100%; justify-content: space-between; }
+  .pager-size .select { min-width: 76px; }
+}

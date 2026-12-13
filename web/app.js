@@ -1955,6 +1955,9 @@
     importTab: 'incoming',
     settingsTabAnim: false,
     importTabAnim: false,
+    pages: {},
+    queueDragging: false,
+    plAddPicks: {},
     batchMode: { lib: false, pl: false, jobs: false, incoming: false, orig: false, transfer: false, cleanup: false },
     selAnchor: { lib: null, pl: null, jobs: null, incoming: null, orig: null, transfer: null, cleanup: null },
     sidePanels: { pl: false },
@@ -1966,6 +1969,88 @@
     var sideState = JSON.parse(localStorage.getItem('tmr.sidePanels') || '{}');
     ui.sidePanels.pl = !!sideState.pl;
   } catch (e) {}
+
+  /* ---------- 分页 ---------- */
+
+  var PAGE_SIZES = [10, 20, 50, 100, 200, 0];
+  var PAGE_DEFAULT = 20;
+  var PAGE_SIZE_STORE = 'tmr.pageSizes';
+  var pageSizes = {};
+  try { pageSizes = JSON.parse(localStorage.getItem(PAGE_SIZE_STORE) || '{}') || {}; } catch (e) { pageSizes = {}; }
+
+  function pageSize(key) {
+    var n = Number(pageSizes[key]);
+    return PAGE_SIZES.indexOf(n) >= 0 ? n : PAGE_DEFAULT;
+  }
+
+  function setPageSize(key, size) {
+    size = Number(size);
+    if (PAGE_SIZES.indexOf(size) < 0) size = PAGE_DEFAULT;
+    pageSizes[key] = size;
+    try { localStorage.setItem(PAGE_SIZE_STORE, JSON.stringify(pageSizes)); } catch (e) {}
+  }
+
+  function pageInfo(key, total) {
+    total = Math.max(0, Number(total) || 0);
+    var size = pageSize(key);
+    var pages = size ? Math.max(1, Math.ceil(total / size)) : 1;
+    var page = Math.max(1, Math.min(Number(ui.pages[key]) || 1, pages));
+    ui.pages[key] = page;
+    var start = size ? (page - 1) * size : 0;
+    var end = size ? Math.min(start + size, total) : total;
+    return { key: key, page: page, size: size, pages: pages, start: start, end: end, total: total };
+  }
+
+  function pageData(key, items) {
+    items = items || [];
+    var info = pageInfo(key, items.length);
+    return { items: items.slice(info.start, info.end), info: info };
+  }
+
+  function resetPage(key) {
+    ui.pages[key] = 1;
+  }
+
+  function pagerHTML(key, total) {
+    var info = pageInfo(key, total);
+    if (!info.total) return '';
+    var opts = PAGE_SIZES.map(function (n) {
+      return '<option value="' + n + '"' + (n === info.size ? ' selected' : '') + '>' + (n || tr('pager.m006')) + '</option>';
+    }).join('');
+    return '<div class="pager" data-pager="' + key + '">' +
+      '<span class="pager-meta">' + tr('pager.m002', { from: info.start + 1, to: info.end, total: info.total }) + '</span>' +
+      '<div class="pager-controls">' +
+      '<button class="btn btn-sm" data-action="page-prev" data-page-key="' + key + '"' + (info.page <= 1 ? ' disabled' : '') + '>' + tr('pager.m003') + '</button>' +
+      '<span class="pager-page">' + tr('pager.m005', { page: info.page, pages: info.pages }) + '</span>' +
+      '<button class="btn btn-sm" data-action="page-next" data-page-key="' + key + '"' + (info.page >= info.pages ? ' disabled' : '') + '>' + tr('pager.m004') + '</button>' +
+      '<label class="pager-size"><span>' + tr('pager.m001') + '</span><select class="select" data-page-size="' + key + '">' + opts + '</select></label>' +
+      '</div></div>';
+  }
+
+  function refreshPaged(key) {
+    ui.selAnchor[key] = null;
+    switch (key) {
+      case 'library': refreshLibraryRows(); break;
+      case 'originals': refreshOriginalsRows(); break;
+      case 'importJobs':
+      case 'importIncoming': renderImport(); break;
+      case 'transfers': applyTransfers(); break;
+      case 'cleanup': renderStoragePage(); break;
+      case 'queue': renderQueue(); break;
+      case 'playlists':
+      case 'playlistItems': renderPlaylists(); break;
+      case 'history': renderHistoryModal(); break;
+      case 'listeners': renderListenersModal(); break;
+      case 'queueAdd': renderQueueAddModal(); break;
+      case 'playlistAdd': collectPlAddPicks(); renderPlaylistAddModal(); break;
+      case 'playlistTargets': syncPickerState(); renderPlaylistPicker(); break;
+    }
+  }
+
+  function changePage(key, page) {
+    ui.pages[key] = page;
+    refreshPaged(key);
+  }
 
   /* ---------- 提示与弹层 ---------- */
 
@@ -2129,7 +2214,7 @@
   function selectAllBatch(key) {
     var map = selectionMap(key);
     if (key === 'pl') {
-      applyPlSelection(selRows(key).map(function (row) { return Number(row.getAttribute('data-sel-id')); }));
+      applyPlSelection(selRows(key).map(function (row) { return Number(row.getAttribute('data-sel-id')); }), true);
       return;
     }
     selRows(key).forEach(function (row) { map[row.getAttribute('data-sel-id')] = true; });
@@ -2138,10 +2223,11 @@
   function invertBatch(key) {
     var map = selectionMap(key);
     if (key === 'pl') {
-      var current = {};
-      selRows(key).forEach(function (row) { current[row.getAttribute('data-sel-id')] = !!map[row.getAttribute('data-sel-id')]; });
-      applyPlSelection(selRows(key).filter(function (row) { return !current[row.getAttribute('data-sel-id')]; })
-        .map(function (row) { return Number(row.getAttribute('data-sel-id')); }));
+      selRows(key).forEach(function (row) {
+        var id = row.getAttribute('data-sel-id');
+        if (map[id]) delete map[id]; else map[id] = true;
+      });
+      syncPlSelection();
       return;
     }
     selRows(key).forEach(function (row) {
@@ -2914,12 +3000,21 @@
       notifyError(e);
       return;
     }
-    var rows = items.slice(0, 20).map(function (h, i) {
+    ui.historyItems = items;
+    resetPage('history');
+    renderHistoryModal();
+  }
+
+  function renderHistoryModal() {
+    var items = ui.historyItems || [];
+    var paged = pageData('history', items);
+    var rows = paged.items.map(function (h, local) {
+      var i = paged.info.start + local;
       return '<div class="history-row"><span class="idx">' + (i + 1) + '</span><span class="t-title"><b>' + esc(h.title) + '</b><span>' + esc(h.artist) + '</span></span><span class="at">' + fmtClock(h.startedAt) + '</span></div>';
     }).join('');
     openModal(
       modalHead(tr('play.m025'), tr('play.m052') + ' 200 ' + tr('play.m027')) +
-      '<div class="modal-body"><div class="history-list">' + (rows || '<div class="empty">' + tr('play.m028') + '</div>') + '</div></div>' +
+      '<div class="modal-body"><div class="history-list">' + (rows || '<div class="empty">' + tr('play.m028') + '</div>') + '</div>' + pagerHTML('history', items.length) + '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('play.m029') + '</button></div>'
     );
   }
@@ -3398,7 +3493,9 @@
       var dur = currentDuration();
       pct = dur > 0 ? Math.min(100, elapsed / dur * 100) : 0;
     }
-    var rows = state.queue.map(function (e, idx) {
+    var queuePage = pageData('queue', state.queue);
+    var rows = queuePage.items.map(function (e, local) {
+      var idx = queuePage.info.start + local;
       var m = entryMeta(e);
       if (!m) return '';
       return '<div class="queue-row" data-idx="' + idx + '">' +
@@ -3439,7 +3536,8 @@
       '</div>' +
       '<div class="card" style="overflow:hidden">' +
       '<div class="panel-head"><div class="section-title" style="margin:0">' + tr('queue.m027') + '</div><button class="btn btn-sm btn-ghost" data-action="queue-add">' + icon('list') + tr('queue.m028') + '</button></div>' +
-      (rows || '<div class="empty">' + tr('queue.m029') + '</div>') +
+      '<div id="queue-rows">' + (rows || '<div class="empty">' + tr('queue.m029') + '</div>') + '</div>' +
+      pagerHTML('queue', state.queue.length) +
       '</div>';
     adminShell('queue', content);
     bindQueueDrag();
@@ -3448,12 +3546,18 @@
 
 
   function openQueueAdd() {
-    var rows = state.playlists.map(function (p) {
+    resetPage('queueAdd');
+    renderQueueAddModal();
+  }
+
+  function renderQueueAddModal() {
+    var paged = pageData('queueAdd', state.playlists);
+    var rows = paged.items.map(function (p) {
       return '<div class="picker-row"><span class="t-title grow"><b>' + esc(p.name) + '</b><span>' + p.items.length + ' ' + tr('queue.m033') + '</span></span><button class="btn btn-sm" data-action="queue-add-pl" data-id="' + p.id + '">' + tr('queue.m034') + '</button></div>';
     }).join('');
     openModal(
       modalHead(tr('queue.m035'), tr('queue.m036')) +
-      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('queue.m037') + '</div>') + '</div></div>' +
+      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('queue.m037') + '</div>') + '</div>' + pagerHTML('queueAdd', state.playlists.length) + '</div>' +
       '<div class="modal-foot"><a class="btn" href="/admin/library" data-action="modal-close">' + tr('queue.m038') + '</a><button class="btn" data-action="modal-close">' + tr('queue.m039') + '</button></div>'
     );
   }
@@ -3472,12 +3576,15 @@
     var valid = {};
     if (pl) pl.items.forEach(function (it) { valid[it.id] = true; });
     Object.keys(ui.plSelected).forEach(function (id) { if (!valid[id]) delete ui.plSelected[id]; });
-    var list = state.playlists.map(function (p) {
+    var sidebarPage = pageData('playlists', state.playlists);
+    var list = sidebarPage.items.map(function (p) {
       return '<div class="pl-item-row"><button class="pl-item' + (p.id === ui.playlistId ? ' active' : '') + '" data-action="pl-select" data-id="' + p.id + '">' + icon('list') + '<span class="name">' + esc(p.name) + '</span><span class="count">' + p.items.length + '</span></button>' +
         '<button class="btn-icon pl-item-more" data-action="pl-item-more" data-id="' + p.id + '" title="' + tr('playlists.m004') + '">' + icon('more') + '</button></div>';
     }).join('');
 
-    var items = pl ? pl.items.map(function (it, idx) {
+    var itemPage = pl ? pageData('playlistItems', pl.items) : null;
+    var items = pl ? itemPage.items.map(function (it, local) {
+      var idx = itemPage.info.start + local;
       var t = trackById(it.trackId);
       if (!t) return '';
       var sel = !!ui.plSelected[it.id];
@@ -3504,7 +3611,7 @@
       '<div class="page-actions"><button class="btn btn-sm btn-primary" data-action="pl-new">' + icon('plus') + tr('playlists.m007') + '</button></div></div>' +
       '</div>' +
       '<div class="split split-narrow' + (ui.sidePanels.pl ? ' side-hidden' : '') + '">' +
-      '<aside class="card panel" data-side-panel="pl"><div class="panel-head" style="padding:0 0 10px;border-bottom:0"><div class="section-title" style="margin:0">' + tr('playlists.m008') + '</div></div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div></aside>' +
+      '<aside class="card panel" data-side-panel="pl"><div class="panel-head" style="padding:0 0 10px;border-bottom:0"><div class="section-title" style="margin:0">' + tr('playlists.m008') + '</div></div><div class="pl-list">' + (list || '<div class="empty">' + tr('playlists.m009') + '</div>') + '</div>' + pagerHTML('playlists', state.playlists.length) + '</aside>' +
       '<section class="card" style="overflow:hidden">' +
       (pl ?
         '<div class="panel-head pl-head"><div><h3 style="font-size:16px;font-weight:600">' + esc(pl.name) + '</h3><div class="meta" style="font-size:12px">' + pl.items.length + ' ' + tr('playlists.m010') + '</div></div>' +
@@ -3513,7 +3620,8 @@
         '<button class="btn btn-sm" data-action="pl-to-queue">' + icon('layers') + tr('playlists.m011') + '</button>' +
         '<button class="btn btn-sm" data-action="pl-add-items">' + icon('plus') + tr('playlists.m012') + '</button>' +
         '</div></div>' +
-        '<div class="pl-items' + (transcodeBusy() ? ' list-locked' : '') + '">' + (items || '<div class="empty"><strong>' + tr('playlists.m015') + '</strong>' + tr('playlists.m016') + '</div>') + '</div>'
+        '<div class="pl-items' + (transcodeBusy() ? ' list-locked' : '') + '">' + (items || '<div class="empty"><strong>' + tr('playlists.m015') + '</strong>' + tr('playlists.m016') + '</div>') + '</div>' +
+        pagerHTML('playlistItems', pl.items.length)
         : '<div class="empty"><strong>' + tr('playlists.m017') + '</strong>' + tr('playlists.m018') + '</div>') +
       '</section></div>' +
       batchbarSlot('pl');
@@ -3597,6 +3705,7 @@
     ui.plSelected = {};
     ui.batchMode.pl = false;
     ui.selAnchor.pl = null;
+    resetPage('playlistItems');
     render();
   }
 
@@ -3609,18 +3718,34 @@
   }
 
 
+  function collectPlAddPicks() {
+    $$('#veil-root [data-pick-track]').forEach(function (cb) {
+      var id = cb.getAttribute('data-pick-track');
+      if (cb.checked) ui.plAddPicks[id] = true;
+      else delete ui.plAddPicks[id];
+    });
+  }
+
   function openPlAddItems() {
+    ui.trackPickerSkip = true;
+    ui.plAddPicks = {};
+    resetPage('playlistAdd');
+    renderPlaylistAddModal();
+  }
+
+  function renderPlaylistAddModal() {
     var pl = playlistById(ui.playlistId);
     if (!pl) return;
-    ui.trackPickerSkip = true;
     var existing = {};
     pl.items.forEach(function (it) { existing[it.trackId] = true; });
-    var rows = state.tracks.map(function (t) {
-      return '<label class="picker-row"><input class="checkbox" type="checkbox" data-pick-track="' + esc(t.id) + '"><span class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + ' / ' + esc(t.dir) + (existing[t.id] ? ' / ' + tr('playlists.m087') : '') + '</span></span></label>';
+    var paged = pageData('playlistAdd', state.tracks);
+    var rows = paged.items.map(function (t) {
+      var checked = !!ui.plAddPicks[t.id];
+      return '<label class="picker-row"><input class="checkbox" type="checkbox" data-pick-track="' + esc(t.id) + '"' + (checked ? ' checked' : '') + '><span class="t-title"><b>' + esc(t.title) + '</b><span>' + esc(t.artist) + ' / ' + esc(t.dir) + (existing[t.id] ? ' / ' + tr('playlists.m087') : '') + '</span></span></label>';
     }).join('');
     openModal(
       modalHead(tr('playlists.m033'), tr('playlists.m034')) +
-      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('playlists.m035') + '</div>') + '</div>' +
+      '<div class="modal-body"><div class="picker-list">' + (rows || '<div class="empty">' + tr('playlists.m035') + '</div>') + '</div>' + pagerHTML('playlistAdd', state.tracks.length) +
       '<div class="set-field" style="margin-top:10px"><div class="info"><b>' + tr('playlists.m081') + '</b><span>' + tr('playlists.m082') + '</span></div><label class="switch"><input type="checkbox" id="pl-add-skip" checked><span class="track"></span></label></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('playlists.m036') + '</button><button class="btn btn-primary" data-action="pl-add-ok">' + tr('playlists.m037') + '</button></div>'
@@ -3728,6 +3853,7 @@
     else if (key === 'bitrate') ui.librarySort = current === 'bitrate' ? 'bitrate-asc' : 'bitrate';
     else if (key === 'duration') ui.librarySort = current === 'duration' ? 'duration-asc' : 'duration';
     else if (key === 'storage') ui.librarySort = current === 'storage' ? 'storage-desc' : 'storage';
+    resetPage('library');
     refreshLibraryRows();
     var sel = $('#lib-sort');
     if (sel) {
@@ -3843,6 +3969,7 @@
     if (!folders.length && !tracks.length) {
       return '<div class="empty"><strong>' + tr('library.m002') + '</strong>' + tr('library.m003') + '</div>';
     }
+    var paged = pageData('library', tracks);
     var out = '';
     var parent = searching ? null : parentDirPath(ui.libraryDir);
     if (parent !== null) {
@@ -3853,7 +3980,7 @@
         '<div class="ops"></div></div>';
     }
     out += folders.map(libraryFolderRow).join('');
-    if (tracks.length) out += libraryTableHTML(tracks);
+    if (tracks.length) out += libraryTableHTML(paged.items) + pagerHTML('library', tracks.length);
     return out;
   }
 
@@ -3972,6 +4099,7 @@
     var q = ui.search.trim();
     ui.selected = {};
     ui.selAnchor.lib = null;
+    resetPage('library');
     if (!q) {
       ui.searchResults = null;
       ui.searchTotal = 0;
@@ -4190,6 +4318,7 @@
       action: 'add', kind: 'tracks', trackIds: trackIds.slice(), itemIds: [],
       sourcePlaylistId: null, targetID: null, selected: {}, skipDuplicates: true, name: ''
     };
+    resetPage('playlistTargets');
     renderPlaylistPicker();
   }
 
@@ -4203,6 +4332,7 @@
       sourcePlaylistId: source, targetID: targets[0] ? targets[0].id : null,
       selected: {}, skipDuplicates: true, name: ''
     };
+    resetPage('playlistTargets');
     renderPlaylistPicker();
   }
 
@@ -4214,14 +4344,15 @@
     var count = isAdd ? p.trackIds.length : p.itemIds.length;
     var sub = isAdd ? tr('library.m051') : tr('playlists.m073', { n: count });
     var targets = state.playlists.filter(function (pl) { return isAdd || pl.id !== p.sourcePlaylistId; });
-    var rows = targets.map(function (pl) {
+    var paged = pageData('playlistTargets', targets);
+    var rows = paged.items.map(function (pl) {
       var checked = isAdd ? !!p.selected[pl.id] : Number(p.targetID) === Number(pl.id);
       return '<label class="picker-row"><input class="checkbox" type="' + (isAdd ? 'checkbox' : 'radio') + '" name="picker-target" data-pick-pl="' + pl.id + '"' + (checked ? ' checked' : '') + '><span class="t-title"><b>' + esc(pl.name) + '</b><span>' + pl.items.length + ' ' + tr('library.m049') + '</span></span></label>';
     }).join('');
     openModal(
       modalHead(title, sub) +
       '<div class="modal-body">' +
-      '<div class="picker-list">' + (rows || '<div class="empty">' + tr('library.m052') + '</div>') + '</div>' +
+      '<div class="picker-list">' + (rows || '<div class="empty">' + tr('library.m052') + '</div>') + '</div>' + pagerHTML('playlistTargets', targets.length) +
       '<div class="field" style="margin-top:12px"><label for="picker-new-name">' + tr('playlists.m083') + '</label><div class="row"><input class="input" id="picker-new-name" placeholder="' + tr('playlists.m084') + '" value="' + esc(p.name || '') + '"><button class="btn btn-sm" data-action="picker-create">' + tr('playlists.m085') + '</button></div></div>' +
       '<div class="set-field" style="margin-top:8px"><div class="info"><b>' + tr('playlists.m081') + '</b><span>' + tr('playlists.m082') + '</span></div><label class="switch"><input type="checkbox" id="picker-skip"' + (p.skipDuplicates ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<p class="hint" id="picker-error" style="color:var(--danger);min-height:16px"></p>' +
@@ -4237,12 +4368,15 @@
     if (skip) p.skipDuplicates = !!skip.checked;
     var name = $('#picker-new-name');
     if (name) p.name = name.value;
-    p.selected = {};
+    var isAdd = p.action === 'add';
     $$('#veil-root [data-pick-pl]').forEach(function (cb) {
-      if (!cb.checked) return;
       var pid = cb.getAttribute('data-pick-pl');
-      p.selected[pid] = true;
-      if (p.action !== 'add') p.targetID = Number(pid);
+      if (isAdd) {
+        if (cb.checked) p.selected[pid] = true;
+        else delete p.selected[pid];
+      } else if (cb.checked) {
+        p.targetID = Number(pid);
+      }
     });
   }
 
@@ -4425,7 +4559,9 @@
     state.incomingFiles.forEach(function (f) { filePaths[f.path] = true; });
     Object.keys(ui.incomingSelected).forEach(function (id) { if (!filePaths[id]) delete ui.incomingSelected[id]; });
 
-    var rows = state.incoming.map(function (f, i) {
+    var jobsPage = pageData('importJobs', state.incoming);
+    var rows = jobsPage.items.map(function (f, local) {
+      var i = jobsPage.info.start + local;
       var sel = !!ui.importSelected[f.jobId];
       var badge = f.status === 'done' ? '<span class="badge badge-ok">' + tr('import.m001') + '</span>' :
         f.status === 'failed' ? '<span class="badge badge-danger">' + tr('import.m002') + '</span>' :
@@ -4450,7 +4586,9 @@
         '<div class="fops">' + ops + '</div></div>';
     }).join('');
 
-    var incomingRows = state.incomingFiles.map(function (f, i) {
+    var incomingPage = pageData('importIncoming', state.incomingFiles);
+    var incomingRows = incomingPage.items.map(function (f, local) {
+      var i = incomingPage.info.start + local;
       var sel = !!ui.incomingSelected[f.path];
       var sub = f.path && f.path !== f.name ? '<span>' + esc(f.path) + '</span>' : '';
       return '<div class="import-row' + (sel ? ' selected' : '') + '" data-sel-key="incoming" data-sel-id="' + esc(f.path) + '" data-sel-index="' + i + '" role="option" aria-selected="' + (sel ? 'true' : 'false') + '">' +
@@ -4470,6 +4608,7 @@
         '<button class="btn btn-sm" data-action="import-upload">' + icon('upload') + tr('import.m012') + '</button>' +
         '<button class="btn btn-sm btn-primary" data-action="import-start">' + icon('play') + tr('import.m013') + '</button></div></div>' +
         '<div id="import-incoming-list">' + (incomingRows || '<div class="empty">' + tr('import.m022') + '</div>') + '</div>' +
+        pagerHTML('importIncoming', state.incomingFiles.length) +
         '</div>';
     } else {
       panel = '<div class="card" style="overflow:hidden">' +
@@ -4481,6 +4620,7 @@
         '<button class="btn btn-sm" data-action="import-resume-all">' + icon('play') + tr('import.m097') + '</button>' +
         '<button class="btn btn-sm" data-action="import-clear-finished">' + icon('trash') + tr('import.m056') + '</button></div></div>' +
         '<div id="import-list">' + (rows || '<div class="empty">' + tr('import.m039') + '</div>') + '</div>' +
+        pagerHTML('importJobs', state.incoming.length) +
         '</div>';
     }
 
@@ -4842,7 +4982,8 @@
       '<div class="set-actions" id="transfer-actions">' + transferActionButtonsHTML(summary, state.transfersPaused) + '</div>' +
       '<p class="hint" id="transfer-summary">' + storageTransferText(summary) + '</p>' +
       '<p class="hint" id="transfer-paused"' + (state.transfersPaused ? '' : ' style="display:none"') + '>' + tr('storage.m048') + '</p>' +
-      '<div class="transfer-list" id="transfer-list">' + transferRowsHTML(state.transfers || []) + '</div>' +
+      '<div class="transfer-list" id="transfer-list">' + transferRowsHTML(pageData('transfers', state.transfers || []).items) + '</div>' +
+      '<div id="transfer-pager">' + pagerHTML('transfers', (state.transfers || []).length) + '</div>' +
       '</div>';
   }
 
@@ -4996,8 +5137,10 @@
     var list = originalsVisible();
     if (!list.length) return '<div class="empty"><strong>' + tr('storage.m077') + '</strong>' + tr('storage.m078') + '</div>';
     var cols = originalColumns();
+    var paged = pageData('originals', list);
     return '<div class="tbl lib-table" style="' + origGridStyle(cols) + '">' +
-      origHeadHTML(cols) + '<div class="lib-tbody">' + list.map(function (t, idx) { return origRowHTML(t, idx, cols); }).join('') + '</div></div>';
+      origHeadHTML(cols) + '<div class="lib-tbody">' + paged.items.map(function (t, idx) { return origRowHTML(t, idx, cols); }).join('') + '</div></div>' +
+      pagerHTML('originals', list.length);
   }
 
   function origStorageOptions() {
@@ -5075,9 +5218,9 @@
     return adminState.cleanup || [];
   }
 
-  function cleanupGroups() {
+  function cleanupGroups(list) {
     var groups = {};
-    cleanupItems().forEach(function (item) {
+    (list || cleanupItems()).forEach(function (item) {
       var key = item.storageId || 'local';
       if (!groups[key]) groups[key] = [];
       groups[key].push(item);
@@ -5088,7 +5231,8 @@
   function cleanupPanelHTML() {
     var items = cleanupItems();
     if (!items.length) return '<p class="hint">' + tr('storage.m094') + '</p>';
-    var groups = cleanupGroups();
+    var paged = pageData('cleanup', items);
+    var groups = cleanupGroups(paged.items);
     return Object.keys(groups).map(function (id) {
       var rows = groups[id].map(function (item) {
         var checked = !!ui.cleanupSelected[String(item.id)];
@@ -5101,7 +5245,7 @@
           '<button class="btn btn-sm btn-danger" data-action="cleanup-force" data-id="' + item.id + '">' + tr('settings.m208') + '</button></div></div>';
       }).join('');
       return '<div class="set-block"><h3>' + icon('server') + esc(storageName(id)) + '</h3>' + rows + '</div>';
-    }).join('');
+    }).join('') + pagerHTML('cleanup', items.length);
   }
 
   function remoteCleanupPanel() {
@@ -5290,9 +5434,16 @@
 
 
   function openListenersModal() {
-    var rows = sortedListeners().map(listenerRow).join('');
+    resetPage('listeners');
+    renderListenersModal();
+  }
+
+  function renderListenersModal() {
+    var listeners = sortedListeners();
+    var paged = pageData('listeners', listeners);
+    var rows = paged.items.map(function (l, local) { return listenerRow(l, paged.info.start + local); }).join('');
     openModal(modalHead(tr('settings.m181'), tr('settings.m182')) +
-      '<div class="modal-body"><div class="listener-list">' + rows + '</div></div>');
+      '<div class="modal-body"><div class="listener-list">' + rows + '</div>' + pagerHTML('listeners', listeners.length) + '</div>');
   }
 
 
@@ -5557,6 +5708,13 @@
         applyBg();
         break;
 
+      case 'page-prev':
+        changePage(el.getAttribute('data-page-key'), (Number(ui.pages[el.getAttribute('data-page-key')]) || 1) - 1);
+        break;
+      case 'page-next':
+        changePage(el.getAttribute('data-page-key'), (Number(ui.pages[el.getAttribute('data-page-key')]) || 1) + 1);
+        break;
+
       case 'queue-stop': queueStop(); break;
       case 'queue-settings': openQueueSettings(); break;
       case 'queue-settings-save': saveQueueSettings(); break;
@@ -5575,6 +5733,7 @@
         ui.selected = {};
         ui.batchMode.lib = false;
         ui.selAnchor.lib = null;
+        resetPage('library');
         render();
         break;
       case 'toggle-side-panel':
@@ -5670,6 +5829,7 @@
         ui.libraryDir = el.getAttribute('data-dir') || '';
         ui.search = '';
         ui.searchResults = null;
+        resetPage('library');
         renderLibrary();
         break;
       case 'lib-upload': libraryUpload(); break;
@@ -5773,19 +5933,35 @@
   document.addEventListener('change', function (e) {
     var t = e.target;
 
+    if (t.hasAttribute && t.hasAttribute('data-page-size')) {
+      var pageKey = t.getAttribute('data-page-size');
+      setPageSize(pageKey, Number(t.value));
+      resetPage(pageKey);
+      refreshPaged(pageKey);
+      return;
+    }
+    if (t.hasAttribute && t.hasAttribute('data-pick-track')) {
+      var pickID = t.getAttribute('data-pick-track');
+      if (t.checked) ui.plAddPicks[pickID] = true;
+      else delete ui.plAddPicks[pickID];
+      return;
+    }
     if (t.id === 'lib-sort') {
       ui.librarySort = t.value || 'added-desc';
+      resetPage('library');
       refreshLibraryRows();
       return;
     }
     if (t.id === 'orig-storage') {
       ui.origStorage = t.value || '';
       ui.origSelected = {};
+      resetPage('originals');
       refreshOriginalsRows();
       return;
     }
     if (t.id === 'orig-sort') {
       ui.origSort = t.value || 'added-desc';
+      resetPage('originals');
       refreshOriginalsRows();
       return;
     }
@@ -5913,6 +6089,7 @@
     }
     if (t.id === 'orig-search') {
       ui.origSearch = t.value;
+      resetPage('originals');
       refreshOriginalsRows();
       return;
     }
@@ -6251,6 +6428,7 @@
     var r = routeName();
     try {
       if (r === 'admin/queue' && Date.now() - (adminState.lastQueue || 0) > 1800) {
+        if (ui.queueDragging) return;
         adminState.lastQueue = Date.now();
         var status = await api('/api/admin/queue');
         if (routeName() !== 'admin/queue') return;
@@ -6473,12 +6651,17 @@
       delay: 260,
       delayOnTouchOnly: true,
       touchStartThreshold: 4,
+      onStart: function () { ui.queueDragging = true; },
       onEnd: function (evt) {
+        ui.queueDragging = false;
         if (evt.oldIndex === evt.newIndex) return;
+        var info = pageInfo('queue', state.queue.length);
+        var from = info.start + evt.oldIndex;
+        var to = info.start + evt.newIndex;
         var items = state.queue.slice();
-        var item = items.splice(evt.oldIndex, 1)[0];
+        var item = items.splice(from, 1)[0];
         if (!item) return;
-        items.splice(evt.newIndex, 0, item);
+        items.splice(to, 0, item);
         queueReplace(items);
       }
     });
@@ -6525,10 +6708,8 @@
   async function plAddOk() {
     var pl = playlistById(ui.playlistId);
     if (!pl) return;
-    var ids = [];
-    $$('#veil-root [data-pick-track]').forEach(function (cb) {
-      if (cb.checked) ids.push(cb.getAttribute('data-pick-track'));
-    });
+    collectPlAddPicks();
+    var ids = Object.keys(ui.plAddPicks);
     if (!ids.length) { closeModal(); return; }
     var skip = $('#pl-add-skip');
     try {
@@ -6629,17 +6810,21 @@
     } catch (e) { notifyError(e); await refreshPlaylists(); render(); }
   }
 
-  function applyPlSelection(ids) {
-    ui.plSelected = {};
-    ids.forEach(function (id) { ui.plSelected[Number(id)] = true; });
+  function syncPlSelection() {
     if (window.Sortable && Sortable.utils) {
-      $$('.pl-row').forEach(function (row) {
+      $$('.pl-items .pl-row').forEach(function (row) {
         var itemID = Number(row.getAttribute('data-item-id'));
         if (ui.plSelected[itemID]) Sortable.utils.select(row);
         else Sortable.utils.deselect(row);
       });
     }
     syncSelectionUI('pl');
+  }
+
+  function applyPlSelection(ids, merge) {
+    if (!merge) ui.plSelected = {};
+    ids.forEach(function (id) { ui.plSelected[Number(id)] = true; });
+    syncPlSelection();
   }
 
   function bindPlaylistDrag() {
@@ -6667,12 +6852,18 @@
       onEnd: function () {
         var pl = playlistById(ui.playlistId);
         if (!pl) return;
-        var ids = $$('.pl-row').map(function (row) { return Number(row.getAttribute('data-item-id')); });
+        var info = pageInfo('playlistItems', pl.items.length);
+        var rows = $$('.pl-items .pl-row');
+        if (rows.length !== info.end - info.start) { render(); return; }
+        var ids = rows.map(function (row) { return Number(row.getAttribute('data-item-id')); });
         var current = pl.items.map(function (it) { return it.id; });
-        if (ids.join(',') === current.join(',')) return;
         var byID = {};
         pl.items.forEach(function (it) { byID[it.id] = it; });
-        pl.items = ids.map(function (id) { return byID[id]; }).filter(Boolean);
+        var reordered = ids.map(function (id) { return byID[id]; }).filter(Boolean);
+        var next = pl.items.slice();
+        next.splice.apply(next, [info.start, reordered.length].concat(reordered));
+        if (next.map(function (it) { return it.id; }).join(',') === current.join(',')) return;
+        pl.items = next;
         api('/api/admin/playlists/' + pl.id + '/items', {
           method: 'PATCH', body: { itemIds: pl.items.map(function (it) { return it.id; }) }
         }).then(function () {
@@ -7915,7 +8106,9 @@
     var actionsEl = document.getElementById('transfer-actions');
     if (actionsEl) actionsEl.innerHTML = transferActionButtonsHTML(summary, state.transfersPaused);
     var listEl = document.getElementById('transfer-list');
-    if (listEl) listEl.innerHTML = transferRowsHTML(state.transfers || []);
+    if (listEl) listEl.innerHTML = transferRowsHTML(pageData('transfers', state.transfers || []).items);
+    var pagerEl = document.getElementById('transfer-pager');
+    if (pagerEl) pagerEl.innerHTML = pagerHTML('transfers', (state.transfers || []).length);
     if (ui.batchMode.transfer && before !== selCount('transfer')) syncBatchbar('transfer');
   }
 

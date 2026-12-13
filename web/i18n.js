@@ -3,6 +3,12 @@
 
   var packs = {
     'zh-CN': {
+      "pager.m001": "每页",
+      "pager.m002": "{from}-{to} / 共 {total} 条",
+      "pager.m003": "上一页",
+      "pager.m004": "下一页",
+      "pager.m005": "第 {page} / {pages} 页",
+      "pager.m006": "不限",
       "misc.m001": "一个持续播放的私人电台。",
       "misc.m002": "收听方式",
       "misc.m003": "点击中央按钮开始播放，再次点击停止播放。",
