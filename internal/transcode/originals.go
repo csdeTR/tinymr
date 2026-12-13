@@ -161,15 +161,15 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 			return catalog.Track{}, err
 		}
 	}
-	if err := s.ActiveJob(ctx, trackID); err != nil {
-		return catalog.Track{}, err
-	}
 	committed := false
 	defer func() {
 		if held && !committed {
 			s.transfers.Release(context.WithoutCancel(ctx), []string{trackID})
 		}
 	}()
+	if err := s.ActiveJob(ctx, trackID); err != nil {
+		return catalog.Track{}, err
+	}
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
 		return catalog.Track{}, err
@@ -295,15 +295,15 @@ func (s *Service) RemoveOriginal(ctx context.Context, trackID string) (string, e
 			return "", err
 		}
 	}
-	if err := s.ActiveJob(ctx, trackID); err != nil {
-		return "", err
-	}
 	committed := false
 	defer func() {
 		if held && !committed {
 			s.transfers.Release(context.WithoutCancel(ctx), []string{trackID})
 		}
 	}()
+	if err := s.ActiveJob(ctx, trackID); err != nil {
+		return "", err
+	}
 	oldStorage := track.OriginalStorage
 	oldKey := track.OriginalKey
 	oldPath := track.OriginalPath
