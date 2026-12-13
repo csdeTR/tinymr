@@ -1375,6 +1375,13 @@
     return 'url("' + String(u).replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
   }
 
+  function cssUrlAttr(u) {
+    var value = String(u).replace(/['"\\\n\r()]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    });
+    return esc("url('" + value + "')");
+  }
+
   function fmtDur(sec) {
     sec = Math.max(0, Math.round(sec));
     var m = Math.floor(sec / 60), s = sec % 60;
@@ -1829,16 +1836,6 @@
     if (!isFinite(n)) n = 0;
     return String(Math.round(n * 100) / 100);
   }
-  function queueCacheText() {
-    var info = state.cacheInfo;
-    var pos = info && info.position;
-    if (!pos) return cacheHint();
-    return tr('queue.m049', {
-      title: pos.title || '',
-      time: fmtDur2((Number(pos.offsetMs) || 0) / 1000),
-      sec: Math.round((Number(pos.behindMs) || cacheTotalSec() * 1000) / 1000)
-    });
-  }
   function entryMeta(e) {
     if (!e || !e.trackId) return null;
     var t = trackById(e.trackId);
@@ -2240,7 +2237,7 @@
     if (cb) cb(false);
   }
   function modalHead(title, sub) {
-    return '<div class="modal-head"><div><h3>' + esc(title) + '</h3>' + (sub ? '<p>' + sub + '</p>' : '') + '</div><button class="btn btn-icon" data-action="modal-close" aria-label="' + tr('modal.m001') + '">' + icon('x') + '</button></div>';
+    return '<div class="modal-head"><div><h3>' + esc(title) + '</h3>' + (sub ? '<p>' + esc(sub) + '</p>' : '') + '</div><button class="btn btn-icon" data-action="modal-close" aria-label="' + tr('modal.m001') + '">' + icon('x') + '</button></div>';
   }
   function confirmBox(title, desc, label, danger, cb) {
     ui.confirmCb = null;
@@ -2530,54 +2527,10 @@
     save();
   }
 
-  function queuePlayToggle() {
-    if (state.current.playing) pausePlayback();
-    else if (state.current.trackId) resumePlayback();
-    else beginPlay();
-  }
 
-  function queueStop() {
-    confirmBox(tr('playback.m004'), tr('playback.m005'), tr('playback.m006'), true, function (ok) {
-      if (!ok) return;
-      if (state.current.trackId) {
-        state.queue.push({ trackId: state.current.trackId, title: state.current.title || '', artist: state.current.artist || '', album: state.current.album || '' });
-      }
-      state.current = emptyCurrent();
-      state.playCount = 0;
-      state.streamStartedAt = 0;
-      state.cacheReadyAt = 0;
-      state.playMode = 'live';
-      save();
-      toast(tr('playback.m007'));
-      render();
-    });
-  }
 
-  function queueAdd(entries) {
-    if (!entries.length) return;
-    state.queue = state.queue.concat(entries.map(function (e) {
-      return { trackId: e.trackId, title: e.title || '', artist: e.artist || '', album: e.album || '' };
-    }));
-    state.playCount = 0;
-    save();
-  }
 
-  function queueRemoveAt(idx) {
-    state.queue.splice(idx, 1);
-    state.playCount = 0;
-    save();
-    render();
-  }
 
-  function queueMove(idx, delta) {
-    var to = idx + delta;
-    if (to < 0 || to >= state.queue.length) return;
-    var item = state.queue.splice(idx, 1)[0];
-    state.queue.splice(to, 0, item);
-    state.playCount = 0;
-    save();
-    render();
-  }
 
   /* ---------- 路由 ---------- */
 
@@ -3398,16 +3351,6 @@
       var startX = e.clientX;
       var startW = state.settings.sidebarWidth || 224;
       var admin = $('.admin');
-      function move(ev) {
-        var w = Math.max(180, Math.min(320, startW + ev.clientX - startX));
-        state.settings.sidebarWidth = w;
-        admin.style.setProperty('--sidebar-w', w + 'px');
-      }
-      function up() {
-        document.removeEventListener('mousemove', move);
-        document.removeEventListener('mouseup', up);
-        persistSettingsNow();
-      }
       document.addEventListener('mousemove', move);
       document.addEventListener('mouseup', up);
     });
@@ -3490,44 +3433,7 @@
     bindQueueDrag();
   }
 
-  function bindQueueDrag() {
-    $$('.queue-row').forEach(function (row) {
-      row.addEventListener('dragstart', function (e) {
-        if (e.target.closest('button')) { e.preventDefault(); return; }
-        ui.dragQueueIdx = Number(row.getAttribute('data-idx'));
-        row.classList.add('dragging');
-      });
-      row.addEventListener('dragend', function () {
-        row.classList.remove('dragging');
-        $$('.queue-row').forEach(function (r) { r.classList.remove('drag-over'); });
-      });
-      row.addEventListener('dragover', function (e) { e.preventDefault(); row.classList.add('drag-over'); });
-      row.addEventListener('dragleave', function () { row.classList.remove('drag-over'); });
-      row.addEventListener('drop', function (e) {
-        e.preventDefault();
-        var to = Number(row.getAttribute('data-idx'));
-        var from = ui.dragQueueIdx;
-        ui.dragQueueIdx = null;
-        if (from == null || isNaN(from) || from === to) { render(); return; }
-        var item = state.queue.splice(from, 1)[0];
-        state.queue.splice(to, 0, item);
-        state.playCount = 0;
-        save();
-        render();
-      });
-    });
-  }
 
-  function queueAddPlaylist(pid) {
-    var pl = playlistById(pid);
-    if (!pl || !pl.items.length) { toast(tr('queue.m030')); return; }
-    queueAdd(pl.items.map(function (it) {
-      return { trackId: it.trackId, title: it.aliasTitle || '', artist: it.aliasArtist || '', album: it.aliasAlbum || '' };
-    }));
-    closeModal();
-    toast(tr('queue.m031') + ' ' + pl.items.length + ' ' + tr('queue.m032'));
-    render();
-  }
 
   function openQueueAdd() {
     var rows = state.playlists.map(function (p) {
@@ -3540,25 +3446,7 @@
     );
   }
 
-  function queueShuffle() {
-    if (state.queue.length < 2) { toast(tr('queue.m040')); return; }
-    shuffleArray(state.queue);
-    state.playCount = 0;
-    save();
-    toast(tr('queue.m041'));
-    render();
-  }
 
-  function queueClear() {
-    confirmBox(tr('queue.m042'), tr('queue.m043'), tr('queue.m044'), true, function (ok) {
-      if (!ok) return;
-      state.queue = [];
-      state.playCount = 0;
-      save();
-      toast(tr('queue.m045'));
-      render();
-    });
-  }
 
   /* ---------- 播放列表 ---------- */
 
@@ -3625,39 +3513,12 @@
     syncSelectionUI('pl');
   }
 
-  function bindPlaylistDrag() {
-    $$('.pl-row').forEach(function (row) {
-      row.addEventListener('dragstart', function (e) {
-        if (e.target.closest('button')) { e.preventDefault(); return; }
-        ui.dragPlIdx = Number(row.getAttribute('data-idx'));
-        row.classList.add('dragging');
-      });
-      row.addEventListener('dragend', function () {
-        row.classList.remove('dragging');
-        $$('.pl-row').forEach(function (r) { r.classList.remove('drag-over'); });
-      });
-      row.addEventListener('dragover', function (e) { e.preventDefault(); row.classList.add('drag-over'); });
-      row.addEventListener('dragleave', function () { row.classList.remove('drag-over'); });
-      row.addEventListener('drop', function (e) {
-        e.preventDefault();
-        var pl = playlistById(ui.playlistId);
-        var to = Number(row.getAttribute('data-idx'));
-        var from = ui.dragPlIdx;
-        ui.dragPlIdx = null;
-        if (!pl || from == null || isNaN(from) || from === to) { render(); return; }
-        var item = pl.items.splice(from, 1)[0];
-        pl.items.splice(to, 0, item);
-        save();
-        render();
-      });
-    });
-  }
 
   function openPlSettings() {
     var pl = playlistById(ui.playlistId);
     if (!pl) return;
     openModal(
-      modalHead(tr('settings.m168'), esc(pl.name)) +
+      modalHead(tr('settings.m168'), pl.name) +
       '<div class="modal-body">' +
       '<div class="set-field"><div class="info"><b>' + tr('library.m154') + '</b><span>' + tr('library.m155') + '</span></div><label class="switch"><input type="checkbox" id="pl-set-artist"' + (pl.showArtist ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('library.m156') + '</b><span>' + tr('library.m157') + '</span></div><label class="switch"><input type="checkbox" id="pl-set-album"' + (pl.showAlbum ? ' checked' : '') + '><span class="track"></span></label></div>' +
@@ -3686,7 +3547,7 @@
     ui.playlistId = Number(id);
     render();
     openModal(
-      modalHead(tr('playlists.m013'), esc(pl.name)) +
+      modalHead(tr('playlists.m013'), pl.name) +
       '<div class="modal-body"><div class="field"><label for="pl-item-name">' + tr('playlists.m026') + '</label><input class="input" id="pl-item-name" value="' + esc(pl.name) + '"></div></div>' +
       '<div class="modal-foot"><button class="btn btn-danger" data-action="pl-item-delete" data-id="' + id + '">' + icon('trash') + tr('playlists.m014') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn btn-primary" data-action="pl-item-save" data-id="' + id + '">' + tr('library.m146') + '</button></div>'
     );
@@ -3735,17 +3596,6 @@
     );
   }
 
-  function createPlaylist() {
-    var name = (($('#pn') || {}).value || '').trim();
-    if (!name) { $('#pe').textContent = tr('playlists.m023'); return; }
-    var id = 'p' + uid();
-    state.playlists.push({ id: id, name: name, items: [] });
-    ui.playlistId = id;
-    save();
-    closeModal();
-    toast(tr('playlists.m024'));
-    render();
-  }
 
   function openPlRename() {
     var pl = playlistById(ui.playlistId);
@@ -3757,28 +3607,7 @@
     );
   }
 
-  function renamePlaylist() {
-    var pl = playlistById(ui.playlistId);
-    var name = (($('#pr') || {}).value || '').trim();
-    if (!pl || !name) return;
-    pl.name = name;
-    save();
-    closeModal();
-    render();
-  }
 
-  function deletePlaylist() {
-    var pl = playlistById(ui.playlistId);
-    if (!pl) return;
-    confirmBox(tr('playlists.m029'), tr('playlists.m030'), tr('playlists.m031'), true, function (ok) {
-      if (!ok) return;
-      state.playlists = state.playlists.filter(function (p) { return p.id !== pl.id; });
-      ui.playlistId = state.playlists[0] ? state.playlists[0].id : null;
-      save();
-      toast(tr('playlists.m032'));
-      render();
-    });
-  }
 
   function openPlAddItems() {
     var pl = playlistById(ui.playlistId);
@@ -3798,32 +3627,7 @@
     );
   }
 
-  function plAddOk() {
-    var pl = playlistById(ui.playlistId);
-    if (!pl) return;
-    var n = 0;
-    $$('#veil-root [data-pick-track]').forEach(function (cb) {
-      if (!cb.checked) return;
-      var id = cb.getAttribute('data-pick-track');
-      if (pl.items.some(function (it) { return it.trackId === id; })) return;
-      pl.items.push({ trackId: id, aliasTitle: '', aliasArtist: '', aliasAlbum: '', showTitle: true, showArtist: true, showAlbum: false });
-      n++;
-    });
-    save();
-    closeModal();
-    toast(tr('playlists.m038') + ' ' + n + ' ' + tr('playlists.m039'));
-    render();
-  }
 
-  function plToQueue() {
-    var pl = playlistById(ui.playlistId);
-    if (!pl || !pl.items.length) { toast(tr('playlists.m040')); return; }
-    queueAdd(pl.items.map(function (it) {
-      return { trackId: it.trackId, title: it.aliasTitle || '', artist: it.aliasArtist || '', album: it.aliasAlbum || '' };
-    }));
-    toast(tr('playlists.m041') + ' ' + pl.items.length + ' ' + tr('playlists.m042'));
-    render();
-  }
 
   function openPlMore(idx) {
     var pl = playlistById(ui.playlistId);
@@ -3831,7 +3635,7 @@
     var it = pl.items[idx];
     var t = trackById(it.trackId);
     openModal(
-      modalHead(tr('playlists.m043'), (t ? esc(t.title) : '') + '，' + tr('playlists.m044')) +
+      modalHead(tr('playlists.m043'), (t ? t.title : '') + '，' + tr('playlists.m044')) +
       '<div class="modal-body">' +
       '<div class="field"><label for="pm-alias-title">' + tr('playlists.m047') + '</label><input class="input" id="pm-alias-title" value="' + esc(it.aliasTitle) + '" placeholder="' + tr('playlists.m048') + '"></div>' +
       '<div class="field"><label for="pm-alias-artist">' + tr('playlists.m051') + '</label><input class="input" id="pm-alias-artist" value="' + esc(it.aliasArtist) + '"></div>' +
@@ -3842,31 +3646,7 @@
     );
   }
 
-  function savePlMore(idx) {
-    var pl = playlistById(ui.playlistId);
-    if (!pl || !pl.items[idx]) return;
-    var it = pl.items[idx];
-    it.showTitle = $('#pm-show-title').checked;
-    it.showArtist = $('#pm-show-artist').checked;
-    it.showAlbum = $('#pm-show-album').checked;
-    it.aliasTitle = ($('#pm-alias-title').value || '').trim();
-    it.aliasArtist = ($('#pm-alias-artist').value || '').trim();
-    it.aliasAlbum = ($('#pm-alias-album').value || '').trim();
-    save();
-    closeModal();
-    toast(tr('playlists.m058'));
-    render();
-  }
 
-  function removePlItem(idx) {
-    var pl = playlistById(ui.playlistId);
-    if (!pl) return;
-    pl.items.splice(idx, 1);
-    save();
-    closeModal();
-    toast(tr('playlists.m059'));
-    render();
-  }
 
   /* ---------- 资料库 ---------- */
 
@@ -3994,11 +3774,6 @@
   }
 
   function libraryTableHeadHTML(cols) {
-    function head(key, label, resizable) {
-      var st = librarySortState(key);
-      var grip = resizable ? '<span class="col-grip" data-action="lib-col-grip" data-col="' + key + '" aria-hidden="true"></span>' : '';
-      return '<button type="button" class="lib-col lib-sort' + (st.active ? ' sorted' : '') + '" data-action="lib-sort-col" data-key="' + key + '">' + label + librarySortLabel(key) + grip + '</button>';
-    }
     return '<div class="tbl-head lib-thead">' +
       '<span class="sel-head"></span><span class="lib-head-icon"></span>' +
       head('title', tr('library.m016'), false) +
@@ -4394,39 +4169,7 @@
     );
   }
 
-  function removeRef(kind, pid) {
-    var id = ui.refsTrack;
-    if (!id) return;
-    if (kind === 'current') {
-      state.current = emptyCurrent();
-      state.streamStartedAt = 0;
-      state.cacheReadyAt = 0;
-    } else if (kind === 'queue') {
-      state.queue = state.queue.filter(function (e) { return e.trackId !== id; });
-      state.playCount = 0;
-    } else {
-      var pl = playlistById(pid);
-      if (pl) pl.items = pl.items.filter(function (it) { return it.trackId !== id; });
-    }
-    save();
-    renderRefsModal();
-    toast(tr('library.m047'));
-  }
 
-  function deleteTrack() {
-    var t = trackById(ui.refsTrack);
-    if (!t) return;
-    var refs = findRefs(t.id);
-    if (refs.queue || refs.current || refs.playlists.length) return;
-    state.tracks = state.tracks.filter(function (x) { return x.id !== t.id; });
-    state.history = state.history.filter(function (h) { return h.trackId !== t.id; });
-    delete ui.selected[t.id];
-    ui.refsTrack = null;
-    save();
-    closeModal();
-    toast(tr('library.m048') + t.title + '」');
-    render();
-  }
 
   function openPlaylistPicker(trackIds) {
     if (!trackIds.length) return;
@@ -4559,25 +4302,6 @@
     }
   }
 
-  function pickPlaylistOk() {
-    var ids = ui.pickerTracks || [];
-    var add = 0, skip = 0;
-    $$('#veil-root [data-pick-pl]').forEach(function (cb) {
-      if (!cb.checked) return;
-      var pl = playlistById(cb.getAttribute('data-pick-pl'));
-      if (!pl) return;
-      ids.forEach(function (tid) {
-        if (pl.items.some(function (it) { return it.trackId === tid; })) { skip++; return; }
-        pl.items.push({ trackId: tid, aliasTitle: '', aliasArtist: '', aliasAlbum: '', showTitle: true, showArtist: true, showAlbum: false });
-        add++;
-      });
-    });
-    ui.pickerTracks = null;
-    save();
-    closeModal();
-    toast(tr('library.m055') + ' ' + add + ' ' + tr('library.m056') + (skip ? '，' + tr('library.m057') + ' ' + skip + ' ' + tr('library.m058') : ''));
-    render();
-  }
 
   function openNewDir(defaultParent) {
     var parents = state.dirs.map(function (d) { return '<option value="' + esc(d.id) + '"' + (d.id === defaultParent ? ' selected' : '') + '>' + esc(d.id) + '</option>'; }).join('');
@@ -4592,26 +4316,12 @@
     );
   }
 
-  function createDir() {
-    var name = (($('#dn') || {}).value || '').trim();
-    var parent = ($('#dp') || {}).value || '';
-    if (!name) { $('#de').textContent = tr('library.m067'); return; }
-    if (/[\/\\]/.test(name)) { $('#de').textContent = tr('library.m068'); return; }
-    var id = parent ? parent + '/' + name : name;
-    if (state.dirs.some(function (d) { return d.id === id; })) { $('#de').textContent = tr('library.m069'); return; }
-    state.dirs.push({ id: id, name: name, parent: parent || null });
-    ui.libraryDir = id;
-    save();
-    closeModal();
-    toast(tr('library.m070') + ' ' + id);
-    render();
-  }
 
   function openLibMore(id) {
     var t = trackById(id);
     if (!t) return;
     openModal(
-      modalHead(tr('library.m071'), esc(t.title)) +
+      modalHead(tr('library.m071'), t.title) +
       '<div class="modal-body">' +
       '<div class="field"><label for="lm-title">' + tr('library.m072') + '</label><input class="input" id="lm-title" value="' + esc(t.title) + '"></div>' +
       '<div class="field"><label for="lm-artist">' + tr('library.m073') + '</label><input class="input" id="lm-artist" value="' + esc(t.artist) + '"></div>' +
@@ -4652,7 +4362,7 @@
       return;
     }
     pushModal(
-      modalHead(tr('library.m109'), esc(track.title)) +
+      modalHead(tr('library.m109'), track.title) +
       '<div class="modal-body">' + originalInfoHTML(ui.originalInfo) + '</div>' +
       '<div class="modal-foot"><button class="btn btn-primary" data-action="modal-close">' + tr('library.m079') + '</button></div>',
       true
@@ -4680,19 +4390,6 @@
       (info.originalKept ? '<button class="btn btn-sm btn-danger" data-action="lib-original-remove" data-id="' + esc(info.trackId) + '">' + icon('trash') + tr('library.m124') + '</button>' : '') + '</div>';
   }
 
-  function saveLibMeta(id) {
-    var t = trackById(id);
-    if (!t) return;
-    var title = ($('#lm-title').value || '').trim();
-    if (!title) { toast(tr('library.m081')); return; }
-    t.title = title;
-    t.artist = ($('#lm-artist').value || '').trim();
-    t.album = ($('#lm-album').value || '').trim();
-    save();
-    closeModal();
-    toast(tr('library.m082'));
-    render();
-  }
 
   /* ---------- 导入 ---------- */
 
@@ -4813,7 +4510,7 @@
     var a = state.settings.appearance[scheme];
     var v = a[slot] || '';
     return '<div class="bg-row">' +
-      '<div class="bg-thumb" style="background-image:' + (v ? cssUrl(v) : (slot === 'playBg' ? 'url("assets/bg.webp")' : 'none')) + '"></div>' +
+      '<div class="bg-thumb" style="background-image:' + (v ? cssUrlAttr(v) : (slot === 'playBg' ? cssUrlAttr('assets/bg.webp') : 'none')) + '"></div>' +
       '<div class="info"><b>' + label + '</b><span>' + (v ? tr('settings.m007') : tr('settings.m008')) + '</span></div>' +
       '<div class="set-actions"><button class="btn btn-sm" data-action="bg-open" data-scheme="' + scheme + '" data-slot="' + slot + '">' + tr('settings.m009') + '</button><button class="btn btn-sm btn-ghost" data-action="bg-reset" data-scheme="' + scheme + '" data-slot="' + slot + '">' + tr('settings.m010') + '</button></div>' +
       '</div>';
@@ -5577,15 +5274,7 @@
     toast(isNew ? tr('settings.m130') : tr('settings.m131'));
   }
 
-  function sortedListeners() {
-    return LISTENERS.slice().sort(function (a, b) {
-      return (Number(a.joinedAt) || 0) - (Number(b.joinedAt) || 0);
-    });
-  }
 
-  function listenerRow(l, index) {
-    return '<div class="listener"><span class="rank">' + (index + 1) + '</span><span class="who"><b>' + esc(l.device) + '</b><span>' + esc(l.ip) + ' / ' + esc(l.mode) + ' / ' + tr('settings.m183') + ' ' + fmtClock(l.joinedAt) + '</span></span><button class="btn btn-sm btn-ghost" data-action="listener-kick">' + tr('settings.m143') + '</button></div>';
-  }
 
   function openListenersModal() {
     var rows = sortedListeners().map(listenerRow).join('');
@@ -5593,25 +5282,6 @@
       '<div class="modal-body"><div class="listener-list">' + rows + '</div></div>');
   }
 
-  function accountSection() {
-    var listeners = sortedListeners();
-    var visible = listeners.slice(0, 5);
-    return '<div class="card settings-section">' +
-      '<div class="set-block"><h3>' + icon('user') + tr('settings.m136') + '</h3>' +
-      '<div class="set-inline"><div class="field"><label for="s-user">' + tr('settings.m137') + '</label><input class="input" id="s-user" value="' + esc(state.admin.username) + '"></div><div class="field"><label for="s-pass">' + tr('settings.m138') + '</label><input class="input" id="s-pass" type="password" placeholder="' + tr('settings.m139') + '"></div></div>' +
-      '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
-      '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '</div>' +
-      '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + (state.listenersCount || 0) + '</span></h3>' +
-      visible.map(listenerRow).join('') +
-      ((state.listenersCount || 0) > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
-      '<p class="desc">' + tr('settings.m182') + '</p>' +
-      '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
-      '</div>' +
-      '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m188') + '</h3>' +
-      '<div class="set-field"><div class="info"><b>' + tr('settings.m189') + '</b><span>' + tr('settings.m190') + '</span></div><button class="btn btn-sm btn-danger" data-action="factory-reset-open">' + tr('settings.m188') + '</button></div>' +
-      '</div></div>';
-  }
 
   function aboutSection() {
     var refs = [
@@ -5676,7 +5346,7 @@
       body += '<div class="field"><label for="bg-url">' + tr('bg.m007') + ' URL</label><input class="input" id="bg-url" value="' + (current.indexOf('data:') === 0 ? '' : esc(current)) + '"></div>' +
         '<p class="hint">' + tr('bg.m010') + '</p>';
     }
-    body += '<div class="bg-row"><div class="bg-thumb" style="background-image:' + (ui.bgDraft ? cssUrl(ui.bgDraft) : 'none') + '"></div><div class="info"><b>' + tr('bg.m011') + '</b><span>' + (ui.bgDraft ? tr('bg.m012') : tr('bg.m013')) + '</span></div></div>' +
+    body += '<div class="bg-row"><div class="bg-thumb" style="background-image:' + (ui.bgDraft ? cssUrlAttr(ui.bgDraft) : 'none') + '"></div><div class="info"><b>' + tr('bg.m011') + '</b><span>' + (ui.bgDraft ? tr('bg.m012') : tr('bg.m013')) + '</span></div></div>' +
       '</div>' +
       '<div class="modal-foot"><button class="btn btn-danger" data-action="bg-remove">' + tr('bg.m014') + '</button><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('bg.m015') + '</button><button class="btn btn-primary" data-action="bg-apply">' + tr('bg.m016') + '</button></div>';
     openModal(modalHead(tr('bg.m017') + label, tr('bg.m018')) + body, true);
@@ -5693,23 +5363,6 @@
     if (btn) btn.disabled = !cacheIsReady();
   }
 
-  function tick() {
-    updateCacheIndicators();
-    if (!state.current.playing) return;
-    var cur = currentTrack();
-    if (!cur) { state.current.playing = false; save(); return; }
-    var el = elapsedSec();
-    if (el >= cur.duration) {
-      advance();
-      if (routeName() === 'play') renderPlay();
-      else if (routeName() === 'admin/queue') renderQueue();
-      return;
-    }
-    var bar = $('[data-live-progress]');
-    if (bar) bar.style.width = (el / cur.duration * 100) + '%';
-    var label = $('[data-live-cur]');
-    if (label) label.textContent = fmtDur(el);
-  }
 
   /* ---------- 事件 ---------- */
 
@@ -6308,18 +5961,6 @@
     });
   } catch (e) { /* 旧浏览器忽略 */ }
 
-  function saveAdminAccount() {
-    var u = ($('#s-user') || {}).value;
-    var p = ($('#s-pass') || {}).value;
-    if (u && u.trim()) state.admin.username = u.trim();
-    if (p) {
-      if (p.length < 6) { toast(tr('events.m030') + ' 6 ' + tr('events.m031')); return; }
-      state.admin.password = p;
-    }
-    save();
-    toast(tr('events.m032'));
-    render();
-  }
 
   function openFactoryReset() {
     openModal(
@@ -6385,57 +6026,7 @@
 
   /* ---------- 字体与背景应用 ---------- */
 
-  function applyFontSettings() {
-    var f = state.settings.appearance.font;
-    if (f.source === 'system') {
-      save();
-      applyAppearance();
-      render();
-      toast(tr('fontbg.m001'));
-      return;
-    }
-    var isLocal = f.source === 'local';
-    if (isLocal) {
-      var familyInput = $('#font-family-local');
-      var family = (familyInput ? familyInput.value : f.family || '').trim() || 'CustomFont';
-      if (ui.fontDraft) f.dataUrl = ui.fontDraft;
-      if (!f.dataUrl) { toast(tr('fontbg.m002')); return; }
-      f.family = family;
-      f.fileName = tr('fontbg.m003');
-    } else {
-      var urlInput = $('#font-url');
-      var famInput = $('#font-family-url');
-      var url = (urlInput ? urlInput.value : f.url || '').trim();
-      var fam = (famInput ? famInput.value : f.family || '').trim();
-      if (!url) { toast(tr('fontbg.m004') + ' URL'); return; }
-      f.url = url;
-      f.family = fam || DEFAULT_FONT_FAMILY;
-    }
-    save();
-    applyAppearance();
-    render();
-    toast(tr('fontbg.m005'));
-  }
 
-  function applyBg() {
-    if (!ui.bgTarget) return;
-    var scheme = ui.bgTarget.scheme;
-    var slot = ui.bgTarget.slot;
-    if (ui.bgMode === 'local') {
-      if (!ui.bgDraft) { toast(tr('fontbg.m006')); return; }
-      state.settings.appearance[scheme][slot] = ui.bgDraft;
-    } else {
-      var input = $('#bg-url');
-      var url = (input ? input.value : '').trim();
-      if (!url) { toast(tr('fontbg.m007') + ' URL'); return; }
-      state.settings.appearance[scheme][slot] = url;
-    }
-    save();
-    applyAppearance();
-    closeModal();
-    render();
-    toast(tr('fontbg.m010'));
-  }
 
   /* ---------- 服务端数据层 ---------- */
 
@@ -7131,7 +6722,7 @@
       return '<option value="' + esc(d.id) + '"' + (d.id === (dir.parent || '') ? ' selected' : '') + '>' + esc(d.id) + '</option>';
     }).join('');
     openModal(
-      modalHead(tr('library.m093'), esc(path)) +
+      modalHead(tr('library.m093'), path) +
       '<div class="modal-body">' +
       '<div class="field"><label for="dir-name">' + tr('library.m061') + '</label><input class="input" id="dir-name" value="' + esc(dir.name) + '"' + (dir.system ? ' disabled' : '') + '>' +
       (dir.system ? '<span class="hint">' + tr('library.m170') + '</span>' : '') + '</div>' +
@@ -8038,7 +7629,7 @@
       return '<option value="' + esc(item.id) + '">' + esc(storageLabel(item)) + ' (' + esc(item.id) + ')</option>';
     }).join('');
     openModal(
-      modalHead(tr('settings.m132'), esc(storageLabel(s))) +
+      modalHead(tr('settings.m132'), storageLabel(s)) +
       '<div class="modal-body">' +
       '<p class="hint">' + tr('storage.m057', { n: items.length }) + '</p>' +
       (targets.length ? '<div class="field"><label for="st-del-target">' + tr('storage.m060') + '</label><select class="select" id="st-del-target">' + options + '</select></div>' : '') +
