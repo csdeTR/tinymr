@@ -144,6 +144,29 @@ func TestSettingsMaskAndPlayPassword(t *testing.T) {
 		t.Fatalf("ping after disconnect status = %d", rec.Code)
 	}
 
+	bad := settings.Default()
+	bad.PlayPasswordOn = false
+	bad.CacheSeconds = 10
+	bad.CacheExtended = false
+	raw, _ = json.Marshal(bad)
+	patchBody = map[string]any{}
+	_ = json.Unmarshal(raw, &patchBody)
+	delete(patchBody, "storages")
+	raw, _ = json.Marshal(patchBody)
+	req = jsonRequest("PATCH", "/api/admin/settings", raw, admin)
+	res = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid settings status = %d body=%s", res.Code, res.Body.String())
+	}
+	rec = getJSON(t, srv, "/api/admin/settings", admin)
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatal(err)
+	}
+	if !payload.PlayPasswordSet || !payload.Settings.PlayPasswordOn {
+		t.Fatalf("invalid save cleared play password: %+v", payload)
+	}
+
 	req = jsonRequest("DELETE", "/api/admin/play-password", nil, admin)
 	res = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(res, req)

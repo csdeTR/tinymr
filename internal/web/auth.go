@@ -457,6 +457,12 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新账号失败。", err.Error())
 		return
 	}
+	if newUsername != username {
+		if err := s.store.RenameSessions(ctx, newUsername); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新会话用户名失败。", err.Error())
+			return
+		}
+	}
 	if newHash != "" {
 		if err := s.store.DeleteOtherSessions(ctx, session.IDHash); err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "清理旧会话失败。", err.Error())

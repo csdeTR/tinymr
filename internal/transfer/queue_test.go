@@ -238,7 +238,14 @@ func TestUploadSuccessClearsLocal(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		loaded, err := env.catalog.Track(context.Background(), track.ID)
-		return err == nil && loaded.RemoteSynced && loaded.OriginalStorage == "remotea" && loaded.OriginalPath == ""
+		if err != nil || !loaded.RemoteSynced || loaded.OriginalStorage != "remotea" || loaded.OriginalPath != "" {
+			return false
+		}
+		if !env.fakes["remotea"].has("originals/t1/original.mp3") {
+			return false
+		}
+		_, err = os.Stat(track.OriginalPath)
+		return errors.Is(err, os.ErrNotExist)
 	})
 	if !env.fakes["remotea"].has("originals/t1/original.mp3") {
 		t.Fatal("remote object missing")
@@ -397,7 +404,7 @@ func TestMigrationMovesObjectAndDeletesSource(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		loaded, err := env.catalog.Track(context.Background(), track.ID)
-		return err == nil && loaded.OriginalStorage == "remoteb" && loaded.RemoteSynced
+		return err == nil && loaded.OriginalStorage == "remoteb" && loaded.RemoteSynced && !env.fakes["remotea"].has(track.OriginalKey)
 	})
 	if !env.fakes["remoteb"].has(track.OriginalKey) {
 		t.Fatal("target object missing")
@@ -545,6 +552,46 @@ func TestRetirementRemovesStorageWhenIdle(t *testing.T) {
 	}
 }
 
+func TestRetirementWaitsForPendingDeletes(t *testing.T) {
+	env := setupTransfer(t)
+	ctx := context.Background()
+	if _, err := env.store.DB.ExecContext(ctx, `INSERT INTO pending_remote_deletes
+		(track_id, title, storage_id, object_key, last_error, created_at, updated_at)
+		VALUES ('t1', 'Title', 'remotea', 'originals/t1/original.mp3', 'failed', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := env.q.RetireStorage(ctx, "remotea", "remoteb"); err != nil {
+		t.Fatal(err)
+	}
+	env.q.finalizeRetirement(ctx, "remotea")
+	cfg, err := settings.Load(ctx, env.store.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, storage := range cfg.Storages {
+		if storage.ID == "remotea" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("storage removed while pending deletes remain")
+	}
+	if _, err := env.store.DB.ExecContext(ctx, `DELETE FROM pending_remote_deletes`); err != nil {
+		t.Fatal(err)
+	}
+	env.q.finalizeRetirement(ctx, "remotea")
+	cfg, err = settings.Load(ctx, env.store.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, storage := range cfg.Storages {
+		if storage.ID == "remotea" {
+			t.Fatal("storage not removed after pending deletes cleared")
+		}
+	}
+}
+
 func TestRetirementWaitsForReferencedTracks(t *testing.T) {
 	env := setupTransfer(t)
 	ctx := context.Background()
@@ -590,7 +637,14 @@ func TestMoveLocalToRemote(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		loaded, err := env.catalog.Track(context.Background(), track.ID)
-		return err == nil && loaded.OriginalStorage == "remotea" && loaded.RemoteSynced && loaded.OriginalPath == ""
+		if err != nil || loaded.OriginalStorage != "remotea" || !loaded.RemoteSynced || loaded.OriginalPath != "" {
+			return false
+		}
+		if !env.fakes["remotea"].has("originals/moveup/original.mp3") {
+			return false
+		}
+		_, err = os.Stat(track.OriginalPath)
+		return errors.Is(err, os.ErrNotExist)
 	})
 	if !env.fakes["remotea"].has("originals/moveup/original.mp3") {
 		t.Fatal("target object missing")
@@ -609,7 +663,10 @@ func TestMoveRemoteToLocal(t *testing.T) {
 	}
 	waitFor(t, 5*time.Second, func() bool {
 		loaded, err := env.catalog.Track(context.Background(), track.ID)
-		return err == nil && loaded.OriginalStorage == "local" && loaded.OriginalPath != "" && !loaded.RemoteSynced
+		if err != nil || loaded.OriginalStorage != "local" || loaded.OriginalPath == "" || loaded.RemoteSynced {
+			return false
+		}
+		return !env.fakes["remotea"].has(track.OriginalKey)
 	})
 	loaded, err := env.catalog.Track(context.Background(), track.ID)
 	if err != nil {

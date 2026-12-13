@@ -116,12 +116,20 @@ func (s *Store) UpdateAdmin(ctx context.Context, username, passwordHash string) 
 		return err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, username, KeyAdminUsername); err != nil {
+	res, err := tx.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, username, KeyAdminUsername)
+	if err != nil {
 		return err
 	}
+	if affected, _ := res.RowsAffected(); affected == 0 {
+		return fmt.Errorf("admin setting %s not found", KeyAdminUsername)
+	}
 	if passwordHash != "" {
-		if _, err := tx.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, passwordHash, KeyAdminPasswordHash); err != nil {
+		res, err := tx.ExecContext(ctx, `UPDATE settings SET value = ? WHERE key = ?`, passwordHash, KeyAdminPasswordHash)
+		if err != nil {
 			return err
+		}
+		if affected, _ := res.RowsAffected(); affected == 0 {
+			return fmt.Errorf("admin setting %s not found", KeyAdminPasswordHash)
 		}
 	}
 	return tx.Commit()

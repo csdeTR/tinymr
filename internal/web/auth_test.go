@@ -112,6 +112,16 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("account update status = %d body=%s", rec.Code, rec.Body.String())
 	}
+	rec = getJSON(t, srv, "/api/admin/session", cookie)
+	var session struct {
+		Username string `json:"username"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &session); err != nil {
+		t.Fatal(err)
+	}
+	if session.Username != "owner" {
+		t.Fatalf("session username after rename = %q", session.Username)
+	}
 
 	rec = postJSON(t, srv, "/api/admin/logout", map[string]bool{}, cookie)
 	if rec.Code != http.StatusOK {

@@ -190,6 +190,21 @@ func Load(ctx context.Context, db *sql.DB) (Settings, error) {
 }
 
 func Save(ctx context.Context, db *sql.DB, s Settings) error {
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin settings transaction: %w", err)
+	}
+	defer tx.Rollback()
+	if err := SaveTx(ctx, tx, s); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit settings: %w", err)
+	}
+	return nil
+}
+
+func SaveTx(ctx context.Context, tx *sql.Tx, s Settings) error {
 	s.normalize()
 	if err := s.Validate(); err != nil {
 		return err
@@ -198,7 +213,7 @@ func Save(ctx context.Context, db *sql.DB, s Settings) error {
 	if err != nil {
 		return err
 	}
-	_, err = db.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
+	_, err = tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
 		ON CONFLICT(key) DO UPDATE SET value = excluded.value`, Key, string(raw))
 	if err != nil {
 		return fmt.Errorf("save settings: %w", err)

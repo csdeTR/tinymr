@@ -123,7 +123,23 @@ func (s *Server) Start(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
+	s.startSessionSweeper(serviceCtx)
 	return nil
+}
+
+func (s *Server) startSessionSweeper(ctx context.Context) {
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = s.store.DeleteExpiredSessions(ctx, time.Now().UnixMilli())
+			}
+		}
+	}()
 }
 
 func (s *Server) Close() {
@@ -173,6 +189,7 @@ func (s *Server) restartServices(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
+	s.startSessionSweeper(serviceCtx)
 	return nil
 }
 

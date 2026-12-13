@@ -146,12 +146,15 @@ func (q *Queue) finalizeRetirement(ctx context.Context, source string) {
 	if err := q.cfg.Store.DB.QueryRowContext(ctx, `SELECT target_id FROM storage_retirements WHERE storage_id = ?`, source).Scan(&target); err != nil {
 		return
 	}
-	var unfinished, tracks int
+	var unfinished, tracks, pendingDeletes int
 	if err := q.cfg.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_transfers
 		WHERE (source_storage = ? OR target_storage = ?) AND state IN ('pending', 'running', 'failed')`, source, source).Scan(&unfinished); err != nil {
 		return
 	}
 	if unfinished > 0 {
+		return
+	}
+	if err := q.cfg.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_remote_deletes WHERE storage_id = ?`, source).Scan(&pendingDeletes); err != nil || pendingDeletes > 0 {
 		return
 	}
 	if err := q.cfg.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM tracks WHERE original_storage = ? AND original_kept = 1`, source).Scan(&tracks); err != nil || tracks > 0 {

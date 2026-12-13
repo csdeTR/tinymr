@@ -409,6 +409,9 @@ func TestOriginalLifecycleLocal(t *testing.T) {
 	if !info.OriginalKept || !info.LocalExists || info.OriginalSizeBytes == 0 {
 		t.Fatalf("info = %+v", info)
 	}
+	if err := cat.SetRemoteState(ctx, "track-original", "failed", "upload failed"); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := svc.RemoveOriginal(ctx, "track-original"); err != nil {
 		t.Fatal(err)
 	}
@@ -418,6 +421,9 @@ func TestOriginalLifecycleLocal(t *testing.T) {
 	}
 	if cleared.OriginalKept || cleared.OriginalPath != "" || cleared.SourceSHA256 != "" {
 		t.Fatalf("cleared track = %+v", cleared)
+	}
+	if cleared.RemoteState != "" || cleared.RemoteError != "" {
+		t.Fatalf("remote state survived original removal: %+v", cleared)
 	}
 	if _, err := os.Stat(updated.OriginalPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("original still exists: %v", err)

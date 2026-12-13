@@ -52,14 +52,30 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "play_password_missing", "请先设置收听密码。")
 			return
 		}
-		if current.PlayPasswordOn && !next.PlayPasswordOn {
-			_ = s.store.DeleteSetting(ctx, store.KeyPlayPasswordHash)
-			s.listeners.clear()
-			s.presence.Clear()
+		tx, err := s.store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+			return
 		}
-		if err := settings.Save(ctx, s.store.DB, next); err != nil {
+		defer tx.Rollback()
+		if err := settings.SaveTx(ctx, tx, next); err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_settings", "设置值无效。")
 			return
+		}
+		disabledPassword := current.PlayPasswordOn && !next.PlayPasswordOn
+		if disabledPassword {
+			if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, store.KeyPlayPasswordHash); err != nil {
+				writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+				return
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+			return
+		}
+		if disabledPassword {
+			s.listeners.clear()
+			s.presence.Clear()
 		}
 		s.writeSettings(w, r)
 	default:
@@ -127,32 +143,56 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 			return
 		}
-		if err := s.store.SetSetting(ctx, store.KeyPlayPasswordHash, hash); err != nil {
-			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
-			return
-		}
 		cfg, err := settings.Load(ctx, s.store.DB)
 		if err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 			return
 		}
 		cfg.PlayPasswordOn = true
-		if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
+		tx, err := s.store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
+			return
+		}
+		defer tx.Rollback()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value`, store.KeyPlayPasswordHash, hash); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
+			return
+		}
+		if err := settings.SaveTx(ctx, tx, cfg); err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
 			return
 		}
 		s.listeners.clear()
 		s.presence.Clear()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	case http.MethodDelete:
-		_ = s.store.DeleteSetting(ctx, store.KeyPlayPasswordHash)
 		cfg, err := settings.Load(ctx, s.store.DB)
 		if err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
 			return
 		}
 		cfg.PlayPasswordOn = false
-		if err := settings.Save(ctx, s.store.DB, cfg); err != nil {
+		tx, err := s.store.DB.BeginTx(ctx, nil)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+			return
+		}
+		defer tx.Rollback()
+		if err := settings.SaveTx(ctx, tx, cfg); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
+			return
+		}
+		if _, err := tx.ExecContext(ctx, `DELETE FROM settings WHERE key = ?`, store.KeyPlayPasswordHash); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "删除收听密码失败。", err.Error())
+			return
+		}
+		if err := tx.Commit(); err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
 			return
 		}

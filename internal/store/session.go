@@ -60,6 +60,11 @@ func (s *Store) DeleteSession(ctx context.Context, idHash string) error {
 	return err
 }
 
+func (s *Store) RenameSessions(ctx context.Context, username string) error {
+	_, err := s.DB.ExecContext(ctx, `UPDATE sessions SET username = ?`, username)
+	return err
+}
+
 func (s *Store) DeleteOtherSessions(ctx context.Context, keepIDHash string) error {
 	_, err := s.DB.ExecContext(ctx, `DELETE FROM sessions WHERE id <> ?`, keepIDHash)
 	return err

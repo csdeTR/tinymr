@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/csdeTR/tinymr/migrations"
 )
@@ -90,6 +91,46 @@ func TestOpenRestrictsDatabasePermissions(t *testing.T) {
 	}
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("database mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestUpdateAdminRequiresExistingSettings(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.UpdateAdmin(ctx, "owner", ""); err == nil {
+		t.Fatal("expected missing admin setting error")
+	}
+}
+
+func TestDeleteExpiredSessions(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	for _, session := range []Session{
+		{IDHash: "expired", Username: "admin", CreatedAt: now - 2000, LastSeen: now - 2000, ExpiresAt: now - 1000},
+		{IDHash: "active", Username: "admin", CreatedAt: now, LastSeen: now, ExpiresAt: now + 1000},
+	} {
+		if err := st.CreateSession(ctx, session); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.DeleteExpiredSessions(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	var count int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("session count = %d, want 1", count)
 	}
 }
 
