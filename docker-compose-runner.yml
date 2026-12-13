@@ -1,5 +1,6 @@
-# 默认使用南京大学 GHCR 镜像；首次启动前先执行 mkdir -p data。
-# 可用 TINYMR_IMAGE 覆盖镜像，例如 ghcr.io/csdetr/tinymr:latest 或 tinymr:local。
+# 服务器运行示例：直接拉取在线镜像，不需要源码与构建环境。
+# 首次启动前先执行 mkdir -p data，目录属主需与 TINYMR_UID 和 TINYMR_GID 一致。
+# 默认使用南京大学 GHCR 镜像，可用 TINYMR_IMAGE 覆盖。
 services:
   tinymr:
     # 官方 GHCR：ghcr.io/csdetr/tinymr:latest

@@ -1,3 +1,4 @@
+# 源码构建用：从当前目录构建 tinymr:local 并启动。
 # 首次启动前先执行 mkdir -p data，目录属主需与 TINYMR_UID 和 TINYMR_GID 一致。
 services:
   tinymr:
