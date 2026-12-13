@@ -43,11 +43,19 @@ go run ./cmd/tinymr
 ### Docker
 
 ```bash
-mkdir -p data
-docker compose up -d --build
+mkdir -p tinymr/data
+cd tinymr
+read -rsp 'GitHub token: ' GITHUB_TOKEN; echo
+wget --header="Authorization: Bearer $GITHUB_TOKEN" \
+  -O docker-compose.yml \
+  https://raw.githubusercontent.com/csdeTR/tinymr/main/docker-compose-runner.yml
+unset GITHUB_TOKEN
+docker compose up -d
 ```
 
-默认映射 `6044:6044`，数据保存在项目目录的 `./data`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。`docker-compose.yml` 用于源码构建；服务器可只放 `docker-compose-runner.yml`，直接拉取在线镜像运行，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
+地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。仓库私有时需要具备读取权限的令牌；仓库公开后，删去 `read` 与 `--header` 相关行即可匿名下载。
+
+上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，数据保存在项目目录的 `./data`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
 
 ## 文档
 
