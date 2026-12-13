@@ -558,6 +558,9 @@ func (s *Service) originalPath(ctx context.Context, track catalog.Track) (string
 	body, _, err := client.Get(opCtx, track.OriginalKey)
 	if err != nil {
 		cancel()
+		if errors.Is(err, remote.ErrNotFound) {
+			return "", func() {}, fmt.Errorf("%w: 远端原始文件不存在", ErrOriginalUnavailable)
+		}
 		return "", func() {}, err
 	}
 	defer func() {

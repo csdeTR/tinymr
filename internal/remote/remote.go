@@ -17,6 +17,9 @@ import (
 
 var ErrUnsupported = errors.New("remote storage type not supported")
 var ErrNotFound = errors.New("remote object not found")
+var ErrPathNotFound = errors.New("remote path not found")
+var ErrUnauthorized = errors.New("remote authentication failed")
+var ErrBucketNotFound = errors.New("remote bucket not found")
 
 var testTimeout = 8 * time.Second
 

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -274,6 +275,49 @@ func TestWebDAVTestWritesAndDeletes(t *testing.T) {
 	}
 	if fake.mkcol == 0 {
 		t.Fatal("test did not create originals collection")
+	}
+}
+
+func TestWebDAVMissingRootIsReported(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case "PROPFIND":
+			w.Header().Set("Content-Type", "application/xml")
+			w.WriteHeader(http.StatusMultiStatus)
+			io.WriteString(w, `<?xml version="1.0"?><d:multistatus xmlns:d="DAV:"></d:multistatus>`)
+		case "MKCOL":
+			w.WriteHeader(http.StatusCreated)
+		case "PUT":
+			w.WriteHeader(http.StatusCreated)
+		case "DELETE":
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/missing/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Test(context.Background())
+	if !errors.Is(err, ErrPathNotFound) {
+		t.Fatalf("Test error = %v, want ErrPathNotFound", err)
+	}
+}
+
+func TestWebDAVUnauthorizedIsReported(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srv.Close()
+	client, err := New(settings.Storage{Type: "webdav", URL: srv.URL + "/dav/"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = client.Test(context.Background())
+	if !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("Test error = %v, want ErrUnauthorized", err)
 	}
 }
 

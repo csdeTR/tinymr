@@ -84,5 +84,5 @@ jobs:
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$archive" --clobber
           else
-            gh release create "$tag" "$archive" --title "$tag" --generate-notes
+            gh release create "$tag" "$archive" --title "Tiny MusicRadio ${tag}" --notes-from-tag
           fi

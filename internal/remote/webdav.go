@@ -102,21 +102,55 @@ func (c *webdavClient) Test(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	resp.Body.Close()
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusMultiStatus {
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusMultiStatus:
+		var ms davMultistatus
+		if err := xml.Unmarshal(body, &ms); err != nil {
+			return fmt.Errorf("webdav propfind: %w", err)
+		}
+		found := false
+		for _, response := range ms.Responses {
+			if key, _ := responsePath(c.base.Path, response); key == "" {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return fmt.Errorf("%w: %s", ErrPathNotFound, c.objectURL("").String())
+		}
+	case http.StatusUnauthorized, http.StatusForbidden:
+		return fmt.Errorf("%w: %s", ErrUnauthorized, c.objectURL("").String())
+	case http.StatusNotFound:
+		return fmt.Errorf("%w: %s", ErrPathNotFound, c.objectURL("").String())
+	default:
 		return &OpError{Op: "webdav propfind", Status: resp.StatusCode, Err: errors.New("connection failed")}
 	}
 	key := probeKey()
 	probe := []byte("tinymr")
 	if err := PutVerified(ctx, c, key, bytes.NewReader(probe), int64(len(probe)), "text/plain"); err != nil {
-		return err
+		return c.testWriteError(err)
 	}
 	cleanup := context.WithoutCancel(ctx)
 	if err := c.Delete(cleanup, key); err != nil {
 		return fmt.Errorf("delete test object: %w", err)
 	}
 	return nil
+}
+
+func (c *webdavClient) testWriteError(err error) error {
+	var op *OpError
+	if errors.As(err, &op) {
+		switch op.Status {
+		case http.StatusUnauthorized, http.StatusForbidden:
+			return fmt.Errorf("%w: %v", ErrUnauthorized, err)
+		case http.StatusNotFound, http.StatusConflict:
+			return fmt.Errorf("%w: %v", ErrPathNotFound, err)
+		}
+	}
+	return err
 }
 
 func (c *webdavClient) ensureDir(ctx context.Context, key string) error {

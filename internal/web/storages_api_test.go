@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
 )
 
@@ -23,6 +24,22 @@ func addRemoteStorage(t *testing.T, srv *Server, cookie *http.Cookie, id string)
 	}, cookie)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("add storage %s status = %d body=%s", id, rec.Code, rec.Body.String())
+	}
+}
+
+func TestStorageTestMessage(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("%w: x", remote.ErrPathNotFound), "连接失败：WebDAV 路径不存在或无法创建目录，请检查 URL 指向的目录。"},
+		{fmt.Errorf("%w: x", remote.ErrBucketNotFound), "连接失败：Bucket 不存在，请先在对象存储中创建。"},
+		{fmt.Errorf("%w: x", remote.ErrUnauthorized), "连接失败：认证失败或无权访问该路径。"},
+	}
+	for _, c := range cases {
+		if got := storageTestMessage(c.err); got != c.want {
+			t.Fatalf("storageTestMessage(%v) = %q, want %q", c.err, got, c.want)
+		}
 	}
 }
 

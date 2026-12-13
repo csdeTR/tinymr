@@ -325,7 +325,7 @@ func (s *Server) handleSetupStorageTest(w http.ResponseWriter, r *http.Request) 
 	testCtx, cancel := context.WithTimeout(ctx, storageTestTimeout)
 	defer cancel()
 	if err := client.Test(testCtx); err != nil {
-		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
+		writeError(w, http.StatusBadGateway, "storage_test_failed", storageTestMessage(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})

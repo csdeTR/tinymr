@@ -104,18 +104,23 @@
     try { data = await res.json(); } catch (e) { /* 空响应 */ }
     if (!res.ok) {
       var code = data && data.error ? data.error.code : '';
-      var msg = data && data.error ? data.error.message : tr('play.m052');
-      if (code && window.TMR_I18N && window.TMR_I18N.currentLang() === 'en') {
-        var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
-        if (translated) msg = translated;
-      }
-      var err = new Error(msg);
+      var err = new Error(apiErrorMessage(data, tr('play.m052')));
       err.status = res.status;
       err.code = code;
       err.detail = data && data.error ? (data.error.detail || '') : '';
       throw err;
     }
     return data;
+  }
+
+  function apiErrorMessage(data, fallback) {
+    var code = data && data.error ? data.error.code : '';
+    var msg = data && data.error ? data.error.message : fallback;
+    if (code && window.TMR_I18N && window.TMR_I18N.currentLang() === 'en') {
+      var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
+      if (translated) msg = translated;
+    }
+    return msg;
   }
 
   function adaptSettings(pub) {
@@ -1095,7 +1100,8 @@
       player.loading = false;
       updatePlayButton();
       updateMediaSession();
-      toast(tr('play.m052'));
+      var status = data.response && data.response.code ? data.response.code : 0;
+      toast(status ? tr('play.m078', { code: status }) : tr('play.m052'));
     });
     hls.attachMedia(audioEl);
     hls.loadSource(url);
@@ -1113,7 +1119,8 @@
     var mode = player.mode === 'cache' ? 'cache' : 'live';
     try {
       if (mode === 'cache' && !cacheIsReady()) throw new Error(tr('play.m044'));
-      var head = await fetch('/api/stream/' + mode + '.m3u8', { method: 'HEAD', credentials: 'same-origin' });
+      var streamURL = '/api/stream/' + mode + '.m3u8';
+      var head = await fetch(streamURL, { method: 'HEAD', credentials: 'same-origin' });
       if (head.status === 401) {
         player.loading = false;
         player.wantPlay = false;
@@ -1122,7 +1129,15 @@
         return;
       }
       if (!head.ok) {
-        throw new Error(head.status === 404 ? tr('play.m051') : head.status === 409 ? tr('play.m044') : tr('play.m052'));
+        var data = null;
+        if (head.status !== 404 && head.status !== 409) {
+          try {
+            var errorRes = await fetch(streamURL, { credentials: 'same-origin', cache: 'no-store' });
+            data = await errorRes.json();
+          } catch (e) { /* 回退到状态码提示 */ }
+        }
+        var fallback = head.status === 404 ? tr('play.m051') : head.status === 409 ? tr('play.m044') : tr('play.m052');
+        throw new Error(apiErrorMessage(data, fallback));
       }
       var segmentCount = Number(head.headers.get('X-TMR-Segments')) || 3;
       try { await ensureHls(); } catch (e) { console.warn('[tmr] hls load failed', e && e.message); }
@@ -2360,7 +2375,8 @@
   });
 
   function modalLayerHTML(inner, wide) {
-    return '<div class="veil" data-veil><div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true">' + inner + '</div></div>';
+    var locked = /<(input|textarea|select)\b|contenteditable/i.test(inner);
+    return '<div class="veil" data-veil><div class="modal' + (wide ? ' wide' : '') + '" role="dialog" aria-modal="true"' + (locked ? ' data-locked="1"' : '') + '>' + inner + '</div></div>';
   }
   function openModal(inner, wide) {
     ui.modalToken += 1;
@@ -5652,7 +5668,12 @@
 
   document.addEventListener('click', function (e) {
     var veil = e.target.closest('[data-veil]');
-    if (veil && !e.target.closest('.modal')) { closeModal(); return; }
+    if (veil && !e.target.closest('.modal')) {
+      var lockedModal = veil.querySelector('.modal[data-locked]');
+      if (lockedModal) return;
+      closeModal();
+      return;
+    }
     var el = e.target.closest('[data-action]');
     if (!el) return;
     var a = el.getAttribute('data-action');

@@ -87,7 +87,7 @@ func (c *s3Client) Test(ctx context.Context) error {
 		return s3Error("s3 bucket check", err)
 	}
 	if !ok {
-		return errors.New("bucket does not exist")
+		return fmt.Errorf("%w: %s", ErrBucketNotFound, c.bucket)
 	}
 	key := probeKey()
 	probe := []byte("tinymr")

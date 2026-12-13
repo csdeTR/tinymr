@@ -2,6 +2,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -85,6 +86,22 @@ func validateStorage(st settings.Storage) error {
 	}
 	_, err := remote.New(st)
 	return err
+}
+
+func storageTestMessage(err error) string {
+	switch {
+	case errors.Is(err, remote.ErrPathNotFound):
+		return "连接失败：WebDAV 路径不存在或无法创建目录，请检查 URL 指向的目录。"
+	case errors.Is(err, remote.ErrBucketNotFound):
+		return "连接失败：Bucket 不存在，请先在对象存储中创建。"
+	case errors.Is(err, remote.ErrUnauthorized):
+		return "连接失败：认证失败或无权访问该路径。"
+	}
+	var op *remote.OpError
+	if errors.As(err, &op) && (op.Status == http.StatusUnauthorized || op.Status == http.StatusForbidden) {
+		return "连接失败：认证失败或无权访问该路径。"
+	}
+	return "连接失败：" + err.Error()
 }
 
 func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []string) {
@@ -352,7 +369,7 @@ func (s *Server) handleStorages(w http.ResponseWriter, r *http.Request, parts []
 		testCtx, cancel := context.WithTimeout(ctx, storageTestTimeout)
 		defer cancel()
 		if err := client.Test(testCtx); err != nil {
-			writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
+			writeError(w, http.StatusBadGateway, "storage_test_failed", storageTestMessage(err))
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": settings.StorageWarnings(target)})
@@ -525,7 +542,7 @@ func (s *Server) handleStorageTestDraft(w http.ResponseWriter, r *http.Request, 
 	ctx, cancel := context.WithTimeout(r.Context(), storageTestTimeout)
 	defer cancel()
 	if err := client.Test(ctx); err != nil {
-		writeError(w, http.StatusBadGateway, "storage_test_failed", "连接失败："+err.Error())
+		writeError(w, http.StatusBadGateway, "storage_test_failed", storageTestMessage(err))
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "warnings": settings.StorageWarnings(storage)})

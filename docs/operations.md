@@ -161,7 +161,7 @@ docker compose -f docker-compose-runner.yml up -d
 
 进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
-仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、创建 Release 并上传运行时 zip；手动触发只更新 `latest`，不创建 Release；重复运行 tag 时覆盖同名 Release 资产。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
+仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、创建 Release 并上传运行时 zip；手动触发只更新 `latest`，不创建 Release；重复运行 tag 时覆盖同名 Release 资产。Release 正文取自附注 tag 的注释，因此发布 tag 时需在注释中写明运行时包用途与相对上一版本的变更。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
 
 ### 3.3 反向代理
 
