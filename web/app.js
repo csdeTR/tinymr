@@ -26,6 +26,7 @@
     } catch (e) { return 'live'; }
   }
 
+  var unlockAfterAuth = null;
   var player = {
     playing: false, hls: null, mode: storedPlayerMode(), unlocked: false, loading: false,
     lastTrackId: '', offlineNotified: false, wantPlay: false, conn: 'ok',
@@ -193,7 +194,8 @@
     btn.setAttribute('aria-label', player.playing ? tr('play.m005') : tr('play.m006'));
   }
 
-  function passwordPrompt() {
+  function passwordPrompt(afterAuth) {
+    if (typeof afterAuth === 'function') unlockAfterAuth = afterAuth;
     if ($('#pp')) return;
     openModal(
       modalHead(tr('play.m018'), tr('play.m019')) +
@@ -2929,7 +2931,13 @@
       await api('/api/listen/auth', { method: 'POST', body: { password: input.value } });
       player.unlocked = true;
       await pingPlay();
+      var next = unlockAfterAuth;
+      unlockAfterAuth = null;
       closeModal();
+      if (next) {
+        await next();
+        return;
+      }
       await startAudio();
     } catch (e) {
       var err = $('#pp-err');
@@ -2943,6 +2951,11 @@
       var data = await api('/api/history');
       items = data.history || [];
     } catch (e) {
+      if (e.status === 401 && state.settings.playPasswordOn) {
+        player.unlocked = false;
+        passwordPrompt(openHistory);
+        return;
+      }
       notifyError(e);
       return;
     }

@@ -125,9 +125,19 @@ func (c Config) Validate() error {
 }
 
 func (c Config) EnsureDirs() error {
+	if err := os.MkdirAll(c.DataDir, 0o700); err != nil {
+		return fmt.Errorf("create data dir: %w", err)
+	}
+	if err := os.Chmod(c.DataDir, 0o700); err != nil {
+		return fmt.Errorf("restrict data dir: %w", err)
+	}
 	for _, name := range []string{"incoming", "library", "originals", "assets", "tmp"} {
-		if err := os.MkdirAll(filepath.Join(c.DataDir, name), 0o755); err != nil {
+		dir := filepath.Join(c.DataDir, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create %s: %w", name, err)
+		}
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("restrict %s: %w", name, err)
 		}
 	}
 	return nil

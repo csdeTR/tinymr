@@ -1,6 +1,11 @@
 package web
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
 
 func TestFontExtension(t *testing.T) {
 	cases := map[string]string{
@@ -22,6 +27,17 @@ func TestPublicHostRejectsPrivate(t *testing.T) {
 		if publicHost(host) {
 			t.Fatalf("host %q should be rejected", host)
 		}
+	}
+}
+
+func TestFontURLRejectsLoopback(t *testing.T) {
+	srv := newTestServer(t)
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/assets/font-url", strings.NewReader(`{"url":"http://127.0.0.1:9/font.woff2"}`))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.handleFontURL(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("loopback font url status = %d body=%s", rec.Code, rec.Body.String())
 	}
 }
 

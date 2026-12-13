@@ -43,6 +43,7 @@ type Track struct {
 	LibraryPath       string    `json:"libraryPath"`
 	CreatedAt         int64     `json:"createdAt"`
 	UpdatedAt         int64     `json:"updatedAt"`
+	AudioVersion      int64     `json:"audioVersion"`
 }
 
 type TrackRefs struct {
@@ -66,7 +67,7 @@ func NewID() string {
 const trackColumns = `id, dir_id, title, artist, album, duration_ms, bitrate, sample_rate, channels,
 	source_sha256, original_path, original_kept, remote_synced, size_bytes, original_size_bytes,
 	original_storage, original_key, original_name, remote_state, remote_error,
-	segments_json, segment_count, library_path, created_at, updated_at`
+	segments_json, segment_count, library_path, created_at, updated_at, audio_version`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -83,7 +84,7 @@ func scanTrack(row rowScanner) (Track, error) {
 		&track.SizeBytes, &track.OriginalSizeBytes, &track.OriginalStorage, &track.OriginalKey, &track.OriginalName,
 		&track.RemoteState, &track.RemoteError,
 		&segmentsJSON, &track.SegmentCount,
-		&track.LibraryPath, &track.CreatedAt, &track.UpdatedAt); err != nil {
+		&track.LibraryPath, &track.CreatedAt, &track.UpdatedAt, &track.AudioVersion); err != nil {
 		return Track{}, err
 	}
 	track.SourceSHA256 = sourceSHA.String
@@ -214,7 +215,7 @@ func (c *Catalog) ReplaceTrackAudio(ctx context.Context, track Track) error {
 		duration_ms = ?, bitrate = ?, sample_rate = ?, channels = ?,
 		source_sha256 = ?, original_path = ?, original_kept = ?, remote_synced = 0,
 		size_bytes = ?, original_size_bytes = ?, original_storage = ?, original_key = ?, original_name = ?,
-		segments_json = ?, segment_count = ?, library_path = ?, updated_at = ?
+		segments_json = ?, segment_count = ?, library_path = ?, updated_at = ?, audio_version = audio_version + 1
 		WHERE id = ?`,
 		track.DurationMS, track.Bitrate, track.SampleRate, track.Channels,
 		nullable(track.SourceSHA256), track.OriginalPath, boolInt(track.OriginalKept),

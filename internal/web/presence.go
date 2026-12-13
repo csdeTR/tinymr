@@ -8,6 +8,10 @@ import (
 
 const presenceTTL = 90 * time.Second
 
+const maxPresence = 20000
+
+const presenceSweepInterval = 5 * time.Second
+
 type Listener struct {
 	ID        string `json:"id"`
 	IP        string `json:"ip"`
@@ -18,9 +22,10 @@ type Listener struct {
 }
 
 type Presence struct {
-	mu      sync.Mutex
-	byKey   map[string]*Listener
-	revoked map[string]int64
+	mu          sync.Mutex
+	byKey       map[string]*Listener
+	revoked     map[string]int64
+	lastCleanup int64
 }
 
 func NewPresence() *Presence {
@@ -59,6 +64,9 @@ func (p *Presence) Touch(hash, tabID, ip, userAgent, mode string, now time.Time)
 	key := presenceKey(hash, tabID)
 	listener, ok := p.byKey[key]
 	if !ok {
+		if len(p.byKey) >= maxPresence {
+			return Listener{ID: listenerID(hash, tabID), IP: ip, UserAgent: userAgent, Mode: mode, JoinedAt: now.UnixMilli(), LastSeen: now.UnixMilli()}
+		}
 		listener = &Listener{ID: listenerID(hash, tabID), JoinedAt: now.UnixMilli()}
 		p.byKey[key] = listener
 	}
@@ -139,6 +147,11 @@ func (p *Presence) Clear() {
 }
 
 func (p *Presence) cleanupLocked(now time.Time) {
+	nowMS := now.UnixMilli()
+	if nowMS-p.lastCleanup < presenceSweepInterval.Milliseconds() {
+		return
+	}
+	p.lastCleanup = nowMS
 	cutoff := now.Add(-presenceTTL).UnixMilli()
 	for key, listener := range p.byKey {
 		if listener.LastSeen < cutoff {

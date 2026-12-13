@@ -174,7 +174,7 @@ func TestCacheReadinessAndHLS(t *testing.T) {
 	if !strings.Contains(cache, "#EXT-X-MEDIA-SEQUENCE:0") {
 		t.Fatalf("cache manifest media sequence mismatch:\n%s", cache)
 	}
-	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/c/seg_00000.m4s") {
+	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/c/seg_00000.m4s?v=1") {
 		t.Fatalf("cache manifest should end at the live edge:\n%s", cache)
 	}
 	if count := strings.Count(cache, "#EXT-X-DISCONTINUITY\n"); count != 5 {
@@ -224,7 +224,7 @@ func TestCacheHLSWindowMatchesLiveEdge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/b/seg_00005.m4s") {
+	if !strings.HasSuffix(strings.TrimSpace(cache), "/api/segment/b/seg_00005.m4s?v=1") {
 		t.Fatalf("cache manifest should end at b/seg_00005:\n%s", cache)
 	}
 	if strings.Contains(cache, "/api/segment/b/seg_00006.m4s") {

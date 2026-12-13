@@ -12,6 +12,7 @@ import (
 
 type hlsEntry struct {
 	trackID       string
+	version       int64
 	segment       catalog.Segment
 	discontinuity bool
 }
@@ -60,6 +61,7 @@ func (e *Engine) buildEntries(ctx context.Context, current *currentState, queue 
 		for i := index; i < len(segments); i++ {
 			entries = append(entries, hlsEntry{
 				trackID:       curTrack.ID,
+				version:       curTrack.AudioVersion,
 				segment:       segments[i],
 				discontinuity: !firstTrack && i == index,
 			})
@@ -116,6 +118,7 @@ func (e *Engine) buildCacheEntries(ctx context.Context, current *currentState, _
 		for i := startIndex; i < len(track.Segments) && seq < edgeSeqExclusive; i++ {
 			entries = append(entries, hlsEntry{
 				trackID:       track.ID,
+				version:       track.AudioVersion,
 				segment:       track.Segments[i],
 				discontinuity: !firstTrack && i == startIndex,
 			})
@@ -210,11 +213,11 @@ func renderManifest(entries []hlsEntry, firstSeq int64) string {
 			lastTrack = ""
 		}
 		if entry.trackID != lastTrack {
-			fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"/api/segment/%s/init.mp4\"\n", entry.trackID)
+			fmt.Fprintf(&b, "#EXT-X-MAP:URI=\"/api/segment/%s/init.mp4?v=%d\"\n", entry.trackID, entry.version)
 			lastTrack = entry.trackID
 		}
 		fmt.Fprintf(&b, "#EXTINF:%.6f,\n", float64(entry.segment.DurationMS)/1000)
-		fmt.Fprintf(&b, "/api/segment/%s/%s\n", entry.trackID, entry.segment.Name)
+		fmt.Fprintf(&b, "/api/segment/%s/%s?v=%d\n", entry.trackID, entry.segment.Name, entry.version)
 	}
 	return b.String()
 }

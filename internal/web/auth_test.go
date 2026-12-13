@@ -137,6 +137,18 @@ func TestOriginMismatchRejected(t *testing.T) {
 	}
 }
 
+func TestClientIPUsesLastForwardedHop(t *testing.T) {
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.0.0.1:1234"
+	req.Header.Set("X-Forwarded-For", "fake, 203.0.113.9")
+	if got := clientIP(req, true); got != "203.0.113.9" {
+		t.Fatalf("trusted client ip = %q", got)
+	}
+	if got := clientIP(req, false); got != "10.0.0.1" {
+		t.Fatalf("untrusted client ip = %q", got)
+	}
+}
+
 func TestParseToolVersion(t *testing.T) {
 	version, major, minor := parseToolVersion("ffmpeg version 7.1.5-0+deb13u1 Copyright (c) FFmpeg developers")
 	if version != "7.1.5" || major != 7 || minor != 1 {

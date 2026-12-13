@@ -97,6 +97,48 @@ func TestDirsAndTracks(t *testing.T) {
 	}
 }
 
+func TestReplaceTrackAudioAdvancesVersion(t *testing.T) {
+	ctx := context.Background()
+	cat, _ := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	track := catalog.Track{
+		ID: "versioned", DirID: dir.ID, Title: "Song", DurationMS: 8000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 2,
+		Segments: []catalog.Segment{
+			{Name: "seg_00000.m4s", DurationMS: 4000},
+			{Name: "seg_00001.m4s", DurationMS: 4000},
+		},
+		LibraryPath: "default/versioned", CreatedAt: now, UpdatedAt: now,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := cat.Track(ctx, "versioned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.AudioVersion != 1 {
+		t.Fatalf("initial audio version = %d", loaded.AudioVersion)
+	}
+	loaded.DurationMS = 4000
+	loaded.SegmentCount = 1
+	loaded.Segments = []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 4000}}
+	if err := cat.ReplaceTrackAudio(ctx, loaded); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err = cat.Track(ctx, "versioned")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.AudioVersion != 2 {
+		t.Fatalf("audio version after replace = %d, want 2", loaded.AudioVersion)
+	}
+}
+
 func TestPlaylistDuplicateItemsWhenSkipDisabled(t *testing.T) {
 	ctx := context.Background()
 	cat, _ := newCatalog(t)

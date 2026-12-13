@@ -41,6 +41,7 @@ type Server struct {
 	setupLimiter  *auth.Limiter
 	envLimiter    *auth.Limiter
 	listenLimiter *auth.Limiter
+	pingLimiter   *auth.Limiter
 	handler       http.Handler
 
 	lifecycleMu     sync.Mutex
@@ -74,9 +75,24 @@ func New(cfg config.Config, st *store.Store) *Server {
 		setupLimiter:  auth.NewLimiter(3, 3),
 		envLimiter:    auth.NewLimiter(10, 10),
 		listenLimiter: auth.NewLimiter(10, 10),
+		pingLimiter:   auth.NewLimiter(600, 200),
 	}
-	s.handler = s.securityHeaders(s.recoverer(http.HandlerFunc(s.route)))
+	s.handler = s.securityHeaders(s.recoverer(s.requestDeadlines(http.HandlerFunc(s.route))))
 	return s
+}
+
+func (s *Server) requestDeadlines(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		limit := 30 * time.Second
+		if strings.HasPrefix(r.URL.Path, "/api/admin/upload") || strings.HasPrefix(r.URL.Path, "/api/admin/assets/") {
+			limit = 2 * time.Hour
+		}
+		controller := http.NewResponseController(w)
+		if err := controller.SetReadDeadline(time.Now().Add(limit)); err == nil {
+			defer func() { _ = controller.SetReadDeadline(time.Time{}) }()
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (s *Server) Handler() http.Handler {

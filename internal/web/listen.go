@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -15,6 +16,8 @@ import (
 
 const listenCookie = "tinymr_listen"
 
+const maxListenerTokens = 50000
+
 type listenerTokens struct {
 	mu     sync.Mutex
 	tokens map[string]int64
@@ -24,10 +27,22 @@ func newListenerTokens() *listenerTokens {
 	return &listenerTokens{tokens: make(map[string]int64)}
 }
 
-func (t *listenerTokens) add(hash string, expiresAt int64) {
+func (t *listenerTokens) add(hash string, expiresAt int64) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+	if _, ok := t.tokens[hash]; !ok && len(t.tokens) >= maxListenerTokens {
+		now := time.Now().UnixMilli()
+		for key, expires := range t.tokens {
+			if expires <= now {
+				delete(t.tokens, key)
+			}
+		}
+		if len(t.tokens) >= maxListenerTokens {
+			return false
+		}
+	}
 	t.tokens[hash] = expiresAt
+	return true
 }
 
 func (t *listenerTokens) clear() {
@@ -124,7 +139,10 @@ func (s *Server) handleListenAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	expires := time.Now().Add(sessionTTL)
-	s.listeners.add(auth.TokenHash(token), expires.UnixMilli())
+	if !s.listeners.add(auth.TokenHash(token), expires.UnixMilli()) {
+		writeError(w, http.StatusTooManyRequests, "listener_limit", "听众凭证数量已达上限，请稍后再试。")
+		return
+	}
 	setListenCookie(w, token, expires)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -143,7 +161,9 @@ func (s *Server) ensureListenToken(w http.ResponseWriter, r *http.Request) (stri
 	}
 	hash := auth.TokenHash(token)
 	expires := time.Now().Add(sessionTTL)
-	s.listeners.add(hash, expires.UnixMilli())
+	if !s.listeners.add(hash, expires.UnixMilli()) {
+		return "", false
+	}
 	setListenCookie(w, token, expires)
 	return hash, true
 }
@@ -165,6 +185,10 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 		methodNotAllowed(w)
 		return
 	}
+	if !s.hasListenAccess(r) {
+		writeError(w, http.StatusUnauthorized, "listen_password", "请先输入收听密码。")
+		return
+	}
 	status, err := s.engine.Status(r.Context())
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放状态失败。", err.Error())
@@ -181,6 +205,10 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		methodNotAllowed(w)
+		return
+	}
+	if !s.pingLimiter.Allow(clientIP(r, s.cfg.TrustProxy)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "请求过于频繁，请稍后再试。")
 		return
 	}
 	var body struct {
@@ -216,7 +244,7 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 	} else if hash == "" || !s.listeners.valid(hash, now.UnixMilli()) {
 		hash, _ = s.ensureListenToken(w, r)
 		if hash == "" {
-			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成访问凭证失败。", err.Error())
+			writeError(w, http.StatusTooManyRequests, "listener_limit", "无法生成访问凭证，请稍后再试。")
 			return
 		}
 	}
@@ -246,9 +274,13 @@ func (s *Server) handleListeners(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	if len(parts) == 2 && parts[1] == "disconnect" && r.Method == http.MethodPost {
-		if _, ok := s.presence.Disconnect(parts[0], time.Now()); !ok {
+		key, ok := s.presence.Disconnect(parts[0], time.Now())
+		if !ok {
 			writeError(w, http.StatusNotFound, "not_found", "听众不存在。")
 			return
+		}
+		if hash, _, found := strings.Cut(key, ":"); found {
+			s.listeners.remove(hash)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return
@@ -297,6 +329,10 @@ func validTabID(value string) bool {
 func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		methodNotAllowed(w)
+		return
+	}
+	if !s.hasListenAccess(r) {
+		writeError(w, http.StatusUnauthorized, "listen_password", "请先输入收听密码。")
 		return
 	}
 	items, err := s.engine.History(r.Context())

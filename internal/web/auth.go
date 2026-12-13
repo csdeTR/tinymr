@@ -223,6 +223,16 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if len(req.Storages) > 0 {
 		cfg.Storages = req.Storages
 	}
+	for i := range cfg.Storages {
+		trimStorage(&cfg.Storages[i])
+		if cfg.Storages[i].ID == "local" && cfg.Storages[i].Type == "local" {
+			continue
+		}
+		if err := validateStorage(cfg.Storages[i]); err != nil {
+			writeErrorDetail(w, http.StatusBadRequest, "storage_config", "存储配置无效。", err.Error())
+			return
+		}
+	}
 	cfg.KeepOriginal = req.KeepOriginal
 	if req.KeepOriginalStorage != "" {
 		cfg.KeepOriginalStorage = req.KeepOriginalStorage
@@ -549,10 +559,10 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
 func clientIP(r *http.Request, trustProxy bool) string {
 	if trustProxy {
 		if forwarded := r.Header.Get("X-Forwarded-For"); forwarded != "" {
-			if first, _, ok := strings.Cut(forwarded, ","); ok {
-				return strings.TrimSpace(first)
+			parts := strings.Split(forwarded, ",")
+			if last := strings.TrimSpace(parts[len(parts)-1]); last != "" {
+				return last
 			}
-			return strings.TrimSpace(forwarded)
 		}
 		if real := strings.TrimSpace(r.Header.Get("X-Real-IP")); real != "" {
 			return real

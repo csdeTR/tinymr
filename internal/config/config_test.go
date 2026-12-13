@@ -38,6 +38,27 @@ func TestLoadEnvironmentOverride(t *testing.T) {
 	}
 }
 
+func TestEnsureDirsRestrictsPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are not enforced on windows")
+	}
+	root := filepath.Join(t.TempDir(), "data")
+	cfg := Default()
+	cfg.DataDir = root
+	if err := cfg.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{root, filepath.Join(root, "library"), filepath.Join(root, "tmp")} {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if info.Mode().Perm() != 0o700 {
+			t.Fatalf("%s mode = %o, want 700", path, info.Mode().Perm())
+		}
+	}
+}
+
 func TestValidateRejectsBadValues(t *testing.T) {
 	cfg := Default()
 	cfg.Listen = "bad"

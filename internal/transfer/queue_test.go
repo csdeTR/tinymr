@@ -109,6 +109,12 @@ func (f *fakeRemote) has(key string) bool {
 	return ok
 }
 
+func (f *fakeRemote) putCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.puts
+}
+
 type transferEnv struct {
 	q       *Queue
 	store   *store.Store
@@ -345,7 +351,7 @@ func TestUploadRetriesTransientFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool {
-		return fake.puts >= 1
+		return fake.putCount() >= 1
 	})
 	fake.mu.Lock()
 	fake.putErr = nil
@@ -365,9 +371,8 @@ func TestUploadPermanentFailureKeepsLocal(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool {
-		var state string
-		_ = env.store.DB.QueryRow(`SELECT state FROM original_transfers WHERE track_id = ?`, track.ID).Scan(&state)
-		return state == "failed"
+		loaded, err := env.catalog.Track(context.Background(), track.ID)
+		return err == nil && loaded.RemoteState == "failed" && !loaded.RemoteSynced
 	})
 	loaded, err := env.catalog.Track(context.Background(), track.ID)
 	if err != nil {
@@ -469,9 +474,8 @@ func TestSizeMismatchBecomesPermanentFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, 5*time.Second, func() bool {
-		var state string
-		_ = env.store.DB.QueryRow(`SELECT state FROM original_transfers WHERE track_id = ?`, track.ID).Scan(&state)
-		return state == "failed"
+		loaded, err := env.catalog.Track(context.Background(), track.ID)
+		return err == nil && loaded.RemoteState == "failed"
 	})
 	loaded, err := env.catalog.Track(context.Background(), track.ID)
 	if err != nil {

@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net"
@@ -189,7 +190,7 @@ func (s *Server) handleFontURL(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_url", "字体 URL 无效。")
 		return
 	}
-	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+	resp, err := publicFontClient().Do(req)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "font_fetch_failed", "下载字体失败。")
 		return
@@ -276,16 +277,74 @@ func publicHost(host string) bool {
 		return false
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified())
+		return publicAddr(ip)
 	}
 	addrs, err := net.LookupIP(host)
 	if err != nil || len(addrs) == 0 {
 		return false
 	}
 	for _, ip := range addrs {
-		if ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() {
+		if !publicAddr(ip) {
 			return false
 		}
 	}
 	return true
+}
+
+func publicAddr(ip net.IP) bool {
+	return !(ip.IsLoopback() || ip.IsPrivate() || ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast())
+}
+
+func publicFontClient() *http.Client {
+	dialer := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	transport := &http.Transport{
+		Proxy:                 nil,
+		DialContext:           publicDialContext(dialer),
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 15 * time.Second,
+	}
+	return &http.Client{
+		Transport: transport,
+		Timeout:   30 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 3 {
+				return fmt.Errorf("too many redirects")
+			}
+			if req.URL.Scheme != "http" && req.URL.Scheme != "https" {
+				return fmt.Errorf("redirect scheme is not allowed")
+			}
+			if !publicHost(req.URL.Hostname()) {
+				return fmt.Errorf("redirect target is not public")
+			}
+			return nil
+		},
+	}
+}
+
+func publicDialContext(dialer *net.Dialer) func(context.Context, string, string) (net.Conn, error) {
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			return nil, err
+		}
+		addresses, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+		if err != nil || len(addresses) == 0 {
+			return nil, fmt.Errorf("resolve %s failed", host)
+		}
+		var lastErr error
+		for _, address := range addresses {
+			if !publicAddr(address.IP) {
+				continue
+			}
+			conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(address.IP.String(), port))
+			if err == nil {
+				return conn, nil
+			}
+			lastErr = err
+		}
+		if lastErr == nil {
+			lastErr = fmt.Errorf("no public address for %s", host)
+		}
+		return nil, lastErr
+	}
 }

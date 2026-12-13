@@ -12,7 +12,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/timeline"
 )
 
-var segmentNamePattern = regexp.MustCompile(`^(init\.mp4|seg_[0-9]{5}\.m4s)$`)
+var segmentNamePattern = regexp.MustCompile(`^(init\.mp4|seg_[0-9]{5,7}\.m4s)$`)
 
 func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -74,6 +74,10 @@ func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if version := r.URL.Query().Get("v"); version != "" && version != strconv.FormatInt(track.AudioVersion, 10) {
+		http.NotFound(w, r)
+		return
+	}
 	libraryRoot := filepath.Join(s.cfg.DataDir, "library")
 	full := filepath.Join(libraryRoot, filepath.FromSlash(track.LibraryPath), parts[1])
 	cleanRoot := filepath.Clean(libraryRoot) + string(os.PathSeparator)
@@ -93,6 +97,6 @@ func (s *Server) handleSegment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "video/mp4")
-	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
 	http.ServeContent(w, r, parts[1], info.ModTime(), file)
 }

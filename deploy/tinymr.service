@@ -9,6 +9,8 @@ Type=simple
 User=tinymr
 Group=tinymr
 StateDirectory=tinymr
+StateDirectoryMode=0700
+UMask=0077
 Environment=TINYMR_CONFIG=/var/lib/tinymr/config.json
 Environment=TINYMR_DATA_DIR=/var/lib/tinymr/data
 Environment=TINYMR_FFMPEG=/usr/bin/ffmpeg

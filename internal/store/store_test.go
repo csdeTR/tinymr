@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/csdeTR/tinymr/migrations"
@@ -38,11 +40,12 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 14 {
-		t.Fatalf("applied migrations = %d, want 14", migrations)
+	if migrations != 15 {
+		t.Fatalf("applied migrations = %d, want 15", migrations)
 	}
 	for _, col := range []struct{ table, name string }{
 		{"tracks", "remote_state"},
+		{"tracks", "audio_version"},
 		{"playlists", "show_album"},
 		{"dirs", "system"},
 	} {
@@ -68,6 +71,25 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	if dirColumn != 1 {
 		t.Fatal("import_jobs.dir_id missing after migration")
+	}
+}
+
+func TestOpenRestrictsDatabasePermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are not enforced on windows")
+	}
+	path := filepath.Join(t.TempDir(), "tinymr.db")
+	st, err := Open(context.Background(), path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("database mode = %o, want 600", info.Mode().Perm())
 	}
 }
 
