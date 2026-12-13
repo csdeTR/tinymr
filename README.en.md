@@ -2,6 +2,8 @@
 
 # Tiny MusicRadio
 
+[简体中文](README.md) | **English**
+
 A self-hosted continuous music radio. The server maintains one global playback timeline, so listeners can hear the current content as soon as they open the page, without seeking or skipping. It runs as a single static binary, stores data in SQLite, and uses the system ffmpeg for transcoding.
 
 The core structure references [cheatsnake/airstation](https://github.com/cheatsnake/airstation) (MIT): upload then transcode, library, playlists, queue, and HLS streaming follow the same shape. The current feature set goes beyond that base; the projects share the core structure, not code.
@@ -68,7 +70,7 @@ The core structure references [cheatsnake/airstation](https://github.com/cheatsn
 
 The project code is licensed under MIT. See [LICENSE](LICENSE).
 
-The default background `web/assets/bg.webp` is not covered by MIT. Its copyright belongs to Nexon and Yostar, and it is included only as the default visual.
+`web/assets/bg.webp` is copyright © NEXON Games Co., Ltd. and Shanghai Yostar Co., Ltd. (上海悠星网络科技有限公司). All rights reserved. It is not covered by MIT and is included only as the default visual.
 
 This project does not include audio content. Users are solely responsible for any copyright issues arising from audio files they upload and distribute through this project.
 

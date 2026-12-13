@@ -1,10 +1,10 @@
 # Tiny MusicRadio
 
+**简体中文** | [English](README.en.md)
+
 自托管的持续音乐电台。服务端维护一条全局播放时间线，听众打开页面即可收听当前内容，不能拖动进度或切歌。单个静态二进制，数据通过 SQLite 存储，转码使用系统 ffmpeg。
 
 项目核心结构参考 [cheatsnake/airstation](https://github.com/cheatsnake/airstation)（MIT）：上传后转码、资料库、播放列表、队列与 HLS 推流沿用相同形态。当前功能范围已超出这一基础，两者共享核心结构，不共享代码。
-
-English: [README.en.md](README.en.md)。内容不一致时以本文件为准。
 
 ## 功能概览
 
@@ -68,7 +68,7 @@ docker compose up -d
 
 项目代码采用 MIT 许可，见 [LICENSE](LICENSE)。
 
-默认背景图 `web/assets/bg.webp` 不适用 MIT 许可，版权归 Nexon 与 Yostar（悠星）所有，仅作默认展示用途。
+默认背景图 `web/assets/bg.webp` 不适用 MIT 许可，版权归 NEXON Games Co., Ltd. 与 Shanghai Yostar Co., Ltd.（上海悠星网络科技有限公司）所有，保留所有权利，仅作默认展示用途。
 
 本项目不附带音频内容。用户自行上传的音频文件，以及通过本项目进行的分发，相关版权责任由用户自行承担。
 
