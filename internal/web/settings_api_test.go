@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/settings"
 )
 
@@ -56,6 +57,30 @@ func TestSettingsAcceptsLegacyLibraryDisplay(t *testing.T) {
 	}
 	if _, ok := payload.Settings["libraryDisplay"]; ok {
 		t.Fatalf("legacy libraryDisplay should be dropped: %v", payload.Settings["libraryDisplay"])
+	}
+}
+
+func TestSettingsTimezone(t *testing.T) {
+	t.Cleanup(func() { _ = apptime.Set("UTC") })
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, jsonRequest(http.MethodPatch, "/api/admin/settings", []byte(`{"timezone":"Asia/Shanghai"}`), admin))
+	if res.Code != http.StatusOK {
+		t.Fatalf("timezone PATCH status = %d body=%s", res.Code, res.Body.String())
+	}
+	if got := apptime.Location().String(); got != "Asia/Shanghai" {
+		t.Fatalf("location = %q", got)
+	}
+
+	res = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, jsonRequest(http.MethodPatch, "/api/admin/settings", []byte(`{"timezone":"Mars/Olympus"}`), admin))
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("invalid timezone status = %d body=%s", res.Code, res.Body.String())
+	}
+	if got := apptime.Location().String(); got != "Asia/Shanghai" {
+		t.Fatalf("invalid timezone changed location to %q", got)
 	}
 }
 

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net/url"
 	"strings"
+
+	"github.com/csdeTR/tinymr/internal/apptime"
 )
 
 const Key = "settings"
@@ -49,6 +51,7 @@ type Appearance struct {
 	Mode    string  `json:"mode"`
 	Font    Font    `json:"font"`
 	Favicon Favicon `json:"favicon"`
+	Artwork string  `json:"artwork,omitempty"`
 	Dark    Theme   `json:"dark"`
 	Light   Theme   `json:"light"`
 }
@@ -93,6 +96,7 @@ type Settings struct {
 	Brand               string           `json:"brand"`
 	PageInfo            string           `json:"pageInfo"`
 	Language            string           `json:"language"`
+	Timezone            string           `json:"timezone"`
 	Bitrate             int              `json:"bitrate"`
 	CacheSeconds        int              `json:"cacheSeconds"`
 	CacheExtended       bool             `json:"cacheExtended"`
@@ -121,6 +125,7 @@ func Default() Settings {
 		Brand:               "Tiny MusicRadio",
 		PageInfo:            defaultPageInfo,
 		Language:            "zh-CN",
+		Timezone:            "UTC",
 		Bitrate:             128,
 		CacheSeconds:        180,
 		CacheMode:           "deferred",
@@ -267,6 +272,9 @@ func (s *Settings) normalize() {
 	if !supportedLanguage(s.Language) {
 		s.Language = "zh-CN"
 	}
+	if s.Timezone == "" {
+		s.Timezone = "UTC"
+	}
 	if s.Bitrate == 0 {
 		s.Bitrate = 128
 	}
@@ -342,6 +350,9 @@ func (s Settings) Validate() error {
 	if !supportedLanguage(s.Language) {
 		return errors.New("unsupported language")
 	}
+	if !apptime.Valid(s.Timezone) {
+		return errors.New("unsupported timezone")
+	}
 	if s.Bitrate < 64 || s.Bitrate > 320 {
 		return errors.New("bitrate must be between 64 and 320")
 	}
@@ -376,6 +387,9 @@ func (s Settings) Validate() error {
 		if icon != "" && !strings.HasPrefix(icon, "/media/icon/") {
 			return errors.New("invalid favicon url")
 		}
+	}
+	if art := s.Appearance.Artwork; art != "" && !strings.HasPrefix(art, "/media/artwork/") {
+		return errors.New("invalid artwork url")
 	}
 	for name, st := range map[string]DockState{"active": s.Dock.Active, "hidden": s.Dock.Hidden} {
 		if st.BgAlpha < 0.1 || st.BgAlpha > 0.95 || st.Alpha < 0.1 || st.Alpha > 1 {

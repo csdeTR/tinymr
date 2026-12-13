@@ -427,6 +427,8 @@ func contentTypeFor(name string) string {
 		return "image/svg+xml"
 	case ".png":
 		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
 	case ".ico":
 		return "image/x-icon"
 	case ".ttf":

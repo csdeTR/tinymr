@@ -15,7 +15,6 @@ services:
     ports:
       - "${TINYMR_PORT:-6044}:6044"
     environment:
-      TZ: ${TZ:-UTC}
       TINYMR_LISTEN: 0.0.0.0:6044
       TINYMR_DATA_DIR: /data
       TINYMR_CONFIG: /data/config.json

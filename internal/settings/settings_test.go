@@ -29,6 +29,35 @@ func TestDefaultsValidate(t *testing.T) {
 	if s.Appearance.Favicon.Icon64 != "" || s.Appearance.Favicon.Icon128 != "" || s.Appearance.Favicon.Icon300 != "" {
 		t.Fatalf("favicon should default empty: %+v", s.Appearance.Favicon)
 	}
+	if s.Timezone != "UTC" || s.Appearance.Artwork != "" {
+		t.Fatalf("unexpected timezone or artwork defaults: %+v", s)
+	}
+}
+
+func TestTimezoneValidation(t *testing.T) {
+	s := settings.Default()
+	for _, tz := range []string{"UTC", "Asia/Shanghai", "America/New_York"} {
+		s.Timezone = tz
+		if err := s.Validate(); err != nil {
+			t.Fatalf("%s rejected: %v", tz, err)
+		}
+	}
+	s.Timezone = "Mars/Olympus"
+	if err := s.Validate(); err == nil {
+		t.Fatal("unsupported timezone accepted")
+	}
+}
+
+func TestArtworkValidation(t *testing.T) {
+	s := settings.Default()
+	s.Appearance.Artwork = "/media/artwork/test.png"
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	s.Appearance.Artwork = "https://example.com/art.png"
+	if err := s.Validate(); err == nil {
+		t.Fatal("external artwork url accepted")
+	}
 }
 
 func TestLanguageValidation(t *testing.T) {
@@ -71,6 +100,9 @@ func TestLoadMigratesLibraryColumns(t *testing.T) {
 	}
 	if loaded.OriginalsColumns.Version != 1 || loaded.OriginalsColumns.Directory {
 		t.Fatalf("originals columns not normalized: %+v", loaded.OriginalsColumns)
+	}
+	if loaded.Timezone != "UTC" {
+		t.Fatalf("legacy timezone = %q", loaded.Timezone)
 	}
 }
 

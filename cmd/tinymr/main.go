@@ -15,8 +15,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/config"
 	"github.com/csdeTR/tinymr/internal/maintenance"
+	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/web"
 )
@@ -45,7 +47,7 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: parseLevel(cfg.LogLevel)})))
+	slog.SetDefault(slog.New(newLogHandler(parseLevel(cfg.LogLevel))))
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -77,6 +79,15 @@ func run() error {
 		return err
 	}
 	defer st.Close()
+
+	stored, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		return fmt.Errorf("load settings: %w", err)
+	}
+	if err := apptime.Set(stored.Timezone); err != nil {
+		slog.Warn("invalid stored timezone", "timezone", stored.Timezone, "error", err)
+		_ = apptime.Set("UTC")
+	}
 
 	srv := web.New(cfg, st)
 	if err := srv.Start(ctx); err != nil {
@@ -193,4 +204,16 @@ func parseLevel(value string) slog.Level {
 	default:
 		return slog.LevelInfo
 	}
+}
+
+func newLogHandler(level slog.Level) slog.Handler {
+	return slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
+		Level: level,
+		ReplaceAttr: func(_ []string, a slog.Attr) slog.Attr {
+			if a.Key == slog.TimeKey && a.Value.Kind() == slog.KindTime {
+				a.Value = slog.TimeValue(a.Value.Time().In(apptime.Location()))
+			}
+			return a
+		},
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
@@ -35,6 +37,7 @@ type setupRequest struct {
 	Password            string             `json:"password"`
 	Brand               string             `json:"brand"`
 	Language            string             `json:"language"`
+	Timezone            string             `json:"timezone"`
 	PageInfo            string             `json:"pageInfo"`
 	Storages            []settings.Storage `json:"storages"`
 	KeepOriginal        bool               `json:"keepOriginal"`
@@ -217,6 +220,9 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 	if req.Language != "" {
 		cfg.Language = req.Language
 	}
+	if req.Timezone != "" {
+		cfg.Timezone = req.Timezone
+	}
 	if req.PageInfo != "" {
 		cfg.PageInfo = req.PageInfo
 	}
@@ -254,6 +260,9 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		}
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "初始化失败。", err.Error())
 		return
+	}
+	if err := apptime.Set(cfg.Timezone); err != nil {
+		slog.Warn("apply setup timezone", "timezone", cfg.Timezone, "error", err)
 	}
 	token, err := auth.NewToken()
 	if err != nil {

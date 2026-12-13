@@ -6,6 +6,9 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"mime/multipart"
 	"net"
@@ -25,6 +28,7 @@ var assetKinds = map[string][]string{
 	"bg-play":  {".webp", ".png", ".jpg", ".jpeg"},
 	"bg-admin": {".webp", ".png", ".jpg", ".jpeg"},
 	"icon":     {".png", ".ico"},
+	"artwork":  {".png", ".jpg", ".jpeg"},
 }
 
 func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
@@ -43,9 +47,12 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	maxBytes := int64(64 << 20)
+	if kind == "artwork" {
+		maxBytes = 8 << 20
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "素材超过 64 MB 限制。")
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", fmt.Sprintf("素材超过 %d MB 限制。", maxBytes>>20))
 		return
 	}
 	header, file, err := firstUploadedFile(r)
@@ -96,6 +103,24 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 	if err := os.Chmod(tmpName, 0o644); err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
 		return
+	}
+	if kind == "artwork" {
+		img, err := os.Open(tmpName)
+		if err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
+			return
+		}
+		cfg, format, decodeErr := image.DecodeConfig(img)
+		img.Close()
+		extOK := (ext == ".png" && format == "png") || ((ext == ".jpg" || ext == ".jpeg") && format == "jpeg")
+		if decodeErr != nil || !extOK {
+			writeError(w, http.StatusBadRequest, "invalid_image", "图片文件无效。")
+			return
+		}
+		if cfg.Width > 1000 || cfg.Height > 1000 {
+			writeError(w, http.StatusBadRequest, "artwork_too_large", "专辑图片不能超过 1000x1000。")
+			return
+		}
 	}
 	if err := os.Rename(tmpName, target); err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())

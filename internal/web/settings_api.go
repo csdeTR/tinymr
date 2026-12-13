@@ -2,8 +2,10 @@ package web
 
 import (
 	"encoding/json"
+	"log/slog"
 	"net/http"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
@@ -76,6 +78,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if disabledPassword {
 			s.listeners.clear()
 			s.presence.Clear()
+		}
+		if err := apptime.Set(next.Timezone); err != nil {
+			slog.Warn("apply settings timezone", "timezone", next.Timezone, "error", err)
 		}
 		s.writeSettings(w, r)
 	default:

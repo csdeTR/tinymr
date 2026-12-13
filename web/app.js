@@ -143,8 +143,10 @@
       s.storages = [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '', secretSet: false }];
     }
     if (!s.dock) s.dock = { alwaysActive: false, active: { bgAlpha: 0.72, alpha: 1, scale: 1 }, hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 } };
-    if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
+    if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, artwork: '', dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
+    if (!s.appearance.artwork) s.appearance.artwork = '';
     if (!s.appearance.favicon) s.appearance.favicon = { icon64: '', icon128: '', icon300: '' };
+    if (!s.timezone) s.timezone = 'UTC';
     state.settings = s;
   }
 
@@ -1420,8 +1422,28 @@
     return Math.floor(h / 24) + ' ' + tr('tools.m004');
   }
   function fmtClock(ms) {
-    var d = new Date(ms);
-    return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    var tz = state.settings && state.settings.timezone ? state.settings.timezone : 'UTC';
+    try {
+      return new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit', hourCycle: 'h23', timeZone: tz }).format(new Date(ms));
+    } catch (e) {
+      var d = new Date(ms);
+      return ('0' + d.getHours()).slice(-2) + ':' + ('0' + d.getMinutes()).slice(-2);
+    }
+  }
+  var FALLBACK_TIMEZONES = ['UTC', 'Asia/Shanghai', 'Asia/Tokyo', 'Asia/Singapore', 'Asia/Kolkata', 'Europe/London', 'Europe/Berlin', 'Europe/Paris', 'America/New_York', 'America/Chicago', 'America/Denver', 'America/Los_Angeles', 'Australia/Sydney', 'Pacific/Auckland'];
+  function browserTimeZone() {
+    try { return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC'; } catch (e) { return 'UTC'; }
+  }
+  function timeZoneOptions(selected) {
+    var list = [];
+    try { if (Intl.supportedValuesOf) list = Intl.supportedValuesOf('timeZone').slice(); } catch (e) { /* 旧浏览器回退 */ }
+    if (!list.length) list = FALLBACK_TIMEZONES.slice();
+    [browserTimeZone(), selected, 'UTC'].forEach(function (tz) {
+      if (tz && list.indexOf(tz) < 0) list.push(tz);
+    });
+    return list.map(function (tz) {
+      return '<option value="' + esc(tz) + '"' + (tz === selected ? ' selected' : '') + '>' + esc(tz) + '</option>';
+    }).join('');
   }
   function uid() {
     return ('xxxxxx').replace(/x/g, function () { return Math.floor(Math.random() * 16).toString(16); });
@@ -1520,6 +1542,7 @@
         displayOrder: 'stacked',
         libraryColumns: { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false },
         language: DEFAULT_LANG,
+        timezone: 'UTC',
         motion: true,
         showAdmin: true,
         idleWakePx: 500,
@@ -1536,6 +1559,7 @@
         appearance: {
           mode: 'dark',
           font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' },
+          artwork: '',
           dark: { accent: '#ffb46b', playBg: '', adminBg: '' },
           light: { accent: '#b25a1f', playBg: '', adminBg: '' }
         }
@@ -1756,6 +1780,7 @@
         displayOrder: 'stacked',
         libraryColumns: { version: 3, artist: true, album: true, bitrate: true, duration: true, addedAt: false, storage: false },
         language: DEFAULT_LANG,
+        timezone: 'UTC',
         motion: true,
         showAdmin: true,
         idleWakePx: 500,
@@ -1770,6 +1795,7 @@
         appearance: {
           mode: 'dark',
           font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY, dataUrl: '', fileName: '' },
+          artwork: '',
           dark: { accent: '#ffb46b', playBg: '', adminBg: '' },
           light: { accent: '#b25a1f', playBg: '', adminBg: '' }
         }
@@ -1892,10 +1918,16 @@
       return;
     }
     if (window.MediaMetadata) {
+      var artwork = [];
+      var art = state.settings && state.settings.appearance && state.settings.appearance.artwork;
+      if (art) {
+        try { artwork.push({ src: new URL(art, location.href).href }); } catch (e) { /* 忽略无效地址 */ }
+      }
       navigator.mediaSession.metadata = new MediaMetadata({
         title: meta.title,
         artist: meta.artist || '',
-        album: meta.album || ''
+        album: meta.album || '',
+        artwork: artwork
       });
     }
     navigator.mediaSession.playbackState = player.playing ? 'playing' : 'paused';
@@ -1914,6 +1946,7 @@
     search: '',
     metaMode: '',
     setupLang: '',
+    artworkFile: null,
     playlistId: state.playlists[0] ? state.playlists[0].id : null,
     plSelected: {},
     plBatchMove: false,
@@ -3335,7 +3368,7 @@
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
         '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     } else if (step === 2) {
-      var acc = ui.setupAccount || { brand: state.brand, username: 'admin', password: '', password2: '', pageInfo: state.settings.aboutMarkdown };
+      var acc = ui.setupAccount || { brand: state.brand, username: 'admin', password: '', password2: '', pageInfo: state.settings.aboutMarkdown, timezone: browserTimeZone() };
       sub = tr('auth.m025') + ' 3 ' + tr('auth.m026') + ' 5 ' + tr('auth.m027');
       body =
         setupSteps(step) +
@@ -3343,6 +3376,7 @@
         '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="' + esc(acc.username) + '"></div>' +
         '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" value="' + esc(acc.password) + '" placeholder="' + tr('auth.m031') + ' 8 ' + tr('auth.m032') + '"></div>' +
         '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password" value="' + esc(acc.password2) + '"></div>' +
+        '<div class="field"><label for="stz">' + tr('settings.m264') + '</label><select class="select" id="stz" style="max-width:300px">' + timeZoneOptions(acc.timezone || browserTimeZone()) + '</select><span class="hint">' + tr('settings.m265') + '</span></div>' +
         '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(acc.pageInfo) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
         '<p class="hint" id="se" style="color:var(--danger);min-height:16px"></p>';
       foot =
@@ -3389,11 +3423,12 @@
     var p = ($('#sp') || {}).value || '';
     var p2 = ($('#sp2') || {}).value || '';
     var about = (($('#sabout') || {}).value || '').trim();
+    var timezone = (($('#stz') || {}).value || '').trim() || browserTimeZone();
     var err = $('#se');
     if (!u) { err.textContent = tr('auth.m042'); return; }
     if (p.length < 8) { err.textContent = tr('auth.m043') + ' 8 ' + tr('auth.m044'); return; }
     if (p !== p2) { err.textContent = tr('auth.m045'); return; }
-    ui.setupAccount = { brand: brand, username: u, password: p, password2: p2, pageInfo: about || state.settings.aboutMarkdown };
+    ui.setupAccount = { brand: brand, username: u, password: p, password2: p2, pageInfo: about || state.settings.aboutMarkdown, timezone: timezone };
     state.brand = brand;
     if (about) state.settings.aboutMarkdown = about;
     state.onboarding.step = 3;
@@ -3421,6 +3456,7 @@
         body: {
           username: acc.username, password: acc.password, brand: acc.brand,
           language: ui.setupLang || state.settings.language || DEFAULT_LANG,
+          timezone: acc.timezone || browserTimeZone(),
           pageInfo: acc.pageInfo || state.settings.aboutMarkdown,
           storages: storages,
           keepOriginal: keepOriginal,
@@ -4799,6 +4835,21 @@
     return lang === 'en' ? label : label + ' / ' + en;
   }
 
+  function artworkBlock() {
+    var value = state.settings.appearance.artwork || '';
+    return '<div class="set-block"><h3>' + icon('image') + tr('settings.m255') + '</h3>' +
+      '<p class="desc">' + tr('settings.m256') + '</p>' +
+      '<div class="favicon-slot">' +
+      '<div class="favicon-preview artwork-preview' + (value ? '' : ' favicon-empty') + '" id="artwork-preview">' + (value ? '<img src="' + esc(value) + '" alt="">' : icon('image')) + '</div>' +
+      '<div class="field grow"><label for="artwork-file">' + tr('settings.m257') + '</label>' +
+      '<input class="input" id="artwork-file" type="file" accept=".png,.jpg,.jpeg,image/png,image/jpeg">' +
+      '<span class="hint">' + tr('settings.m258') + '</span></div>' +
+      '<button class="btn btn-sm" data-action="artwork-clear"' + (value ? '' : ' disabled') + '>' + tr('settings.m240') + '</button>' +
+      '</div>' +
+      '<div class="set-actions"><button class="btn btn-sm btn-primary" data-action="artwork-save">' + tr('settings.m259') + '</button></div>' +
+      '</div>';
+  }
+
   function faviconSlotHTML(size, key, label) {
     var f = state.settings.appearance.favicon || {};
     var value = f[key] || '';
@@ -4872,6 +4923,7 @@
       '</div>' +
       '<div class="set-block"><h3>' + icon('image') + tr('settings.m046') + '</h3>' + schemePanel('dark', tr('settings.m047')) + '</div>' +
       '<div class="set-block"><h3>' + icon('image') + tr('settings.m048') + '</h3>' + schemePanel('light', tr('settings.m049')) + '</div>' +
+      artworkBlock() +
       faviconBlock() +
       '<div class="set-block"><h3>' + icon('type') + tr('settings.m050') + '</h3>' +
       '<div class="seg">' +
@@ -5756,6 +5808,12 @@
           toast(tr('events.m017'));
         });
         break;
+      case 'artwork-save':
+        saveArtworkSettings();
+        break;
+      case 'artwork-clear':
+        clearArtwork();
+        break;
       case 'favicon-save':
         saveFaviconSettings();
         break;
@@ -6053,6 +6111,18 @@
       if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB' + commaSep() + tr('events.m027')); return; }
       ui.fontFile = ff;
       ui.fontDraft = ff.name;
+      return;
+    }
+    if (t.id === 'artwork-file' && t.files && t.files[0]) {
+      var artFile = t.files[0];
+      if (artFile.size > 8 * 1048576) { toast(tr('settings.m258')); return; }
+      ui.artworkFile = artFile;
+      var artPreview = $('#artwork-preview');
+      if (artPreview) {
+        artPreview.classList.remove('favicon-empty');
+        artPreview.innerHTML = '<img alt="">';
+        artPreview.querySelector('img').src = URL.createObjectURL(artFile);
+      }
       return;
     }
     if (t.id.indexOf('favicon-') === 0 && t.files && t.files[0]) {
@@ -6545,7 +6615,7 @@
     return {
       brand: state.brand || s.brand || DEFAULT_BRAND,
       pageInfo: s.aboutMarkdown || '',
-      language: s.language, bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheExtended: !!s.cacheExtended, cacheMode: s.cacheMode,
+      language: s.language, timezone: s.timezone || 'UTC', bitrate: s.bitrate, cacheSeconds: s.cacheSeconds, cacheExtended: !!s.cacheExtended, cacheMode: s.cacheMode,
       playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
       displayOrder: s.displayOrder, libraryColumns: s.libraryColumns, originalsColumns: s.originalsColumns,
@@ -6559,6 +6629,7 @@
           family: s.appearance.font.family || DEFAULT_FONT_FAMILY,
           fileName: s.appearance.font.fileName || ''
         },
+        artwork: s.appearance.artwork || '',
         favicon: {
           icon64: (s.appearance.favicon || {}).icon64 || '',
           icon128: (s.appearance.favicon || {}).icon128 || '',
@@ -7804,6 +7875,9 @@
       '<div class="set-actions"><button class="btn btn-sm" data-action="admin-save">' + tr('settings.m140') + '</button><button class="btn btn-sm btn-danger" data-action="logout">' + tr('settings.m141') + '</button></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m177') + '</b><span>' + tr('settings.m179') + '</span></div><label class="switch"><input type="checkbox" data-setting="showAdmin"' + (state.settings.showAdmin ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '</div>' +
+      '<div class="set-block"><h3>' + icon('globe') + tr('settings.m263') + '</h3>' +
+      '<div class="field"><label for="s-timezone">' + tr('settings.m264') + '</label><select class="select" id="s-timezone" style="max-width:300px" data-setting="timezone">' + timeZoneOptions(state.settings.timezone || 'UTC') + '</select><span class="hint">' + tr('settings.m265') + '</span></div>' +
+      '</div>' +
       '<div class="set-block"><h3>' + icon('user') + tr('settings.m142') + ' <span class="badge badge-ok">' + state.listenersCount + '</span></h3>' +
       visible.map(listenerRow).join('') +
       (state.listenersCount > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
@@ -8392,6 +8466,28 @@
     if (!saved) return;
     render();
     toast(tr('fontbg.m005'));
+  }
+
+  async function saveArtworkSettings() {
+    if (!ui.artworkFile) { toast(tr('settings.m261')); return; }
+    try {
+      var uploaded = await uploadAsset('artwork', ui.artworkFile);
+      state.settings.appearance.artwork = uploaded.url;
+      ui.artworkFile = null;
+      if (!(await persistSettingsNow())) return;
+      updateMediaSession();
+      render();
+      toast(tr('settings.m260'));
+    } catch (e) { notifyError(e); }
+  }
+
+  async function clearArtwork() {
+    if (!state.settings.appearance.artwork) return;
+    state.settings.appearance.artwork = '';
+    if (!(await persistSettingsNow())) return;
+    updateMediaSession();
+    render();
+    toast(tr('settings.m262'));
   }
 
   async function saveFaviconSettings() {

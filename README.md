@@ -8,12 +8,12 @@
 
 ## 功能概览
 
-- 首次访问进入初始化：语言、ffmpeg 与 ffprobe 检测、品牌与管理员账号、远端存储、原始文件保存方式。界面支持简体中文与 English，默认简体中文，可在初始化或外观设置中切换。
+- 首次访问进入初始化：语言、ffmpeg 与 ffprobe 检测、品牌与管理员账号（含服务端时区）、远端存储、原始文件保存方式。界面支持简体中文与 English，默认简体中文，可在初始化或外观设置中切换。
 - 收听页使用 hls.js 播放 HLS fMP4 流，支持实时流与缓存流、本地缓存、断网续播与 Media Session。
 - 管理页提供队列、播放列表、多层资料库、导入与转码、原始文件管理、设置、账号与在线听众。
 - 原始文件可存本机或远端（S3 兼容含 Cloudflare R2、WebDAV），支持迁移、传输队列与失败清理。
 - 可选收听密码，管理会话存 SQLite，在线听众按播放标签页计数。
-- 外观支持深浅主题、主题色、页面背景、字体与站点图标，窄屏自动切换布局。
+- 外观支持深浅主题、主题色、页面背景、字体、站点图标与全局专辑图片，窄屏自动切换布局。专辑图片会显示在锁屏、通知栏与系统媒体控制中。
 
 功能细节与接口见 [docs/design.md](docs/design.md)。
 
@@ -52,7 +52,7 @@ docker compose up -d
 
 地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。
 
-上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`。宿主 UID 不同、端口冲突或需要其他时区时，可编辑下载后的文件，也可以把 `TZ`、`TINYMR_UID` 与 `TINYMR_GID` 写进同目录 `.env`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
+上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。服务端时区在初始化或管理页设置，不通过容器环境变量配置。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口与目录权限见部署文档。
 
 ## 文档
 

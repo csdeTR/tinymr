@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/settings"
 )
 
@@ -40,7 +41,18 @@ func getJSON(t *testing.T, srv *Server, path string, cookie *http.Cookie) *httpt
 	return rec
 }
 
+func TestSetupRejectsInvalidTimezone(t *testing.T) {
+	srv := newTestServer(t)
+	rec := postJSON(t, srv, "/api/admin/setup", setupRequest{
+		Username: "admin", Password: "tinyradio", Timezone: "Mars/Olympus",
+	}, nil)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("setup status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestSetupLoginAccountFlow(t *testing.T) {
+	t.Cleanup(func() { _ = apptime.Set("UTC") })
 	srv := newTestServer(t)
 
 	noCSRF := httptest.NewRequest(http.MethodPost, "/api/admin/setup", bytes.NewReader([]byte(`{}`)))
@@ -55,6 +67,7 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 		Password: "tinyradio",
 		Brand:    "Test Radio",
 		Language: "zh-CN",
+		Timezone: "Asia/Shanghai",
 		Storages: []settings.Storage{
 			{ID: "local", Type: "local", Builtin: true},
 			{ID: "dav", Name: "DAV", Type: "webdav", URL: "https://example.com/dav/"},
@@ -98,6 +111,9 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 	}
 	if !cfg.KeepOriginal || cfg.KeepOriginalStorage != "dav" || len(cfg.Storages) != 2 {
 		t.Fatalf("setup settings = %+v", cfg)
+	}
+	if cfg.Timezone != "Asia/Shanghai" || apptime.Location().String() != "Asia/Shanghai" {
+		t.Fatalf("setup timezone = %q location = %q", cfg.Timezone, apptime.Location())
 	}
 
 	rec = postJSON(t, srv, "/api/admin/login", loginRequest{Username: "admin", Password: "wrongpass"}, nil)

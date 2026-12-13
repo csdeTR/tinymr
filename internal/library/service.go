@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
@@ -110,7 +111,7 @@ func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirI
 		tracks = reloaded
 	}
 	pending := m.collectRemoteDeletes(ctx, tracks)
-	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", time.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
+	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", apptime.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
 	staged, err := m.stageTrackFiles(tracks, trashRoot)
 	if err != nil {
 		if m.transfers != nil {
