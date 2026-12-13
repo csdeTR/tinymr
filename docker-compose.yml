@@ -3,7 +3,9 @@ services:
     build:
       context: .
       args:
+        # 默认使用可达代理，官方源为 https://proxy.golang.org,direct
         GOPROXY: ${GOPROXY:-https://goproxy.cn,direct}
+        # 官方基础镜像，可通过环境变量替换为镜像加速地址
         GOLANG_IMAGE: ${GOLANG_IMAGE:-golang:1.27.4-alpine}
         ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.23}
     image: tinymr:local

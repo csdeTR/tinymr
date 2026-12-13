@@ -124,6 +124,22 @@ docker build -t tinymr .
 docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
 ```
 
+已有构建好的镜像时，可以用精简 compose 直接启动，不需要构建参数：
+
+```bash
+docker compose -f docker-compose.image.yml up -d
+```
+
+默认使用本地 `tinymr:local`。使用 GHCR 镜像时，先登录并指定镜像名：
+
+```bash
+docker login ghcr.io
+TINYMR_IMAGE=ghcr.io/<owner>/tinymr:latest \
+docker compose -f docker-compose.image.yml up -d
+```
+
+精简 compose 依赖镜像内已有的监听地址、数据目录、配置路径与健康检查，只覆盖端口、时区、日志级别、代理信任与上传上限。它与构建版使用相同的命名卷，切换前先停止原容器。
+
 构建阶段与运行阶段的默认镜像与 compose 相同。升级时执行 `docker compose up -d --build`；进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
 仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`，手动触发也更新 `latest`；镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
