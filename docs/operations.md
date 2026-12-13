@@ -151,7 +151,7 @@ docker compose -f docker-compose-runner.yml pull
 docker compose -f docker-compose-runner.yml up -d
 ```
 
-GitHub Release 的运行时 zip 为 `tinymr-<tag>.zip`，根目录同名，包含运行用 compose、中英文 README、LICENSE 与本文档，不含源码、测试、迁移、原型与 CI 配置。解压后执行：
+GitHub Release 的 zip 为 `tinymr-<tag>.zip`，根目录同名，包含 `start.sh`、`config.conf.example`、源码、迁移、Docker 构建文件、运行用 compose、中英文 README、LICENSE 与本文档，排除测试、原型与 CI 配置。解压后执行：
 
 ```bash
 cd tinymr-<tag>

@@ -69,10 +69,15 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          archive="tinymr-${tag}.zip"
-          git archive --format=zip --prefix="tinymr-${tag}/" -o "$archive" HEAD \
-            README.md README.en.md LICENSE docker-compose-runner.yml docs/operations.md
-          unzip -l "$archive"
+          stage="tinymr-${tag}"
+          archive="${stage}.zip"
+          rm -rf "$stage" "$archive"
+          mkdir -p "$stage"
+          git archive HEAD | tar -x -C "$stage"
+          rm -rf "$stage/.github" "$stage/prototype" "$stage/AGENTS.md" "$stage/.gitignore"
+          find "$stage" -name '*_test.go' -delete
+          zip -qr "$archive" "$stage"
+          unzip -l "$archive" | tail -n 5
 
       - name: Publish release
         env:

@@ -54,7 +54,7 @@ docker compose up -d
 
 The address follows the latest pushed commit on `main`; local commits do not appear.
 
-You can also download `tinymr-<version>.zip` from [Releases](https://github.com/csdeTR/tinymr/releases). The runtime package contains only the compose file, READMEs, LICENSE, and deployment notes, without source, tests, or prototype files. Extract it and run:
+You can also download `tinymr-<version>.zip` from [Releases](https://github.com/csdeTR/tinymr/releases). The package contains the start script, config template, source, Docker build files, and documentation, without tests, prototype files, or CI configuration. Extract it and run:
 
 ```bash
 cd tinymr-<version>
