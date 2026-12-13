@@ -3351,8 +3351,18 @@
       var startX = e.clientX;
       var startW = state.settings.sidebarWidth || 224;
       var admin = $('.admin');
-      document.addEventListener('mousemove', move);
-      document.addEventListener('mouseup', up);
+      function onSidebarMove(ev) {
+        var w = Math.max(180, Math.min(320, startW + ev.clientX - startX));
+        state.settings.sidebarWidth = w;
+        admin.style.setProperty('--sidebar-w', w + 'px');
+      }
+      function onSidebarUp() {
+        document.removeEventListener('mousemove', onSidebarMove);
+        document.removeEventListener('mouseup', onSidebarUp);
+        persistSettingsNow();
+      }
+      document.addEventListener('mousemove', onSidebarMove);
+      document.addEventListener('mouseup', onSidebarUp);
     });
   }
 
@@ -3774,13 +3784,18 @@
   }
 
   function libraryTableHeadHTML(cols) {
+    function libHead(key, label, resizable) {
+      var st = librarySortState(key);
+      var grip = resizable ? '<span class="col-grip" data-action="lib-col-grip" data-col="' + key + '" aria-hidden="true"></span>' : '';
+      return '<button type="button" class="lib-col lib-sort' + (st.active ? ' sorted' : '') + '" data-action="lib-sort-col" data-key="' + key + '">' + label + librarySortLabel(key) + grip + '</button>';
+    }
     return '<div class="tbl-head lib-thead">' +
       '<span class="sel-head"></span><span class="lib-head-icon"></span>' +
-      head('title', tr('library.m016'), false) +
-      (cols.bitrate ? head('bitrate', tr('library.m017'), true) : '') +
-      (cols.duration ? head('duration', tr('library.m018'), true) : '') +
-      (cols.storage ? head('storage', tr('library.m209'), true) : '') +
-      (cols.addedAt ? head('addedAt', tr('library.m019'), true) : '') +
+      libHead('title', tr('library.m016'), false) +
+      (cols.bitrate ? libHead('bitrate', tr('library.m017'), true) : '') +
+      (cols.duration ? libHead('duration', tr('library.m018'), true) : '') +
+      (cols.storage ? libHead('storage', tr('library.m209'), true) : '') +
+      (cols.addedAt ? libHead('addedAt', tr('library.m019'), true) : '') +
       '<span class="ops-head">' + tr('library.m020') + '</span></div>';
   }
 
@@ -4938,17 +4953,17 @@
   }
 
   function origHeadHTML(cols) {
-    function head(key, label) {
+    function origHead(key, label) {
       var st = origSortState(key);
       return '<button type="button" class="lib-col lib-sort' + (st.active ? ' sorted' : '') + '" data-action="orig-sort-col" data-key="' + key + '">' + label +
         '<span class="lib-sort-mark">' + (st.active ? (st.desc ? '↓' : '↑') : '') + '</span></button>';
     }
     return '<div class="tbl-head lib-thead">' +
       '<span class="sel-head"></span><span class="lib-head-icon"></span>' +
-      head('title', tr('library.m016')) +
-      (cols.size ? head('size', tr('storage.m072')) : '') +
-      (cols.directory ? head('directory', tr('storage.m105')) : '') +
-      (cols.addedAt ? head('addedAt', tr('storage.m074')) : '') +
+      origHead('title', tr('library.m016')) +
+      (cols.size ? origHead('size', tr('storage.m072')) : '') +
+      (cols.directory ? origHead('directory', tr('storage.m105')) : '') +
+      (cols.addedAt ? origHead('addedAt', tr('storage.m074')) : '') +
       '<span class="ops-head">' + tr('library.m020') + '</span></div>';
   }
 
@@ -5746,18 +5761,18 @@
     var startX = e.clientX;
     var startWidth = libColWidths[col] || 96;
     document.body.classList.add('col-resizing');
-    function move(ev) {
+    function onColumnMove(ev) {
       var width = Math.max(60, Math.min(320, startWidth + ev.clientX - startX));
       libColWidths[col] = width;
       table.style.setProperty(varName, width + 'px');
     }
-    function up() {
-      document.removeEventListener('pointermove', move);
+    function onColumnUp() {
+      document.removeEventListener('pointermove', onColumnMove);
       document.body.classList.remove('col-resizing');
       try { localStorage.setItem(LIB_WIDTH_KEY, JSON.stringify(libColWidths)); } catch (err) { /* 忽略 */ }
     }
-    document.addEventListener('pointermove', move);
-    document.addEventListener('pointerup', up, { once: true });
+    document.addEventListener('pointermove', onColumnMove);
+    document.addEventListener('pointerup', onColumnUp, { once: true });
   });
 
   document.addEventListener('change', function (e) {
