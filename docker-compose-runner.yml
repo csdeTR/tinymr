@@ -1,10 +1,10 @@
-# 服务器运行示例：直接拉取在线镜像，不需要源码与构建环境。
-# 首次启动前先执行 mkdir -p data，目录属主需与 user 字段一致。
-# 时区在初始化或管理页设置；镜像与端口直接改本文件。
+# 此示例直接拉取在线镜像，不需要源码与构建环境
+# 首次启动前先执行mkdir -p data，目录属主需与user字段一致
+# 时区在初始化或管理页设置；镜像与端口直接改本文件
 services:
   tinymr:
-    # 官方 GHCR：ghcr.io/csdetr/tinymr:latest
-    # 本地构建：tinymr:local
+    # 感谢南京大学提供的ghcr镜像源，不可用时可改回官方源
+    # image: ghcr.io/csdetr/tinymr:latest
     image: ghcr.nju.edu.cn/csdetr/tinymr:latest
     user: "${TINYMR_UID:-1000}:${TINYMR_GID:-1000}"
     ports:
