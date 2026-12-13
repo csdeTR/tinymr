@@ -1328,7 +1328,13 @@
       var globe = $('.online-globe b');
       if (globe) globe.textContent = state.listenersCount;
       var newCacheID = state.cacheInfo && state.cacheInfo.position ? state.cacheInfo.position.trackId : '';
-      if ((oldID !== state.current.trackId || oldCacheID !== newCacheID) && routeName() === 'play') renderPlay();
+      if (routeName() === 'play') {
+        if (oldID !== state.current.trackId || oldCacheID !== newCacheID) renderPlay();
+        else if (ui.metaMode !== player.mode) {
+          updatePlayTop();
+          ui.metaMode = player.mode;
+        }
+      }
       if (wasOffline && player.wantPlay) recoverStream();
       updateMediaSession();
       var cacheStatus = $('#cache-status');
@@ -1890,6 +1896,7 @@
     selected: {},
     libraryDir: 'default',
     search: '',
+    metaMode: '',
     playlistId: state.playlists[0] ? state.playlists[0].id : null,
     plSelected: {},
     plBatchMove: false,
@@ -2765,7 +2772,7 @@
 
   function renderTopText() {
     var order = state.settings.displayOrder;
-    if (!state.current.trackId) {
+    if (!playMeta()) {
       return '<span class="np-title">' + tr('play.m002') + '</span><span class="np-sub">' + tr('play.m003') + '</span>';
     }
     var m = nowDisplay();
@@ -2779,6 +2786,11 @@
       return '<span class="np-line">' + esc(m.title + (m.artist ? ' - ' + m.artist : '')) + '</span>';
     }
     return '<span class="np-title">' + esc(m.title) + '</span><span class="np-sub">' + esc(m.artist) + '</span>';
+  }
+
+  function updatePlayTop() {
+    var top = $('.play-top');
+    if (top) top.innerHTML = renderTopText();
   }
 
   function updatePlayState() {
@@ -2834,6 +2846,7 @@
       '</nav></div>' +
       '</div>';
     bindDock();
+    ui.metaMode = player.mode;
     updatePlayState();
   }
 
@@ -3122,9 +3135,11 @@
     }
     try { localStorage.setItem(PLAYER_MODE_KEY, player.mode); } catch (e) {}
     updateMediaSession();
+    updatePlayTop();
     refreshListenSettings();
     toast(player.mode === 'cache' ? tr('play.m045') + ' ' + state.settings.cacheSeconds + ' ' + tr('play.m046') : tr('play.m047'));
     if (wasPlaying) startAudio();
+    pingPlay();
   }
 
   function inlineMd(s) {
