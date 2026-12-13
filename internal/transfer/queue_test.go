@@ -680,6 +680,27 @@ func TestMoveRemoteToLocal(t *testing.T) {
 	}
 }
 
+func TestMoveRejectedWhileTranscodeActive(t *testing.T) {
+	env := setupTransfer(t)
+	ctx := context.Background()
+	track := env.addLocalTrack(t, "busy")
+	if _, err := env.store.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, track_id, created_at, updated_at)
+		VALUES ('job-busy', 'x', 'x.mp3', 'pending', ?, 1, 1)`, track.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := env.q.EnqueueMove(ctx, MoveRequest{TrackID: track.ID, TargetStorage: "remotea"}); !errors.Is(err, ErrJobActive) {
+		t.Fatalf("enqueue move error = %v", err)
+	}
+	result, err := env.q.EnqueueMoveAll(ctx, "local", "remotea")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.SkipReasons[SkipTrackBusy] != 1 || result.Queued != 0 {
+		t.Fatalf("unexpected move all result: %+v", result)
+	}
+}
+
 func TestMoveSameStorageRejected(t *testing.T) {
 	env := setupTransfer(t)
 	track := env.addLocalTrack(t, "same")

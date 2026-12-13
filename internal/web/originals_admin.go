@@ -1,13 +1,18 @@
 package web
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 
+	"github.com/csdeTR/tinymr/internal/transcode"
 	"github.com/csdeTR/tinymr/internal/transfer"
 )
 
 func moveSkipCode(err error) string {
+	if errors.Is(err, transfer.ErrJobActive) {
+		return transfer.SkipTrackBusy
+	}
 	message := strings.ToLower(err.Error())
 	switch {
 	case strings.Contains(message, "same"):
@@ -70,6 +75,8 @@ func (s *Server) handleOriginals(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		removed := 0
+		skipped := 0
+		reasons := make(map[string]int)
 		warnings := make([]string, 0)
 		messages := make([]string, 0)
 		for _, id := range body.TrackIDs {
@@ -79,7 +86,12 @@ func (s *Server) handleOriginals(w http.ResponseWriter, r *http.Request) {
 			}
 			warning, err := s.transcode.RemoveOriginal(r.Context(), id)
 			if err != nil {
-				messages = append(messages, err.Error())
+				if errors.Is(err, transcode.ErrJobActive) {
+					skipped++
+					reasons[transfer.SkipTrackBusy]++
+				} else {
+					messages = append(messages, err.Error())
+				}
 				continue
 			}
 			removed++
@@ -87,7 +99,7 @@ func (s *Server) handleOriginals(w http.ResponseWriter, r *http.Request) {
 				warnings = append(warnings, warning)
 			}
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "warnings": warnings, "messages": messages})
+		writeJSON(w, http.StatusOK, map[string]any{"removed": removed, "skipped": skipped, "skipReasons": reasons, "warnings": warnings, "messages": messages})
 	default:
 		writeError(w, http.StatusNotFound, "not_found", "接口不存在。")
 	}

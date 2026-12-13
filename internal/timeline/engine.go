@@ -232,6 +232,23 @@ func (e *Engine) Reload(ctx context.Context) error {
 	return e.loadLocked(ctx)
 }
 
+func (e *Engine) RefreshCurrent(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureLoadedLocked(ctx); err != nil {
+		return err
+	}
+	if e.current == nil {
+		return nil
+	}
+	track, err := e.catalog.Track(ctx, e.current.track.ID)
+	if err != nil {
+		return err
+	}
+	e.current.track = track
+	return nil
+}
+
 func (e *Engine) ensureLoadedLocked(ctx context.Context) error {
 	if e.loaded {
 		return nil

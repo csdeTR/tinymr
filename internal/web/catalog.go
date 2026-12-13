@@ -134,7 +134,7 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 			return
 		}
 		if playheadChanged {
-			if err := s.engine.Reload(ctx); err != nil {
+			if err := s.engine.RefreshCurrent(ctx); err != nil {
 				s.dataError(w, err)
 				return
 			}
@@ -312,7 +312,7 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 		} else {
 			count, err = s.library.MoveTracks(ctx, body.IDs, body.DirID)
 			if err == nil {
-				_ = s.engine.Reload(ctx)
+				_ = s.engine.RefreshCurrent(ctx)
 			}
 		}
 		if err != nil {
@@ -914,6 +914,10 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusConflict, "file_in_use", "文件正在转码或已有任务，无法删除。")
 	case errors.Is(err, transcode.ErrTrackQueued):
 		writeErrorDetail(w, http.StatusConflict, "track_queued", "该音频仍在播放队列中，需先从队列移除。", err.Error())
+	case errors.Is(err, transcode.ErrJobActive):
+		writeError(w, http.StatusConflict, "track_busy", "该音频有正在进行的转码任务，请稍后再试。")
+	case errors.Is(err, transcode.ErrOriginalChanged):
+		writeError(w, http.StatusConflict, "original_changed", "原始文件在转码期间发生变化，请重新发起转码。")
 	default:
 		slog.Error("admin data error", "error", err)
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "操作失败。", err.Error())

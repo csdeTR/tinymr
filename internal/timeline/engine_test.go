@@ -182,6 +182,38 @@ func TestCacheReadinessAndHLS(t *testing.T) {
 	}
 }
 
+func TestRefreshCurrentKeepsPlaybackPosition(t *testing.T) {
+	ctx := context.Background()
+	e, _, st, clock := setupEngine(t, "deferred", 60)
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(5 * time.Second)
+	before, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `UPDATE tracks SET library_path = 'default/moved' WHERE id = 'a'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.RefreshCurrent(ctx); err != nil {
+		t.Fatal(err)
+	}
+	after, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.Current.PositionMS != after.Current.PositionMS {
+		t.Fatalf("position moved from %d to %d", before.Current.PositionMS, after.Current.PositionMS)
+	}
+	if e.current == nil || e.current.track.LibraryPath != "default/moved" {
+		t.Fatalf("current snapshot not refreshed: %+v", e.current)
+	}
+}
+
 func TestCacheHLSWindowSpansTracks(t *testing.T) {
 	ctx := context.Background()
 	e, clock := setupDurationEngine(t, "deferred", 60, map[string]int64{"a": 150000, "b": 120000})

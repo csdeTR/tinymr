@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
@@ -184,6 +185,76 @@ func TestDeleteIncomingFiles(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(incoming, name)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("%s still exists: %v", name, err)
 		}
+	}
+}
+
+func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := New(Config{DataDir: dataDir}, st, catalog.New(st))
+	for _, dir := range []string{"transfers", "orig", "junk"} {
+		path := filepath.Join(dataDir, "tmp", dir)
+		if err := os.MkdirAll(path, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(path, "x"), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := svc.recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for _, dir := range []string{"transfers", "orig"} {
+		if _, err := os.Stat(filepath.Join(dataDir, "tmp", dir, "x")); err != nil {
+			t.Fatalf("%s was removed: %v", dir, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(dataDir, "tmp", "junk")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("junk dir still exists: %v", err)
+	}
+}
+
+func TestOriginalOpsRejectActiveJob(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "busy", DirID: dir.ID, Title: "Busy", DurationMS: 1000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 1,
+		Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		LibraryPath: "default/busy", CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, track_id, created_at, updated_at)
+		VALUES ('job-active', 'x', 'x.mp3', 'transcoding', ?, 1, 1)`, track.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.ActiveJob(ctx, track.ID); !errors.Is(err, ErrJobActive) {
+		t.Fatalf("active job error = %v", err)
+	}
+	if _, err := svc.PrepareOriginal(ctx, track.ID, strings.NewReader("x"), "x.mp3"); !errors.Is(err, ErrJobActive) {
+		t.Fatalf("prepare error = %v", err)
+	}
+	if _, err := svc.RemoveOriginal(ctx, track.ID); !errors.Is(err, ErrJobActive) {
+		t.Fatalf("remove error = %v", err)
 	}
 }
 

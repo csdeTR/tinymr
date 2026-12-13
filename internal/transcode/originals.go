@@ -83,6 +83,9 @@ func (s *Service) PrepareOriginal(ctx context.Context, trackID string, src io.Re
 	if _, err := s.catalog.Track(ctx, trackID); err != nil {
 		return OriginalPreparation{}, err
 	}
+	if err := s.ActiveJob(ctx, trackID); err != nil {
+		return OriginalPreparation{}, err
+	}
 	originalName = filepath.Base(strings.TrimSpace(originalName))
 	if originalName == "" || originalName == "." || originalName == ".." {
 		return OriginalPreparation{}, errors.New("original filename is required")
@@ -157,6 +160,9 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 		if err != nil {
 			return catalog.Track{}, err
 		}
+	}
+	if err := s.ActiveJob(ctx, trackID); err != nil {
+		return catalog.Track{}, err
 	}
 	committed := false
 	defer func() {
@@ -289,6 +295,9 @@ func (s *Service) RemoveOriginal(ctx context.Context, trackID string) (string, e
 			return "", err
 		}
 	}
+	if err := s.ActiveJob(ctx, trackID); err != nil {
+		return "", err
+	}
 	committed := false
 	defer func() {
 		if held && !committed {
@@ -375,10 +384,26 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 	for _, item := range tracks {
 		ids = append(ids, item.id)
 	}
-	if s.transfers != nil {
+	held := s.transfers != nil
+	settled := false
+	processed := make(map[string]bool)
+	if held {
 		if err := s.transfers.Hold(ctx, ids); err != nil {
 			return 0, nil, err
 		}
+		defer func() {
+			if settled {
+				return
+			}
+			cleanupCtx := context.WithoutCancel(ctx)
+			for _, id := range ids {
+				if processed[id] {
+					s.transfers.RemoveTrack(cleanupCtx, id)
+				} else {
+					s.transfers.Release(cleanupCtx, []string{id})
+				}
+			}
+		}()
 	}
 	deleted := make(map[string]bool)
 	var failures []string
@@ -412,12 +437,14 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 			WHERE id = ?`, time.Now().UnixMilli(), item.id); err != nil {
 			return purged, failures, err
 		}
+		processed[item.id] = true
 		purged++
 	}
-	if s.transfers != nil {
+	if held {
 		for _, id := range ids {
 			s.transfers.RemoveTrack(context.WithoutCancel(ctx), id)
 		}
+		settled = true
 	}
 	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM pending_remote_deletes WHERE storage_id = ?`, storageID)
 	return purged, failures, nil
@@ -563,6 +590,9 @@ func (s *Service) originalPath(ctx context.Context, track catalog.Track) (string
 func (s *Service) RetryUploadTrack(ctx context.Context, trackID string) (catalog.Track, error) {
 	track, err := s.catalog.Track(ctx, trackID)
 	if err != nil {
+		return catalog.Track{}, err
+	}
+	if err := s.ActiveJob(ctx, trackID); err != nil {
 		return catalog.Track{}, err
 	}
 	if s.transfers != nil {

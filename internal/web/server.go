@@ -59,6 +59,10 @@ func New(cfg config.Config, st *store.Store) *Server {
 	transfers := transfer.New(transfer.Config{DataDir: cfg.DataDir, Store: st, Catalog: cat})
 	service := transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat)
 	service.SetTransferQueue(transfers)
+	engine := timeline.New(st.DB, cat)
+	service.SetAudioReplacedHook(func(trackID string) {
+		engine.InvalidateTimeline(context.Background(), []string{trackID})
+	})
 	manager := library.New(cfg.DataDir, st, cat)
 	manager.SetTransferQueue(transfers)
 	s := &Server{
@@ -68,7 +72,7 @@ func New(cfg config.Config, st *store.Store) *Server {
 		library:       manager,
 		transcode:     service,
 		transfers:     transfers,
-		engine:        timeline.New(st.DB, cat),
+		engine:        engine,
 		listeners:     newListenerTokens(),
 		presence:      NewPresence(),
 		loginLimiter:  auth.NewLimiter(5, 5),

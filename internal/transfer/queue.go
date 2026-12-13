@@ -443,7 +443,11 @@ func (q *Queue) EnqueueMoveAll(ctx context.Context, sourceStorage, targetStorage
 		}
 		ok, err := q.enqueueMove(ctx, cfg, MoveRequest{TrackID: track.ID, TargetStorage: targetStorage})
 		if err != nil {
-			result.skip(SkipQueueError)
+			if errors.Is(err, ErrJobActive) {
+				result.skip(SkipTrackBusy)
+			} else {
+				result.skip(SkipQueueError)
+			}
 			continue
 		}
 		if ok {
@@ -462,6 +466,18 @@ func (q *Queue) Active(ctx context.Context, trackID string) (bool, error) {
 	return count > 0, err
 }
 
+func (q *Queue) transcodeActive(ctx context.Context, trackID string) error {
+	var count int
+	if err := q.cfg.Store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs
+		WHERE track_id = ? AND status IN ('pending', 'paused', 'probing', 'transcoding')`, trackID).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrJobActive
+	}
+	return nil
+}
+
 func (q *Queue) enqueueMove(ctx context.Context, cfg settings.Settings, req MoveRequest) (bool, error) {
 	target, err := findStorage(cfg, req.TargetStorage)
 	if err != nil {
@@ -469,6 +485,9 @@ func (q *Queue) enqueueMove(ctx context.Context, cfg settings.Settings, req Move
 	}
 	track, err := q.cfg.Catalog.Track(ctx, req.TrackID)
 	if err != nil {
+		return false, err
+	}
+	if err := q.transcodeActive(ctx, track.ID); err != nil {
 		return false, err
 	}
 	if !track.OriginalKept {

@@ -34,6 +34,8 @@ var (
 	ErrTrackQueued         = errors.New("track is still in the queue")
 	ErrIncomingUnsafePath  = errors.New("incoming path is not allowed")
 	ErrIncomingInUse       = errors.New("incoming file is in use")
+	ErrJobActive           = errors.New("track has an active transcode job")
+	ErrOriginalChanged     = errors.New("track original file changed during transcoding")
 )
 
 const (
@@ -77,6 +79,7 @@ type Service struct {
 	catalog   *catalog.Catalog
 	transfers *transfer.Queue
 	notify    chan struct{}
+	audioDone func(string)
 
 	mu         sync.Mutex
 	running    map[string]*runState
@@ -110,6 +113,23 @@ func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
 
 func (s *Service) SetTransferQueue(queue *transfer.Queue) {
 	s.transfers = queue
+}
+
+func (s *Service) SetAudioReplacedHook(hook func(string)) {
+	s.audioDone = hook
+}
+
+func (s *Service) ActiveJob(ctx context.Context, trackID string) error {
+	var count int
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs
+		WHERE track_id = ? AND status IN (?, ?, ?, ?)`,
+		trackID, StatusPending, StatusPaused, StatusProbing, StatusTranscoding).Scan(&count); err != nil {
+		return err
+	}
+	if count > 0 {
+		return ErrJobActive
+	}
+	return nil
 }
 
 func (s *Service) Start(ctx context.Context) error {
@@ -166,6 +186,9 @@ func (s *Service) recover(ctx context.Context) error {
 	entries, err := os.ReadDir(tmp)
 	if err == nil {
 		for _, entry := range entries {
+			if entry.Name() == "transfers" || entry.Name() == "orig" {
+				continue
+			}
 			_ = os.RemoveAll(filepath.Join(tmp, entry.Name()))
 		}
 	}
@@ -904,6 +927,15 @@ func (s *Service) process(ctx context.Context, job Job) {
 			s.fail(ctx, job, err)
 			return
 		}
+		var current int
+		if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM playhead WHERE id = 1 AND track_id = ?`, job.TrackID).Scan(&current); err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		if current > 0 {
+			s.fail(ctx, job, ErrTrackPlaying)
+			return
+		}
 		inputPath, cleanupInput, err = s.originalPath(ctx, existing)
 		if err != nil {
 			s.fail(ctx, job, err)
@@ -1192,6 +1224,30 @@ func (s *Service) process(ctx context.Context, job Job) {
 		UpdatedAt:         now,
 	}
 	if isRetranscode {
+		var current int
+		playheadErr := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM playhead WHERE id = 1 AND track_id = ?`, job.TrackID).Scan(&current)
+		latest, err := s.catalog.Track(ctx, job.TrackID)
+		if playheadErr != nil || err != nil || current > 0 || latest.OriginalPath != existing.OriginalPath ||
+			latest.OriginalStorage != existing.OriginalStorage || latest.SourceSHA256 != existing.SourceSHA256 {
+			_ = os.RemoveAll(libraryDir)
+			if backup != "" {
+				_ = os.Rename(backup, libraryDir)
+			}
+			if canonicalCreated {
+				_ = os.RemoveAll(filepath.Dir(originalPath))
+			}
+			switch {
+			case playheadErr != nil:
+				s.fail(ctx, job, playheadErr)
+			case err != nil:
+				s.fail(ctx, job, err)
+			case current > 0:
+				s.fail(ctx, job, ErrTrackPlaying)
+			default:
+				s.fail(ctx, job, ErrOriginalChanged)
+			}
+			return
+		}
 		if err := s.catalog.ReplaceTrackAudio(ctx, track); err != nil {
 			_ = os.RemoveAll(libraryDir)
 			if backup != "" {
@@ -1202,6 +1258,9 @@ func (s *Service) process(ctx context.Context, job Job) {
 			}
 			s.fail(ctx, job, err)
 			return
+		}
+		if s.audioDone != nil {
+			s.audioDone(job.TrackID)
 		}
 		_ = os.RemoveAll(backup)
 	} else {

@@ -1,9 +1,12 @@
 package transfer
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 )
+
+var ErrJobActive = errors.New("track transcode job is active")
 
 type Kind string
 
@@ -67,6 +70,7 @@ const (
 	SkipAlreadyOnTarget = "already_on_target"
 	SkipNotOnSource     = "not_on_source"
 	SkipAlreadyQueued   = "already_queued"
+	SkipTrackBusy       = "track_busy"
 	SkipQueueError      = "queue_error"
 )
 
