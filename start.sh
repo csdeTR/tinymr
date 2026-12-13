@@ -53,7 +53,7 @@ LISTEN_PORT="6044"
 CONFIG_JSON="data/config.json"
 
 if [[ ! -f "$ROOT/config.conf" ]]; then
-  echo "缺少 $ROOT/config.conf" >&2
+  echo "缺少 $ROOT/config.conf，可先复制 config.conf.example 为 config.conf" >&2
   exit 1
 fi
 while IFS='=' read -r raw_key raw_value; do

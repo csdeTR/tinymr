@@ -4,7 +4,7 @@
 
 核心结构参考 [cheatsnake/airstation](https://github.com/cheatsnake/airstation)（MIT）：上传后转码、资料库、播放列表、队列与 HLS 推流沿用相同形态。当前实现已扩展出多层资料库目录、原始文件管理、远端存储与迁移、传输历史、缓存流与本地缓存、History 路由与响应式布局等能力，功能范围不再与该参考项目一致，本文以当前实现为准。
 
-本文仅记录已确定的方案与判据，实测数据来源见文末。
+本文仅记录已确定的方案与判据，关键实测结论见文末，完整数据保存在项目内部记录。
 
 ## 1 技术选型
 
@@ -588,7 +588,7 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 - `--reset` 与 `--reset-access` 在服务运行或端口被占用时拒绝执行。服务停止后由二进制读取配置、调用 `maintenance.CheckStopped`、打开数据库并完成交互确认，不自动重启。
 - `internal/maintenance` 提供恢复出厂、重置管理员与停止状态检测。网页恢复出厂与 CLI 共用同一套实现；CLI 的 reset-access 写入 `admin/admin123` 的 Argon2id 哈希并删除全部管理会话，其他数据保留。
 - 收到终止信号后先取消绑定到 `http.Server.BaseContext` 的根上下文，中断在途请求，再执行 8 秒 `Shutdown`；超时只记录警告并 `Close()`，随后关闭后台服务。关停超时不再作为致命错误退出，避免存储测试等慢请求拖住进程。
-- `.build/` 加入 `.gitignore` 与 `.dockerignore`，`config.conf` 进入版本管理且不含密钥。
+- `.build/` 加入 `.gitignore` 与 `.dockerignore`；`config.conf` 存放本机路径与端口，不进入版本管理，仓库提供 `config.conf.example` 模板。
 
 - 依赖锁定：`go.mod` 记录上表全部版本，`go.sum` 一并提交，构建可复现。
 - Linux（Debian、Alpine）、Windows、macOS 交叉编译同一份代码。
@@ -622,29 +622,14 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 11. 安卓后台播放取决于浏览器媒体策略。项目已提供 Media Session、完整缓存预取与后台心跳，真机后台时长与锁屏元数据仍需在目标设备验证。
 12. 页面隐藏时浏览器会节流定时器，在线人数可能短暂下降；90 秒的在线状态保留时间用于缓解该现象，不代表播放中断。
 
-## 13 实测数据来源
+## 13 实测结论
 
-测试环境为 linux/amd64。早期测量使用 Go 1.25.0，最终版本复核使用 Go 1.27.4；ffmpeg 版本为 7.1.5。
+测试环境为 linux/amd64，最终版本使用 Go 1.27.4 与 ffmpeg 7.1.5。关键结果：
 
-| 项 | 数值 |
-|---|---|
-| Go 1.27 HTTP + SQLite 二进制 | 10,264,736 字节，RSS 14,572KB |
-| 完整服务二进制（未裁剪） | 21,447,503 字节 |
-| 完整服务二进制（`-s -w`） | 14,643,360 字节 |
-| 完整服务空闲 RSS | 约 25MB |
-| Go 1.27 SQLite + Argon2id 最小程序 | 8,183,968 字节，运行正常，SQLite 3.54.1 |
-| Go 1.27 minio-go 最小程序 | 6,607,008 字节，间接依赖 231 个模块 |
-| 空 HTTP 服务二进制（Go 1.25） | 5.3MB，RSS 1936KB |
-| 纯 Go SQLite 进程 RSS（Go 1.25） | 11.0MB |
-| minio-go 增量（Go 1.25） | 2.4MB |
-| aws-sdk-go-v2/s3 增量（Go 1.25） | 4.2MB |
-| 自研 SigV4 增量（Go 1.25） | 0.04MB |
-| 10 分钟 128k 音频 fMP4 分片 | 9.4MB |
-| 同上 mpegts 分片 | 11MB |
-| 重编码峰值 RSS | 约 58MB |
-| hls.min.js 1.7.4 | 623,915 字节 |
-| hls.light.min.js 1.7.4 | 388,933 字节 |
-| SortableJS 1.15.7 解压 | 625.1KB |
+- 完整服务空闲 RSS 约 25MB，Go 1.27 最小 HTTP 与 SQLite 服务 RSS 14.5MB；重编码峰值约 58MB，导入并发固定为 1。
+- 完整二进制裁剪后约 14.6MB。
+- 10 分钟 128k 音频的 fMP4 分片为 9.4MB，mpegts 为 11MB，前者节省约 17% 磁盘空间。
+- 以上数据支持 512MB 内存目标。完整测量环境与逐项数字保存在项目内部记录。
 
 ## 14 恢复出厂
 
