@@ -52,7 +52,7 @@ docker compose up -d
 
 地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。
 
-上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
+上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`。宿主 UID 不同、端口冲突或需要其他时区时，可编辑下载后的文件，也可以把 `TZ`、`TINYMR_UID` 与 `TINYMR_GID` 写进同目录 `.env`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
 
 ## 文档
 

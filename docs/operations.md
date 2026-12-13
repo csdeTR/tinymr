@@ -85,22 +85,24 @@ docker compose ps
 docker compose logs -f tinymr
 ```
 
-构建用 compose 支持以下环境变量：
+compose 支持以下环境变量：
 
 | 变量 | 默认值 | 说明 |
 |---|---|---|
-| `TINYMR_PORT` | `6044` | 宿主机映射端口 |
+| `TINYMR_PORT` | `6044` | 构建用 compose 的宿主机映射端口 |
 | `TZ` | `UTC` | 容器时区，例如 `Asia/Shanghai` |
-| `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
-| `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP |
-| `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限 |
+| `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error`；运行用默认注释 |
+| `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP；运行用默认注释 |
+| `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限；运行用默认注释 |
 | `TINYMR_UID` | `1000` | 容器运行 UID，需要匹配 `./data` 属主 |
 | `TINYMR_GID` | `1000` | 容器运行 GID，需要匹配 `./data` 属主 |
 | `GOPROXY` | `https://goproxy.cn,direct` | 构建阶段 Go 模块代理，可改为其它可达代理 |
 | `GOLANG_IMAGE` | `golang:1.27.4-alpine` | 构建阶段基础镜像 |
 | `ALPINE_IMAGE` | `alpine:3.23` | 运行阶段基础镜像 |
 
-`TINYMR_PORT`、`TINYMR_UID` 与 `TINYMR_GID` 只用于构建用 compose；`GOPROXY`、`GOLANG_IMAGE` 与 `ALPINE_IMAGE` 只在构建阶段生效。运行用 compose 不读取环境变量。
+`TINYMR_PORT` 只用于构建用 compose；`GOPROXY`、`GOLANG_IMAGE` 与 `ALPINE_IMAGE` 只在构建阶段生效。运行用 compose 读取 `TZ`、`TINYMR_UID` 与 `TINYMR_GID`，日志级别、代理信任与上传上限以默认值注释，取消注释后生效。
+
+在执行 compose 的目录放置 `.env` 可以集中设置这些变量，不必反复输入或编辑 compose。`.env` 已加入仓库忽略规则，不纳入版本管理。
 
 默认 Go 模块代理为 `https://goproxy.cn,direct`。基础镜像不可达或需要改用官方代理时，通过环境变量覆盖后重建：
 
@@ -115,7 +117,7 @@ docker compose up -d --build
 
 健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，`./data` 会保留；两份 compose 都没有 Docker 卷，`down -v` 也不会删除宿主目录。旧版若使用过命名卷 `tinymr-data`，切换到 `./data` 前先把该卷内容复制到宿主目录；新版 compose 不再读取该卷。
 
-两份 compose 都直接绑定 `./data:/data`。首次启动前先执行 `mkdir -p data`，目录属主需要与容器用户一致。构建用 compose 默认使用 UID 与 GID 1000，可用环境变量覆盖；运行用文件把 `user` 固定为 `1000:1000`，宿主 UID 不是 1000 时编辑该行。构建用 compose 的覆盖方式：
+两份 compose 都直接绑定 `./data:/data`。首次启动前先执行 `mkdir -p data`，目录属主需要与容器用户一致。两份 compose 都默认使用 UID 与 GID 1000，可用 `TINYMR_UID` 与 `TINYMR_GID` 覆盖：
 
 ```bash
 TINYMR_UID=$(id -u) TINYMR_GID=$(id -g) docker compose up -d
@@ -139,9 +141,19 @@ mkdir -p data
 docker compose -f docker-compose-runner.yml up -d
 ```
 
-默认使用 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。文件内以注释列出官方 GHCR 与本地镜像，切换时直接修改 `image` 一行。运行用文件不读取环境变量，端口、UID 与 GID 也直接写在文件里；需要其他时区时，在 `services.tinymr` 下补充 `environment` 与 `TZ`。
+默认使用 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。文件内以注释列出官方 GHCR 与本地镜像，切换时直接修改 `image` 一行。运行用文件读取 `TZ`、`TINYMR_UID` 与 `TINYMR_GID`；日志级别、代理信任与上传上限以注释形式保留默认值，取消注释即可修改。
 
-私有 GHCR 包需要先 `docker login ghcr.io`。NJU 镜像源适用于可公开拉取的镜像。运行用文件只保留镜像、用户、端口、数据目录、重启策略与停止宽限，监听地址、数据目录、配置路径、时区与健康检查沿用镜像内默认值。两份 compose 都使用 `./data`，切换前先停止原容器。
+时区与运行用户可以在同目录 `.env` 中设置，不必编辑 compose：
+
+```bash
+TZ=Asia/Shanghai
+TINYMR_UID=1000
+TINYMR_GID=1000
+```
+
+将 UID 与 GID 换成 `id -u` 与 `id -g` 的输出，并确保 `./data` 属主与之一致。
+
+私有 GHCR 包需要先 `docker login ghcr.io`。NJU 镜像源适用于可公开拉取的镜像。运行用文件只保留镜像、用户、端口、数据目录、重启策略与停止宽限，监听地址、数据目录、配置路径与健康检查沿用镜像内默认值，时区默认 UTC。两份 compose 都使用 `./data`，切换前先停止原容器。
 
 源码构建实例升级时执行 `docker compose up -d --build`；运行用实例先拉取再启动：
 
