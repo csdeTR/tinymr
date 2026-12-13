@@ -52,7 +52,7 @@ docker compose up -d
 
 地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。
 
-也可以从 [Releases](https://github.com/csdeTR/tinymr/releases) 下载 `tinymr-<版本>.zip`。压缩包包含启动脚本、配置模板、源码、Docker 构建文件与文档，已排除测试、原型和 CI 配置。解压后执行：
+也可以从 [Releases](https://github.com/csdeTR/tinymr/releases) 下载 `tinymr-<版本>.zip`。运行时包只含 compose、README、LICENSE 与运维文档，不含源码、测试与原型。解压后执行：
 
 ```bash
 cd tinymr-<版本>
