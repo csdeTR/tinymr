@@ -36,6 +36,7 @@ var (
 	ErrIncomingInUse       = errors.New("incoming file is in use")
 	ErrJobActive           = errors.New("track has an active transcode job")
 	ErrOriginalChanged     = errors.New("track original file changed during transcoding")
+	ErrRecycleTargetExists = errors.New("recycle target already exists")
 )
 
 const (
@@ -690,9 +691,46 @@ func (s *Service) ClearFinished(ctx context.Context) (int64, error) {
 	return affected, nil
 }
 
+func checkRecycleTarget(source string) error {
+	if !strings.HasSuffix(strings.ToLower(source), ".failed") {
+		return nil
+	}
+	target := source[:len(source)-len(".failed")]
+	if _, err := os.Lstat(source); errors.Is(err, os.ErrNotExist) {
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("check recycle source: %w", err)
+	}
+	if _, err := os.Lstat(target); err == nil {
+		return fmt.Errorf("%w: %s", ErrRecycleTargetExists, filepath.Base(target))
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("check recycle target: %w", err)
+	}
+	return nil
+}
+
 func (s *Service) DeleteTasks(ctx context.Context, ids []string, mode string) (int, error) {
 	if mode != "recycle" && mode != "discard" {
 		return 0, errors.New("invalid delete mode")
+	}
+	if mode == "recycle" {
+		for _, id := range ids {
+			var source, status, trackID string
+			err := s.store.DB.QueryRowContext(ctx, `SELECT source_path, status, COALESCE(track_id, '') FROM import_jobs WHERE id = ?`, id).
+				Scan(&source, &status, &trackID)
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			if err != nil {
+				return 0, err
+			}
+			if status == StatusProbing || status == StatusTranscoding || status == StatusReady || trackID != "" || source == "" {
+				continue
+			}
+			if err := checkRecycleTarget(source); err != nil {
+				return 0, err
+			}
+		}
 	}
 	deleted := 0
 	for _, id := range ids {
@@ -715,6 +753,9 @@ func (s *Service) DeleteTasks(ctx context.Context, ids []string, mode string) (i
 		if status != StatusReady && trackID == "" && source != "" {
 			if mode == "recycle" {
 				if strings.HasSuffix(strings.ToLower(source), ".failed") {
+					if err := checkRecycleTarget(source); err != nil {
+						return deleted, err
+					}
 					target := source[:len(source)-len(".failed")]
 					if err := os.Rename(source, target); err != nil && !errors.Is(err, os.ErrNotExist) {
 						return deleted, fmt.Errorf("restore source: %w", err)

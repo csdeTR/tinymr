@@ -912,6 +912,8 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_path", "文件路径无效。")
 	case errors.Is(err, transcode.ErrIncomingInUse):
 		writeError(w, http.StatusConflict, "file_in_use", "文件正在转码或已有任务，无法删除。")
+	case errors.Is(err, transcode.ErrRecycleTargetExists):
+		writeErrorDetail(w, http.StatusConflict, "recycle_target_exists", "收件目录已有同名文件，未回收任务。", err.Error())
 	case errors.Is(err, transcode.ErrTrackQueued):
 		writeErrorDetail(w, http.StatusConflict, "track_queued", "该音频仍在播放队列中，需先从队列移除。", err.Error())
 	case errors.Is(err, transcode.ErrJobActive):

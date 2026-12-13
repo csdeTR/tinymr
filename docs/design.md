@@ -302,7 +302,7 @@ pending -> probing -> transcoding -> ready
 4. ffmpeg 转 128k AAC（比特率可配，批量重转可带任务级比特率）并切 fMP4 分片到 `library/<目录>/<uuid>/`。探测到原始文件比特率且低于请求值时，实际目标比特率取原始文件值，最低保护 8kbps；请求参数的 64 到 320 只约束用户选择值。有效比特率写回任务与曲目，前端按曲目值显示。
 5. 先写数据库并置 `ready`，再按设置处理原始文件。目标为本机时直接保留；目标为远端时把上传任务写入 `original_transfers` 并立即返回，任务保持 `ready`，由后台传输队列上传、校验大小，成功后删除本机副本并把曲目置为已同步。上传失败保留本机副本，任务与曲目写入 `remote_state=failed` 和原始错误。重试上传不重新转码，成功后清理本机副本。未勾选保存原始文件时，转码完成后直接删除输入文件。
 6. 失败时记录原因，文件名添加 `.failed` 后缀并保留在收件目录，其余文件继续处理。管理页列出失败项，可重试。
-7. 暂停支持等待当前文件完成与立即中断两种模式；立即中断会终止 ffmpeg、清理临时目录并把任务置 `paused`，恢复后从头转码。删除任务时已完成项只删记录，未完成项可选回收到收件目录或连同原始文件删除。
+7. 暂停支持等待当前文件完成与立即中断两种模式；立即中断会终止 ffmpeg、清理临时目录并把任务置 `paused`，恢复后从头转码。删除任务时已完成项只删记录，未完成项可选回收到收件目录或连同原始文件删除；回收目标已存在时返回 409，保留任务与两份文件，不覆盖。
 8. 收件目录可多选删除磁盘文件。删除拒绝绝对路径、`..`、符号链接、非音频文件以及仍被任务引用的文件；扫描与删除共用互斥锁，避免并发插入任务。
 9. 任务列表先显示处理中任务，再按 `created_at` 与行号稳定排序显示等待任务，最后显示暂停、完成与失败任务。等待与暂停任务显示队列序号，与后台先进先出顺序一致。暂停全部与恢复全部作用于所有可操作任务。
 
@@ -412,7 +412,7 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/import/resume | 批量恢复暂停任务 |
 | POST | /api/admin/import/pause-all | 暂停全部可操作任务 |
 | POST | /api/admin/import/resume-all | 恢复全部暂停任务 |
-| POST | /api/admin/import/delete | 批量删除任务，mode=recycle/discard |
+| POST | /api/admin/import/delete | 批量删除任务，mode=recycle/discard；回收目标已存在时返回 409 |
 | POST | /api/admin/import/clear-finished | 清除已完成任务记录，不动音频 |
 | POST | /api/admin/tracks/{id}/retranscode | 单曲重转，可带最终元数据与目标比特率 |
 | POST | /api/admin/dirs/{id}/retranscode | 目录批量重转 |

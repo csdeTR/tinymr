@@ -302,6 +302,54 @@ func TestRemoveOriginalKeepsUnrelatedParentFiles(t *testing.T) {
 	}
 }
 
+func TestDeleteTasksRecycleRejectsExistingTarget(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	svc := New(Config{DataDir: dataDir}, st, catalog.New(st))
+	incoming := filepath.Join(dataDir, "incoming")
+	if err := os.MkdirAll(incoming, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	current := filepath.Join(incoming, "a.mp3")
+	failed := filepath.Join(incoming, "a.mp3.failed")
+	if err := os.WriteFile(current, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(failed, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO import_jobs
+		(id, source_path, original_name, status, progress, size_bytes, created_at, updated_at)
+		VALUES ('fail-conflict', ?, 'a.mp3', ?, 0, 1, 1, 1)`, failed, StatusFailed); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.DeleteTasks(ctx, []string{"fail-conflict"}, "recycle"); !errors.Is(err, ErrRecycleTargetExists) {
+		t.Fatalf("recycle error = %v", err)
+	}
+	body, err := os.ReadFile(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(body) != "new" {
+		t.Fatalf("existing file overwritten: %q", body)
+	}
+	if _, err := os.Stat(failed); err != nil {
+		t.Fatalf("failed source removed: %v", err)
+	}
+	var count int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE id = 'fail-conflict'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 1 {
+		t.Fatalf("job removed: %d", count)
+	}
+}
+
 func TestScanTargetDirAndTaskControls(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
