@@ -1,4 +1,4 @@
-name: Docker image
+name: Docker image and release
 
 on:
   push:
@@ -54,3 +54,35 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Create runtime package
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          archive="tinymr-${tag}.zip"
+          git archive --format=zip --prefix="tinymr-${tag}/" -o "$archive" HEAD \
+            README.md README.en.md LICENSE docker-compose-runner.yml docs/operations.md
+          unzip -l "$archive"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          archive="tinymr-${tag}.zip"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$archive" --clobber
+          else
+            gh release create "$tag" "$archive" --title "$tag" --generate-notes
+          fi

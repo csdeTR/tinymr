@@ -54,7 +54,15 @@ docker compose up -d
 
 The address follows the latest pushed commit on `main`; local commits do not appear.
 
-The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag or manually running the image workflow publishes to GHCR. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
+You can also download `tinymr-<version>.zip` from [Releases](https://github.com/csdeTR/tinymr/releases). The runtime package contains only the compose file, READMEs, LICENSE, and deployment notes, without source, tests, or prototype files. Extract it and run:
+
+```bash
+cd tinymr-<version>
+mkdir -p data
+docker compose -f docker-compose-runner.yml up -d
+```
+
+The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag builds and publishes the image and creates a release with the runtime zip; manually running the workflow only updates the image. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
 
 ## Documentation
 
