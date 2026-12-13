@@ -64,6 +64,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Create runtime package
         run: |
@@ -81,8 +84,19 @@ jobs:
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
           archive="tinymr-${tag}.zip"
+          if [ "$(git cat-file -t "$tag" 2>/dev/null || true)" != "tag" ]; then
+            echo "::error::tag ${tag} must be annotated with release notes"
+            exit 1
+          fi
+          notes="$(mktemp)"
+          git for-each-ref "refs/tags/${tag}" --format='%(contents)' > "$notes"
+          if [ ! -s "$notes" ]; then
+            echo "::error::tag ${tag} has no annotation"
+            exit 1
+          fi
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "$archive" --clobber
+            gh release edit "$tag" --title "Tiny MusicRadio ${tag}" --notes-file "$notes"
           else
-            gh release create "$tag" "$archive" --title "Tiny MusicRadio ${tag}" --notes-from-tag
+            gh release create "$tag" "$archive" --title "Tiny MusicRadio ${tag}" --notes-file "$notes"
           fi
