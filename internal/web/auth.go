@@ -210,7 +210,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 8 至 256 个字符。")
 		return
 	}
-	cfg := settings.Default()
+	cfg := settings.DefaultForLanguage(req.Language)
 	if strings.TrimSpace(req.Brand) != "" {
 		cfg.Brand = strings.TrimSpace(req.Brand)
 	}

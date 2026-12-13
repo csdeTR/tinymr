@@ -168,6 +168,33 @@ const defaultPageInfo = `# Tiny MusicRadio
 - 缓存流：提前预取即将播放的内容，网络不稳定时更为顺畅。
 `
 
+const defaultPageInfoEN = `# Tiny MusicRadio
+
+A continuously playing private radio station.
+
+## How to listen
+- Click the center button to start playback, and click again to stop.
+- Each time playback starts, the track and position are chosen at random.
+- The position cannot be dragged, and you cannot skip to the next track.
+
+## Two playback modes
+- Live stream: about 8 seconds behind, matching the play position in the admin page.
+- Cache stream: prefetches upcoming content for smoother playback on unstable networks.
+`
+
+func DefaultForLanguage(lang string) Settings {
+	s := Default()
+	if lang == "en" {
+		s.Language = "en"
+		s.PageInfo = defaultPageInfoEN
+	}
+	return s
+}
+
+func supportedLanguage(lang string) bool {
+	return lang == "zh-CN" || lang == "en"
+}
+
 func Load(ctx context.Context, db *sql.DB) (Settings, error) {
 	s := Default()
 	var raw string
@@ -237,7 +264,7 @@ func (s *Settings) normalize() {
 	if s.Brand == "" {
 		s.Brand = "Tiny MusicRadio"
 	}
-	if s.Language == "" {
+	if !supportedLanguage(s.Language) {
 		s.Language = "zh-CN"
 	}
 	if s.Bitrate == 0 {
@@ -312,7 +339,7 @@ func (s Settings) Validate() error {
 	if len(s.PageInfo) > 64*1024 {
 		return errors.New("page_info exceeds 64KB")
 	}
-	if s.Language != "zh-CN" {
+	if !supportedLanguage(s.Language) {
 		return errors.New("unsupported language")
 	}
 	if s.Bitrate < 64 || s.Bitrate > 320 {

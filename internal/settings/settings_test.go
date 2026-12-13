@@ -3,6 +3,7 @@ package settings_test
 import (
 	"context"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/csdeTR/tinymr/internal/settings"
@@ -27,6 +28,24 @@ func TestDefaultsValidate(t *testing.T) {
 	}
 	if s.Appearance.Favicon.Icon64 != "" || s.Appearance.Favicon.Icon128 != "" || s.Appearance.Favicon.Icon300 != "" {
 		t.Fatalf("favicon should default empty: %+v", s.Appearance.Favicon)
+	}
+}
+
+func TestLanguageValidation(t *testing.T) {
+	s := settings.Default()
+	for _, lang := range []string{"zh-CN", "en"} {
+		s.Language = lang
+		if err := s.Validate(); err != nil {
+			t.Fatalf("%s rejected: %v", lang, err)
+		}
+	}
+	s.Language = "fr"
+	if err := s.Validate(); err == nil {
+		t.Fatal("unsupported language accepted")
+	}
+	en := settings.DefaultForLanguage("en")
+	if en.Language != "en" || !strings.Contains(en.PageInfo, "How to listen") {
+		t.Fatalf("unexpected english defaults: %+v", en)
 	}
 }
 

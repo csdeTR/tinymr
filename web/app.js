@@ -103,10 +103,15 @@
     var data = null;
     try { data = await res.json(); } catch (e) { /* 空响应 */ }
     if (!res.ok) {
+      var code = data && data.error ? data.error.code : '';
       var msg = data && data.error ? data.error.message : tr('play.m052');
+      if (code && window.TMR_I18N && window.TMR_I18N.currentLang() === 'en') {
+        var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
+        if (translated) msg = translated;
+      }
       var err = new Error(msg);
       err.status = res.status;
-      err.code = data && data.error ? data.error.code : '';
+      err.code = code;
       err.detail = data && data.error ? (data.error.detail || '') : '';
       throw err;
     }
@@ -1349,22 +1354,25 @@
     }
   }
 
-  var DEFAULT_ABOUT = [
-    '# Tiny MusicRadio',
-    '',
-    tr('misc.m001'),
-    '',
-    '## ' + tr('misc.m002'),
-    '- ' + tr('misc.m003'),
-    '- ' + tr('misc.m004'),
-    '- ' + tr('misc.m005'),
-    '',
-    '## ' + tr('misc.m006'),
-    '- ' + tr('misc.m007') + ' 8 ' + tr('misc.m008'),
-    '- ' + tr('misc.m009'),
-    '',
-    tr('misc.m010')
-  ].join('\n');
+  function defaultAboutMarkdown() {
+    return [
+      '# Tiny MusicRadio',
+      '',
+      tr('misc.m001'),
+      '',
+      '## ' + tr('misc.m002'),
+      '- ' + tr('misc.m003'),
+      '- ' + tr('misc.m004'),
+      '- ' + tr('misc.m005'),
+      '',
+      '## ' + tr('misc.m006'),
+      '- ' + tr('misc.m007') + ' 8 ' + tr('misc.m008'),
+      '- ' + tr('misc.m009'),
+      '',
+      tr('misc.m010')
+    ].join('\n');
+  }
+  var DEFAULT_ABOUT = defaultAboutMarkdown();
 
   /* ---------- 工具 ---------- */
 
@@ -1376,6 +1384,14 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
+
+  function isEnglish() {
+    return !!(window.TMR_I18N && window.TMR_I18N.currentLang && window.TMR_I18N.currentLang() === 'en');
+  }
+
+  function commaSep() { return isEnglish() ? ', ' : '，'; }
+  function listSep() { return isEnglish() ? ', ' : '、'; }
+  function endMark() { return isEnglish() ? '.' : '。'; }
 
   function cssUrl(u) {
     return 'url("' + String(u).replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
@@ -1897,6 +1913,7 @@
     libraryDir: 'default',
     search: '',
     metaMode: '',
+    setupLang: '',
     playlistId: state.playlists[0] ? state.playlists[0].id : null,
     plSelected: {},
     plBatchMove: false,
@@ -2062,10 +2079,40 @@
   /* ---------- 提示与弹层 ---------- */
 
   var toastTimer = null;
+  function localizeServerText(text) {
+    if (!text) return text;
+    var lang = window.TMR_I18N && window.TMR_I18N.currentLang ? window.TMR_I18N.currentLang() : DEFAULT_LANG;
+    if (lang !== 'en') return text;
+    var s = String(text);
+    var exact = {
+      'WebDAV 使用 HTTP 且携带账号密码，凭据将以明文传输。': tr('warn.m001'),
+      'S3 端点使用 HTTP 且携带访问密钥，凭据将以明文传输。': tr('warn.m002'),
+      '数据已清空，但服务重启失败，请重启进程。': tr('warn.m003'),
+      '远端传输队列不可用': tr('warn.m004'),
+      '该曲目已有传输任务': tr('warn.m005'),
+      '未命名音频': tr('warn.m006'),
+      '原始文件不存在': tr('warn.m007')
+    };
+    if (exact[s]) return exact[s];
+    var m;
+    if ((m = s.match(/^远端原始文件删除失败：(.*)$/))) return tr('warn.m008', { detail: m[1] });
+    if ((m = s.match(/^远端文件删除失败：(.*)$/))) return tr('warn.m009', { detail: m[1] });
+    if ((m = s.match(/^读取存储设置失败：(.*)$/))) return tr('warn.m010', { detail: m[1] });
+    if ((m = s.match(/^原始文件存储 (.+) 不存在$/))) return tr('warn.m011', { id: m[1] });
+    if ((m = s.match(/^存储 (.+) 配置无效：(.*)$/))) return tr('warn.m012', { id: m[1], detail: m[2] });
+    if ((m = s.match(/^存储 (.+) 列表失败：(.*)$/))) return tr('warn.m013', { id: m[1], detail: m[2] });
+    if ((m = s.match(/^存储 (.+) 删除 (.+) 失败：(.*)$/))) return tr('warn.m015', { id: m[1], key: m[2], detail: m[3] });
+    if ((m = s.match(/^从存储 (.+) 删除原始文件失败：(.*)$/))) return tr('warn.m014', { id: m[1], detail: m[2] });
+    if ((m = s.match(/^原始文件处理失败：(.*)$/))) return tr('warn.m016', { detail: m[1] });
+    if ((m = s.match(/^连接失败：(.*)$/))) return tr('warn.m017', { detail: m[1] });
+    if ((m = s.match(/^读取远端列表失败：(.*)$/))) return tr('warn.m018', { detail: m[1] });
+    return s;
+  }
+
   function toast(msg) {
     var el = $('#toast');
     if (!el) return;
-    el.textContent = msg;
+    el.textContent = localizeServerText(msg);
     el.classList.add('show');
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2400);
@@ -3049,7 +3096,7 @@
 
   function localCacheUsageRow() {
     var stored = Number(localCache.stats.stored) || 0;
-    return '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069') + '</span></div></div>';
+    return '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + commaSep() + stored + ' ' + tr('play.m069') + '</span></div></div>';
   }
 
   function localCacheSettingsHTML(mode) {
@@ -3064,7 +3111,7 @@
     return '<div class="set-block"><h3>' + icon('radio') + tr('play.m062') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + tr('play.m063') + '</b><span>' + tr('play.m064') + '</span></div><label class="switch"><input id="local-cache-off" type="checkbox"' + (off ? ' checked' : '') + disabled + '><span class="track"></span></label></div>' +
       memory +
-      '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069') + '</span></div><button class="btn btn-sm btn-danger" id="local-cache-clear" data-action="local-cache-clear"' + (stored ? '' : ' disabled') + '>' + icon('trash') + tr('play.m070') + '</button></div>' +
+      '<div class="set-field"><div class="info"><b>' + tr('play.m068') + '</b><span id="local-cache-usage">' + localCacheBytesLabel() + commaSep() + stored + ' ' + tr('play.m069') + '</span></div><button class="btn btn-sm btn-danger" id="local-cache-clear" data-action="local-cache-clear"' + (stored ? '' : ' disabled') + '>' + icon('trash') + tr('play.m070') + '</button></div>' +
       '<p class="hint">' + esc(hint) + '</p></div>';
   }
 
@@ -3084,7 +3131,7 @@
     var usage = $('#local-cache-usage');
     if (usage) {
       var stored = Number(localCache.stats.stored) || 0;
-      usage.textContent = localCacheBytesLabel() + '，' + stored + ' ' + tr('play.m069');
+      usage.textContent = localCacheBytesLabel() + commaSep() + stored + ' ' + tr('play.m069');
     }
     var clear = $('#local-cache-clear');
     if (clear) clear.disabled = !(Number(localCache.stats.stored) > 0);
@@ -3259,18 +3306,19 @@
     }
     var body = '', foot = '', sub = '';
     if (step === 0) {
+      var setupLang = state.settings.language === 'en' ? 'en' : 'zh-CN';
       sub = tr('auth.m002') + ' 1 ' + tr('auth.m003') + ' 5 ' + tr('auth.m004');
       body =
         setupSteps(step) +
         '<div class="field"><label>' + tr('auth.m005') + '</label><div class="lang-grid">' +
-        '<button class="lang-card active" data-action="setup-lang" data-lang="zh-CN"><b>' + tr('auth.m006') + '</b><span>' + tr('auth.m007') + '</span></button>' +
-        '<button class="lang-card" disabled><b>English</b><span>' + tr('auth.m008') + '</span></button>' +
+        '<button class="lang-card' + (setupLang === 'zh-CN' ? ' active' : '') + '" data-action="setup-lang" data-lang="zh-CN"><b>' + tr('auth.m006') + '</b><span>' + tr('auth.m007') + '</span></button>' +
+        '<button class="lang-card' + (setupLang === 'en' ? ' active' : '') + '" data-action="setup-lang" data-lang="en"><b>English</b><span>' + tr('auth.m008') + '</span></button>' +
         '</div></div>';
       foot = '<div class="auth-foot"><span class="hint">' + tr('auth.m057') + '</span></div>';
     } else if (step === 1) {
       var env = ob.env || {};
       var checking = ob.env.checking || ui.envChecking;
-      sub = tr('auth.m010') + ' 2 ' + tr('auth.m011') + ' 5 ' + tr('auth.m012') + ' ffmpeg 7.0。';
+      sub = tr('auth.m010') + ' 2 ' + tr('auth.m011') + ' 5 ' + tr('auth.m012') + ' ffmpeg 7.0' + endMark();
       var ff = env.ffmpeg || {};
       var fp = env.ffprobe || {};
       body =
@@ -3281,7 +3329,7 @@
         '</div>' +
         '<div class="field"><label for="env-ffmpeg">ffmpeg ' + tr('auth.m017') + '</label><input class="input" id="env-ffmpeg" value="' + esc((env.ffmpeg && env.ffmpeg.path) || '/usr/bin/ffmpeg') + '"></div>' +
         '<div class="field"><label for="env-ffprobe">ffprobe ' + tr('auth.m018') + '</label><input class="input" id="env-ffprobe" value="' + esc((env.ffprobe && env.ffprobe.path) || '/usr/bin/ffprobe') + '"></div>' +
-        '<p class="hint">' + tr('auth.m019') + tr('auth.m020') + '</p>' +
+        '<p class="hint">' + tr('auth.m019') + (isEnglish() ? ' ' : '') + tr('auth.m020') + '</p>' +
         '<p class="hint" id="env-error" style="color:var(--danger);min-height:16px"></p>';
       foot =
         '<div class="set-actions" style="margin-top:4px"><button class="btn" data-action="setup-back">' + tr('auth.m021') + '</button><button class="btn" data-action="setup-env-check"' + (checking ? ' disabled' : '') + '>' + tr('auth.m022') + '</button><button class="btn btn-primary" data-action="setup-next"' + (checking || !ff.ok || !fp.ok ? ' disabled' : '') + '>' + tr('auth.m023') + '</button></div>' +
@@ -3371,7 +3419,8 @@
       await api('/api/admin/setup', {
         method: 'POST',
         body: {
-          username: acc.username, password: acc.password, brand: acc.brand, language: 'zh-CN',
+          username: acc.username, password: acc.password, brand: acc.brand,
+          language: ui.setupLang || state.settings.language || DEFAULT_LANG,
           pageInfo: acc.pageInfo || state.settings.aboutMarkdown,
           storages: storages,
           keepOriginal: keepOriginal,
@@ -3515,7 +3564,7 @@
       if (!m) return '';
       return '<div class="queue-row" data-idx="' + idx + '">' +
         '<span class="pos">' + (idx + 1) + '</span>' +
-        '<div class="info"><b>' + esc(m.title) + '</b><span>' + esc(m.artist) + (m.album ? '，' + esc(m.album) : '') + '</span></div>' +
+        '<div class="info"><b>' + esc(m.title) + '</b><span>' + esc(m.artist) + (m.album ? commaSep() + esc(m.album) : '') + '</span></div>' +
         '<span class="num dur">' + fmtDur(m.track.duration) + '</span>' +
         '<div class="ops">' +
         '<button class="btn-icon" data-action="queue-up" data-idx="' + idx + '" title="' + tr('queue.m001') + '">' + icon('up') + '</button>' +
@@ -3541,7 +3590,7 @@
       '</div>' +
       '<div class="card now-card" style="margin-bottom:14px">' +
       (cur ?
-        '<div class="now-top"><div class="cover">' + icon('music') + '</div><div class="meta"><b>' + esc(cur.title) + '</b><span>' + esc(cur.artist) + (cur.album ? '，' + esc(cur.album) : '') + '</span></div><div class="grow"></div>' +
+        '<div class="now-top"><div class="cover">' + icon('music') + '</div><div class="meta"><b>' + esc(cur.title) + '</b><span>' + esc(cur.artist) + (cur.album ? commaSep() + esc(cur.album) : '') + '</span></div><div class="grow"></div>' +
         (playing ? '<span class="badge badge-ok">' + tr('queue.m017') + '</span>' : '<span class="badge badge-dim">' + tr('queue.m018') + '</span>') +
         '<button class="btn btn-sm btn-primary" data-action="queue-play-toggle">' + icon(playing ? 'pause' : 'play') + (playing ? tr('queue.m019') : tr('queue.m020')) + '</button>' +
         '<button class="btn btn-sm btn-danger" data-action="queue-stop">' + icon('stop') + tr('queue.m021') + '</button></div>' +
@@ -3775,7 +3824,7 @@
     var it = pl.items[idx];
     var t = trackById(it.trackId);
     openModal(
-      modalHead(tr('playlists.m043'), (t ? t.title : '') + '，' + tr('playlists.m044')) +
+      modalHead(tr('playlists.m043'), (t ? t.title : '') + commaSep() + tr('playlists.m044')) +
       '<div class="modal-body">' +
       '<div class="field"><label for="pm-alias-title">' + tr('playlists.m047') + '</label><input class="input" id="pm-alias-title" value="' + esc(it.aliasTitle) + '" placeholder="' + tr('playlists.m048') + '"></div>' +
       '<div class="field"><label for="pm-alias-artist">' + tr('playlists.m051') + '</label><input class="input" id="pm-alias-artist" value="' + esc(it.aliasArtist) + '"></div>' +
@@ -4250,7 +4299,7 @@
     if (current) notes.push(tr('library.m086'));
     if (queued) notes.push(tr('library.m087', { n: queued }));
     var plNames = Object.keys(playlists);
-    if (plNames.length) notes.push(tr('library.m088', { names: plNames.join('、') }));
+    if (plNames.length) notes.push(tr('library.m088', { names: plNames.join(listSep()) }));
     notes.push(tr('library.m089'));
     openModal(
       modalHead(tr('library.m085'), tr('library.m090', { n: ids.length })) +
@@ -4277,7 +4326,9 @@
 
   function errorText(e) {
     if (!e) return '';
-    return e.detail ? (e.message || '') + '（' + e.detail + '）' : (e.message || '');
+    if (!e.detail) return e.message || '';
+    var en = window.TMR_I18N && window.TMR_I18N.currentLang() === 'en';
+    return en ? (e.message || '') + ': ' + e.detail : (e.message || '') + '（' + e.detail + '）';
   }
 
   function notifyError(e) {
@@ -4318,7 +4369,7 @@
     openModal(
       modalHead(tr('library.m042'), tr('library.m043')) +
       '<div class="modal-body">' +
-      '<div class="ref-item"><div class="grow"><b>' + esc(t.title) + '</b><br><span>' + esc(t.artist) + '，' + fmtDur(t.duration) + '</span></div></div>' +
+      '<div class="ref-item"><div class="grow"><b>' + esc(t.title) + '</b><br><span>' + esc(t.artist) + commaSep() + fmtDur(t.duration) + '</span></div></div>' +
       (body || '<p class="hint">' + tr('library.m044') + '</p>') +
       '</div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-danger" data-action="delete-confirm"' + (hasRefs ? ' disabled' : '') + '>' + tr('library.m046') + '</button></div>'
@@ -4439,7 +4490,7 @@
         ui.selAnchor.lib = null;
         await refreshPlaylists();
         closeModal();
-        toast(tr('library.m055') + ' ' + added + ' ' + tr('library.m056') + (skipped ? '，' + tr('library.m057') + ' ' + skipped + ' ' + tr('library.m058') : ''));
+        toast(tr('library.m055') + ' ' + added + ' ' + tr('library.m056') + (skipped ? commaSep() + tr('library.m057') + ' ' + skipped + ' ' + tr('library.m058') : ''));
       } else {
         if (!p.targetID) { if (err) err.textContent = tr('playlists.m072'); return; }
         var transfer = await api('/api/admin/playlists/' + p.sourcePlaylistId + '/items/copy', {
@@ -4453,7 +4504,7 @@
         await refreshPlaylists();
         closeModal();
         var base = p.action === 'move' ? tr('playlists.m077') : tr('playlists.m078');
-        var extra = transfer.skipped ? '，' + tr('playlists.m079', { n: transfer.skipped }) : '';
+        var extra = transfer.skipped ? commaSep() + tr('playlists.m079', { n: transfer.skipped }) : '';
         toast(base + ' ' + (transfer.added || 0) + ' ' + tr('playlists.m080') + extra);
       }
       ui.picker = null;
@@ -4544,7 +4595,7 @@
     var exists = [];
     if (info.localExists) exists.push(tr('library.m119'));
     if (info.remoteExists) exists.push(tr('library.m120'));
-    rows.push([tr('library.m121'), exists.length ? exists.join('、') : tr('library.m115')]);
+    rows.push([tr('library.m121'), exists.length ? exists.join(listSep()) : tr('library.m115')]);
     return '<div class="kv-list">' + rows.map(function (row) {
       return '<div class="kv-row"><span>' + row[0] + '</span><b class="mono">' + row[1] + '</b></div>';
     }).join('') + '</div>' +
@@ -4586,7 +4637,7 @@
       var cell = f.status === 'transcoding'
         ? '<div style="display:flex;flex-direction:column;gap:4px;min-width:80px"><div class="bar"><i style="width:' + pct + '%"></i></div><span class="dim" style="font-size:11px">' + tr('import.m005') + ' ' + pct + '%</span></div>'
         : badge;
-      var note = f.error ? esc(f.error) : (f.status === 'done' ? tr('import.m006') + ' ' + (Number(f.bitrate) || state.settings.bitrate) + ' kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
+      var note = f.error ? esc(localizeServerText(f.error)) : (f.status === 'done' ? tr('import.m006') + ' ' + (Number(f.bitrate) || state.settings.bitrate) + ' kbps AAC' : f.status === 'transcoding' ? tr('import.m007') : f.status === 'paused' ? tr('import.m054') : tr('import.m008'));
       var remoteBadge = '';
       if (f.remoteState === 'failed') remoteBadge = ' <span class="badge badge-danger">' + tr('import.m093') + '</span>';
       else if (f.remoteState === 'pending') remoteBadge = ' <span class="badge badge-warn">' + tr('import.m046') + '</span>';
@@ -4647,10 +4698,10 @@
       '<button class="btn btn-sm" data-action="import-refresh">' + icon('refresh') + tr('import.m036') + '</button>' +
       '</div></div>' +
       '<div class="notice" style="margin-bottom:14px">' + icon('folder') +
-      '<div>' + tr('import.m014') + ' <span class="mono">data/incoming/</span>。' + tr('import.m015') + ' uuid、' + tr('import.m016') + ' ' + state.settings.bitrate + 'kbps AAC ' + tr('import.m017') + ' 4 ' + tr('import.m018') + ' fMP4 ' + tr('import.m019') + '</div></div>' +
+      '<div>' + tr('import.m014') + ' <span class="mono">data/incoming/</span>' + endMark() + tr('import.m015') + ' uuid' + commaSep() + tr('import.m016') + ' ' + state.settings.bitrate + 'kbps AAC ' + tr('import.m017') + ' 4 ' + tr('import.m018') + ' fMP4 ' + tr('import.m019') + '</div></div>' +
       importTabBar() +
       '<div class="tab-panel' + (ui.importTabAnim ? ' tab-enter' : '') + '">' + panel + '</div>' +
-      '<p class="hint" style="margin-top:12px">' + tr('import.m023') + (state.settings.keepOriginal ? tr('import.m024') + ' ' + esc(storageLabel(storageById(state.settings.keepOriginalStorage))) : tr('import.m025')) + '。</p>' +
+      '<p class="hint" style="margin-top:12px">' + tr('import.m023') + (state.settings.keepOriginal ? tr('import.m024') + ' ' + esc(storageLabel(storageById(state.settings.keepOriginalStorage))) : tr('import.m025')) + endMark() + '</p>' +
       batchbarSlot(ui.importTab === 'incoming' ? 'incoming' : 'jobs');
     adminShell('import', content);
     ui.importTabAnim = false;
@@ -4743,7 +4794,9 @@
   }
 
   function bilingualLabel(key, en) {
-    return tr(key) + ' / ' + en;
+    var label = tr(key);
+    var lang = window.TMR_I18N && window.TMR_I18N.currentLang ? window.TMR_I18N.currentLang() : DEFAULT_LANG;
+    return lang === 'en' ? label : label + ' / ' + en;
   }
 
   function faviconSlotHTML(size, key, label) {
@@ -4774,7 +4827,7 @@
   function appearanceSection() {
     var ap = state.settings.appearance;
     var brandName = state.brand || DEFAULT_BRAND;
-    var languageDesc = tr('settings.m043', { brand: brandName }) + ' / Set the frontend page language to "' + brandName + '"';
+    var languageDesc = tr('settings.m043', { brand: brandName });
     var f = ap.font;
     var src = f.source;
     var fontControls = '';
@@ -4786,7 +4839,7 @@
         '<div class="field"><label for="font-file">' + tr('settings.m016') + '</label><input class="input" id="font-file" type="file" accept=".woff2,.woff,.ttf,.otf"></div>' +
         '<div class="field"><label for="font-family-local">' + tr('settings.m017') + '</label><input class="input" id="font-family-local" value="' + esc(f.family) + '"></div>' +
         '</div>' +
-        '<p class="hint">' + (f.fileName ? tr('settings.m018') + esc(f.fileName) : tr('settings.m019') + ' woff2、woff、ttf、otf，' + tr('settings.m020') + ' 5MB' + tr('settings.m021')) + '</p>';
+        '<p class="hint">' + (f.fileName ? tr('settings.m018') + esc(f.fileName) : tr('settings.m019') + ' ' + ['woff2', 'woff', 'ttf', 'otf'].join(listSep()) + commaSep() + tr('settings.m020') + ' 5MB' + tr('settings.m021')) + '</p>';
     } else {
       fontControls =
         '<div class="set-inline">' +
@@ -4797,18 +4850,18 @@
         '<button class="seg-btn' + (src === 'url' ? ' active' : '') + '" data-action="font-delivery" data-mode="url">' + tr('settings.m025') + ' URL</button>' +
         '<button class="seg-btn' + (src === 'mirror' ? ' active' : '') + '" data-action="font-delivery" data-mode="mirror">' + tr('settings.m026') + '</button>' +
         '</div>' +
-        '<p class="hint">' + tr('settings.m027') + ' Go ' + tr('settings.m028') + '</p>';
+        '<p class="hint">' + tr('settings.m027') + (isEnglish() ? ' ' : ' Go ') + tr('settings.m028') + '</p>';
     }
     return '<div class="card settings-section">' +
       '<div class="set-block"><h3>' + icon('globe') + bilingualLabel('settings.m041', 'Language') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + bilingualLabel('settings.m042', 'Display Language') + '</b><span>' + esc(languageDesc) + '</span></div>' +
-      '<select class="select" style="max-width:240px" data-setting="language"><option value="zh-CN"' + (state.settings.language === 'zh-CN' ? ' selected' : '') + '>' + tr('settings.m044') + '</option><option value="en" disabled>English（' + tr('settings.m045') + '</option></select>' +
+      '<select class="select" style="max-width:240px" data-setting="language"><option value="zh-CN"' + (state.settings.language === 'zh-CN' ? ' selected' : '') + '>' + tr('settings.m044') + '</option><option value="en"' + (state.settings.language === 'en' ? ' selected' : '') + '>English</option></select>' +
       '</div></div>' +
       '<div class="set-block"><h3>' + icon('type') + tr('settings.m029') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m030') + '</b><span>' + tr('settings.m031') + '</span></div><input class="input" style="max-width:300px" value="' + esc(state.brand) + '" data-brand></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('help') + tr('settings.m032') + '</h3>' +
-      '<div class="field"><label for="s-about">' + tr('settings.m033') + '</label><textarea class="input" id="s-about" rows="8" data-setting="aboutMarkdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('settings.m034') + ' Markdown，' + tr('settings.m035') + '</span></div>' +
+      '<div class="field"><label for="s-about">' + tr('settings.m033') + '</label><textarea class="input" id="s-about" rows="8" data-setting="aboutMarkdown">' + esc(state.settings.aboutMarkdown) + '</textarea><span class="hint">' + tr('settings.m034') + ' Markdown' + commaSep() + tr('settings.m035') + '</span></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('monitor') + tr('settings.m036') + '</h3>' +
       '<div class="seg">' +
@@ -5255,7 +5308,7 @@
           '<label class="sel-box"><input type="checkbox" data-sel-check="cleanup" data-sel-id="' + item.id + '"' + (checked ? ' checked' : '') + ' aria-label="' + tr('select.m001') + '"></label>' +
           '<div class="grow"><b>' + esc(item.title || item.trackId) + '</b>' +
           '<span style="display:block" class="dim">' + esc(item.objectKey || '-') + '</span>' +
-          '<span class="transfer-error">' + esc(item.lastError || '') + '</span></div>' +
+          '<span class="transfer-error">' + esc(localizeServerText(item.lastError) || '') + '</span></div>' +
           '<div class="set-actions"><button class="btn btn-sm" data-action="cleanup-retry" data-id="' + item.id + '">' + tr('settings.m207') + '</button>' +
           '<button class="btn btn-sm btn-danger" data-action="cleanup-force" data-id="' + item.id + '">' + tr('settings.m208') + '</button></div></div>';
       }).join('');
@@ -5310,7 +5363,7 @@
     if (type === 'local') type = 's3';
     var s3 = type !== 'webdav';
     openModal(
-      modalHead(isNew ? tr('settings.m114') : tr('settings.m115'), isNew ? 'id ' + tr('settings.m116') : 'id ' + tr('settings.m117') + ' ' + ui.storageEditId + '。') +
+      modalHead(isNew ? tr('settings.m114') : tr('settings.m115'), isNew ? 'id ' + tr('settings.m116') : 'id ' + tr('settings.m117') + ' ' + ui.storageEditId + endMark()) +
       '<div class="modal-body">' +
       '<div class="set-inline">' +
       '<div class="field"><label for="st-name">' + tr('settings.m118') + '</label><input class="input" id="st-name" value="' + esc(s.name) + '" placeholder="' + tr('settings.m119') + ' id"></div>' +
@@ -5476,7 +5529,7 @@
     ];
     return '<div class="card settings-section">' +
       '<div class="set-block about-hero">' +
-      '<div class="about-brand"><span class="about-mark">' + icon('radio') + '</span><div><h2>' + esc(state.brand) + '</h2><p>' + tr('settings.m161') + ' ' + APP_VERSION + '。</p></div></div>' +
+      '<div class="about-brand"><span class="about-mark">' + icon('radio') + '</span><div><h2>' + esc(state.brand) + '</h2><p>' + tr('settings.m161') + ' ' + APP_VERSION + endMark() + '</p></div></div>' +
       '<div class="set-actions"><a class="btn btn-sm btn-primary" href="' + REPO_URL + '" target="_blank" rel="noopener">' + icon('external') + tr('settings.m162') + '</a><button class="btn btn-sm" data-action="copy-repo">' + tr('settings.m163') + '</button><a class="btn btn-sm btn-ghost" href="' + REPO_URL + '/issues" target="_blank" rel="noopener">' + tr('settings.m164') + '</a></div>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('server') + tr('settings.m165') + '</h3>' +
@@ -5587,10 +5640,12 @@
         break;
       case 'setup-submit': setupSubmit(); break;
       case 'setup-lang':
-        state.settings.language = DEFAULT_LANG;
-        state.onboarding.step = 1;
-        save();
+        state.settings.language = el.getAttribute('data-lang') === 'en' ? 'en' : 'zh-CN';
+        ui.setupLang = state.settings.language;
         applyAppearance();
+        if (!ui.setupAccount) state.settings.aboutMarkdown = defaultAboutMarkdown();
+        state.onboarding.step = 1;
+        renderSetup();
         startSetupEnvCheck();
         break;
       case 'setup-next':
@@ -5987,7 +6042,7 @@
     }
     if (t.id === 'bg-file' && t.files && t.files[0]) {
       var file = t.files[0];
-      if (file.size > 16 * 1048576) { toast(tr('events.m024') + ' 16MB，' + tr('events.m025')); return; }
+      if (file.size > 16 * 1048576) { toast(tr('events.m024') + ' 16MB' + commaSep() + tr('events.m025')); return; }
       ui.bgFile = file;
       ui.bgDraft = URL.createObjectURL(file);
       renderBgModal();
@@ -5995,7 +6050,7 @@
     }
     if (t.id === 'font-file' && t.files && t.files[0]) {
       var ff = t.files[0];
-      if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB，' + tr('events.m027')); return; }
+      if (ff.size > 32 * 1048576) { toast(tr('events.m026') + ' 32MB' + commaSep() + tr('events.m027')); return; }
       ui.fontFile = ff;
       ui.fontDraft = ff.name;
       return;
@@ -6733,7 +6788,7 @@
       });
       await refreshPlaylists();
       closeModal();
-      var extra = res.skipped ? '，' + tr('playlists.m079', { n: res.skipped }) : '';
+      var extra = res.skipped ? commaSep() + tr('playlists.m079', { n: res.skipped }) : '';
       toast(tr('playlists.m038') + ' ' + (res.added || 0) + ' ' + tr('playlists.m039') + extra);
       render();
     } catch (e) { notifyError(e); }
@@ -7154,7 +7209,7 @@
     });
     openModal(
       retranscodeHead(tr('library.m200')) +
-      '<div class="modal-body"><p class="hint">' + esc(tr('library.m201', { names: names.join('、') })) + '</p></div>' +
+      '<div class="modal-body"><p class="hint">' + esc(tr('library.m201', { names: names.join(listSep()) })) + '</p></div>' +
       '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m045') + '</button><button class="btn btn-primary" data-action="retrans-queue-remove">' + tr('library.m202') + '</button></div>'
     );
   }
@@ -7303,7 +7358,7 @@
       delete ui.selected[t.id];
       ui.refsTrack = null;
       closeModal();
-      toast(tr('library.m048') + t.title + '」');
+      toast(tr('library.m048') + t.title + (isEnglish() ? '"' : '」'));
       render();
       maybeOpenRemoteCleanup();
     }).catch(function (e) { showErrorDetail(e); });
@@ -7414,7 +7469,7 @@
       closeModal();
       ui.importTab = 'jobs';
       ui.importTabAnim = true;
-      toast(tr('import.m028') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
+      toast(tr('import.m028b') + ' ' + (res.created || 0) + ' ' + tr('import.m029'));
       render();
     } catch (e) { notifyError(e); }
   }
@@ -7607,7 +7662,7 @@
     var stateText = row.querySelector('[data-upload-state]');
     if (bar) bar.style.width = pct + '%';
     if (label) label.textContent = pct + '%';
-    if (stateText) stateText.textContent = uploadStatusText(item) + (item.error ? '：' + item.error : '');
+    if (stateText) stateText.textContent = uploadStatusText(item) + (item.error ? (isEnglish() ? ': ' : '：') + localizeServerText(item.error) : '');
   }
 
   function setUploadSummary(text) {
@@ -7633,9 +7688,15 @@
           resolve(data);
           return;
         }
-        var err = new Error(data && data.error ? data.error.message : tr('import.m052'));
+        var code = data && data.error ? data.error.code : '';
+        var msg = data && data.error ? data.error.message : tr('import.m052');
+        if (code && isEnglish()) {
+          var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
+          if (translated) msg = translated;
+        }
+        var err = new Error(msg);
         err.status = xhr.status;
-        err.code = data && data.error ? data.error.code : '';
+        err.code = code;
         reject(err);
       };
       xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
@@ -7747,7 +7808,7 @@
       visible.map(listenerRow).join('') +
       (state.listenersCount > 5 ? '<button class="btn btn-sm listener-more" data-action="listeners-more">' + tr('settings.m180') + '</button>' : '') +
       '<p class="desc">' + tr('settings.m182') + '</p>' +
-      '<p class="desc">' + tr('settings.m144') + ' SQLite，' + tr('settings.m145') + '</p>' +
+      '<p class="desc">' + tr('settings.m144') + ' SQLite' + commaSep() + tr('settings.m145') + '</p>' +
       '</div>' +
       '<div class="set-block"><h3>' + icon('refresh') + tr('settings.m188') + '</h3>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m189') + '</b><span>' + tr('settings.m190') + '</span></div><button class="btn btn-sm btn-danger" data-action="factory-reset-open">' + tr('settings.m188') + '</button></div>' +
@@ -8099,7 +8160,7 @@
       '<b>' + esc(it.title || it.trackId) + '</b>' +
       '<span class="transfer-dir">' + esc(source) + ' → ' + esc(target) + '</span>' +
       '<span>' + transferKindLabel(it.kind) + ' / <span class="badge ' + transferStateClass(it.state) + '">' + transferStateLabel(it.state) + '</span>' + progress + '</span>' +
-      (it.lastError ? '<span class="transfer-error">' + esc(it.lastError) + '</span>' : '') +
+      (it.lastError ? '<span class="transfer-error">' + esc(localizeServerText(it.lastError)) + '</span>' : '') +
       '</div></div>';
   }
 
@@ -8439,7 +8500,7 @@
       ui.route = r;
       render();
     } catch (e) {
-      $('#app').innerHTML = '<div class="auth"><div class="auth-card card"><h1>无法连接服务</h1><p class="sub">' + esc(e.message || '') + '</p><p class="hint">请确认服务已启动，然后刷新页面。</p></div></div>';
+      $('#app').innerHTML = '<div class="auth"><div class="auth-card card"><h1>' + tr('app.m001') + '</h1><p class="sub">' + esc(e.message || '') + '</p><p class="hint">' + tr('app.m002') + '</p></div></div>';
     }
   }
 

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/csdeTR/tinymr/internal/settings"
@@ -131,6 +132,26 @@ func TestSetupLoginAccountFlow(t *testing.T) {
 	rec = postJSON(t, srv, "/api/admin/login", loginRequest{Username: "owner", Password: "newpassword"}, nil)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("login after change status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestSetupEnglishDefaultPageInfo(t *testing.T) {
+	srv := newTestServer(t)
+	rec := postJSON(t, srv, "/api/admin/setup", setupRequest{
+		Username: "admin",
+		Password: "tinyradio",
+		Brand:    "English Radio",
+		Language: "en",
+	}, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("setup status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cfg, err := settings.Load(context.Background(), srv.store.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Language != "en" || !strings.Contains(cfg.PageInfo, "How to listen") {
+		t.Fatalf("english setup settings = %+v", cfg)
 	}
 }
 
