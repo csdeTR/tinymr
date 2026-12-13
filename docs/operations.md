@@ -126,6 +126,8 @@ docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
 
 构建阶段与运行阶段的默认镜像与 compose 相同。升级时执行 `docker compose up -d --build`；进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
+仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`，手动触发也更新 `latest`；镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
+
 ### 3.3 反向代理
 
 服务只提供 HTTP。公网部署必须在前置反向代理终止 TLS，并把 `/`、`/admin` 及其子路径一并转发，直接路径的深链接依赖服务端回退到前端入口。默认 cookie 不设 `Secure`，以便本机 HTTP 调试；启用 HTTPS 后应在代理与浏览器侧确保只通过 HTTPS 访问。
