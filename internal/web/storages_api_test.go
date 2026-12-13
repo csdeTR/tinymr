@@ -134,6 +134,35 @@ func TestStorageDeleteChecksPendingAndTransfers(t *testing.T) {
 	}
 }
 
+func TestStorageDeleteChecksUnfinishedTransfers(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	addRemoteStorage(t, srv, admin, "remote")
+	ctx := context.Background()
+
+	if _, err := srv.store.DB.ExecContext(ctx, `INSERT INTO original_transfers
+		(track_id, kind, target_storage, target_key, state, created_at, updated_at)
+		VALUES ('t3', 'upload', 'remote', 'originals/t3/original.mp3', 'failed', 1, 1)`); err != nil {
+		t.Fatal(err)
+	}
+	req := jsonRequest("DELETE", "/api/admin/storages/remote", nil, admin)
+	res := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusConflict {
+		t.Fatalf("failed transfer delete status = %d body=%s", res.Code, res.Body.String())
+	}
+
+	if _, err := srv.store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'done' WHERE track_id = 't3'`); err != nil {
+		t.Fatal(err)
+	}
+	req = jsonRequest("DELETE", "/api/admin/storages/remote", nil, admin)
+	res = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusOK {
+		t.Fatalf("done transfer delete status = %d body=%s", res.Code, res.Body.String())
+	}
+}
+
 func TestMoveQueuesAllLocalTracks(t *testing.T) {
 	srv := newTestServer(t)
 	admin := setupAdmin(t, srv)

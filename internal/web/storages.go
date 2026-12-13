@@ -569,7 +569,8 @@ func (s *Server) storageReferenceCounts(ctx context.Context, id string) (int, in
 	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM pending_remote_deletes WHERE storage_id = ?`, id).Scan(&pending); err != nil {
 		return 0, 0, 0, err
 	}
-	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_transfers WHERE target_storage = ? OR source_storage = ?`, id, id).Scan(&transfers); err != nil {
+	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM original_transfers
+		WHERE (target_storage = ? OR source_storage = ?) AND state IN ('pending', 'running', 'failed')`, id, id).Scan(&transfers); err != nil {
 		return 0, 0, 0, err
 	}
 	return tracks, pending, transfers, nil

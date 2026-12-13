@@ -647,7 +647,7 @@ func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *
 	if !ok {
 		return catalog.Dir{}, false, catalog.ErrNotFound
 	}
-	if dir.System && name != dir.Name {
+	if dir.System && (name != dir.Name || !sameParent(dir.ParentID, parentID)) {
 		return catalog.Dir{}, false, catalog.ErrSystemDir
 	}
 	subtree, err := subtreeIDs(dirs, id)

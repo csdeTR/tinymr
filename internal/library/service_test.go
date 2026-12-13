@@ -141,6 +141,29 @@ func TestMoveAndMergeDirectories(t *testing.T) {
 	}
 }
 
+func TestMoveDirRejectsSystemDirParent(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, _ := setupLibrary(t)
+	defaultID, err := cat.DefaultDirID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	parent, err := cat.CreateDir(ctx, nil, "Parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.MoveDir(ctx, defaultID, "default", &parent.ID); !errors.Is(err, catalog.ErrSystemDir) {
+		t.Fatalf("system dir move error = %v", err)
+	}
+	dir, err := cat.Dir(ctx, defaultID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dir.ParentID != nil {
+		t.Fatalf("system dir parent = %v", *dir.ParentID)
+	}
+}
+
 func TestDeleteDirClearsImportJobs(t *testing.T) {
 	ctx := context.Background()
 	manager, cat, _ := setupLibrary(t)

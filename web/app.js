@@ -6745,7 +6745,7 @@
       '<div class="row" style="margin-top:6px"><button class="btn btn-sm" data-action="dir-new-child">' + icon('plus') + tr('library.m094') + '</button><span class="grow"></span>' + (dir.system ? '' : '<button class="btn btn-sm btn-danger" data-action="dir-delete-open">' + icon('trash') + tr('library.m095') + '</button>') + '</div>' +
       '<p class="hint" id="dir-modal-error" style="color:var(--danger);min-height:16px"></p>' +
       '</div>' +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button><button class="btn btn-primary" data-action="dir-move-save">' + tr('library.m146') + '</button></div>'
+      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('library.m065') + '</button>' + (dir.system ? '' : '<button class="btn btn-primary" data-action="dir-move-save">' + tr('library.m146') + '</button>') + '</div>'
     );
   }
 
