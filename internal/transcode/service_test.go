@@ -258,6 +258,50 @@ func TestOriginalOpsRejectActiveJob(t *testing.T) {
 	}
 }
 
+func TestRemoveOriginalKeepsUnrelatedParentFiles(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outside := t.TempDir()
+	original := filepath.Join(outside, "original.mp3")
+	if err := os.WriteFile(original, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(outside, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "outside", DirID: dir.ID, Title: "Outside", DurationMS: 1000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 1,
+		Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		LibraryPath: "default/outside", OriginalPath: original, OriginalKept: true,
+		OriginalStorage: "local", CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.RemoveOriginal(ctx, track.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(original); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("original still exists: %v", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("unrelated parent file was removed: %v", err)
+	}
+}
+
 func TestScanTargetDirAndTaskControls(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()

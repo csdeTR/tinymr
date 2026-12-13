@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -247,6 +248,17 @@ func (c *Catalog) UpdateOriginal(ctx context.Context, track Track) error {
 		return ErrNotFound
 	}
 	return nil
+}
+
+func OriginalDir(dataDir, trackID, originalPath string) string {
+	if originalPath == "" {
+		return ""
+	}
+	expected := filepath.Clean(filepath.Join(dataDir, "originals", trackID))
+	if filepath.Clean(filepath.Dir(originalPath)) != expected {
+		return ""
+	}
+	return expected
 }
 
 func (c *Catalog) SetRemoteSynced(ctx context.Context, id string, synced bool) error {

@@ -253,7 +253,7 @@ func (q *Queue) moveToLocal(ctx context.Context, cfg settings.Settings, transfer
 	}
 	if track.OriginalPath != "" && track.OriginalPath != dest {
 		_ = os.Remove(track.OriginalPath)
-		_ = os.Remove(filepath.Dir(track.OriginalPath))
+		q.removeOriginalDir(track.ID, track.OriginalPath)
 	}
 	q.cleanupOld(context.WithoutCancel(ctx), cfg, transfer)
 	q.markDoneRow(ctx, transfer.ID)
@@ -281,6 +281,12 @@ func copyFile(from, to string) error {
 		return closeErr
 	}
 	return nil
+}
+
+func (q *Queue) removeOriginalDir(trackID, originalPath string) {
+	if dir := catalog.OriginalDir(q.cfg.DataDir, trackID, originalPath); dir != "" {
+		_ = os.Remove(dir)
+	}
 }
 
 func (q *Queue) upload(ctx context.Context, client remote.Client, transfer Transfer, track catalog.Track) error {
@@ -414,7 +420,7 @@ func (q *Queue) migrate(ctx context.Context, cfg settings.Settings, targetClient
 	}
 	if track.OriginalPath != "" {
 		_ = os.Remove(track.OriginalPath)
-		_ = os.Remove(filepath.Dir(track.OriginalPath))
+		q.removeOriginalDir(track.ID, track.OriginalPath)
 	}
 	if transfer.CleanupStorage != "" && transfer.CleanupStorage != transfer.TargetStorage {
 		if err := sourceClient.Delete(context.WithoutCancel(ctx), transfer.CleanupKey); err != nil && !errors.Is(err, remote.ErrNotFound) {

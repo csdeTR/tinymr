@@ -284,7 +284,13 @@ func (m *Manager) stageTrackFiles(tracks []catalog.Track, trashRoot string) ([]m
 			return nil, err
 		}
 		if track.OriginalPath != "" {
-			if err := stage(filepath.Dir(track.OriginalPath), true); err != nil {
+			from := track.OriginalPath
+			isDir := false
+			if dir := catalog.OriginalDir(m.dataDir, track.ID, track.OriginalPath); dir != "" {
+				from = dir
+				isDir = true
+			}
+			if err := stage(from, isDir); err != nil {
 				m.rollbackStaged(staged)
 				return nil, err
 			}

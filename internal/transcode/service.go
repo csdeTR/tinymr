@@ -905,6 +905,12 @@ func (s *Service) setJobBitrate(ctx context.Context, id string, bitrate int) {
 	_, _ = s.store.DB.ExecContext(ctx, `UPDATE import_jobs SET bitrate = ?, updated_at = ? WHERE id = ?`, bitrate, time.Now().UnixMilli(), id)
 }
 
+func (s *Service) removeOriginalDir(trackID, originalPath string) {
+	if dir := catalog.OriginalDir(s.cfg.DataDir, trackID, originalPath); dir != "" {
+		_ = os.RemoveAll(dir)
+	}
+}
+
 func (s *Service) process(ctx context.Context, job Job) {
 	settingsValue, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
@@ -1061,7 +1067,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		}
 		hash, err := copyWithSHA(job.SourcePath, originalPath)
 		if err != nil {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 			if ctx.Err() != nil {
 				s.pauseCanceled(ctx, job)
 			} else {
@@ -1079,7 +1085,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	canonicalCreated := false
 	if ctx.Err() != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		s.pauseCanceled(ctx, job)
 		return
@@ -1091,7 +1097,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	})
 	if err != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		if ctx.Err() != nil {
 			s.pauseCanceled(ctx, job)
@@ -1103,7 +1109,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	segments, err := parsePlaylist(filepath.Join(tmpDir, "index.m3u8"))
 	if err != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		if ctx.Err() != nil {
 			s.pauseCanceled(ctx, job)
@@ -1114,7 +1120,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 	if ctx.Err() != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		s.pauseCanceled(ctx, job)
 		return
@@ -1134,7 +1140,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		}
 		hash, err := copyWithSHA(inputPath, dest)
 		if err != nil {
-			_ = os.RemoveAll(filepath.Dir(dest))
+			s.removeOriginalDir(trackID, dest)
 			s.fail(ctx, job, err)
 			return
 		}
@@ -1153,7 +1159,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	libraryDir := filepath.Join(s.cfg.DataDir, "library", filepath.FromSlash(libraryRel))
 	if err := os.MkdirAll(filepath.Dir(libraryDir), 0o755); err != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		s.fail(ctx, job, err)
 		return
@@ -1171,7 +1177,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 			_ = os.Rename(backup, libraryDir)
 		}
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		s.fail(ctx, job, err)
 		return
@@ -1182,7 +1188,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 			_ = os.Rename(backup, libraryDir)
 		}
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
-			_ = os.RemoveAll(filepath.Dir(originalPath))
+			s.removeOriginalDir(trackID, originalPath)
 		}
 		s.pauseCanceled(ctx, job)
 		return
@@ -1234,7 +1240,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 				_ = os.Rename(backup, libraryDir)
 			}
 			if canonicalCreated {
-				_ = os.RemoveAll(filepath.Dir(originalPath))
+				s.removeOriginalDir(trackID, originalPath)
 			}
 			switch {
 			case playheadErr != nil:
@@ -1254,7 +1260,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 				_ = os.Rename(backup, libraryDir)
 			}
 			if canonicalCreated {
-				_ = os.RemoveAll(filepath.Dir(originalPath))
+				s.removeOriginalDir(trackID, originalPath)
 			}
 			s.fail(ctx, job, err)
 			return
@@ -1271,7 +1277,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if err := s.catalog.CreateTrack(ctx, track); err != nil {
 			_ = os.RemoveAll(libraryDir)
 			if originalPath != "" {
-				_ = os.RemoveAll(filepath.Dir(originalPath))
+				s.removeOriginalDir(trackID, originalPath)
 			}
 			s.fail(ctx, job, err)
 			return

@@ -326,7 +326,9 @@ func (s *Service) RemoveOriginal(ctx context.Context, trackID string) (string, e
 	}
 	if oldPath != "" {
 		_ = os.Remove(oldPath)
-		_ = os.Remove(filepath.Dir(oldPath))
+		if dir := catalog.OriginalDir(s.cfg.DataDir, trackID, oldPath); dir != "" {
+			_ = os.Remove(dir)
+		}
 	}
 	warning := ""
 	if oldStorage != "" && oldStorage != "local" && oldKey != "" {
