@@ -43,10 +43,11 @@ go run ./cmd/tinymr
 ### Docker
 
 ```bash
+mkdir -p data
 docker compose up -d --build
 ```
 
-默认映射 `6044:6044`，数据保存在命名卷 `tinymr-data`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。已有镜像时可用 `docker compose -f docker-compose.image.yml up -d` 直接启动。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与卷权限见部署文档。
+默认映射 `6044:6044`，数据保存在项目目录的 `./data`。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。已有镜像时可用 `docker compose -f docker-compose.image.yml up -d` 直接启动，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 或手动触发 Docker image workflow 可发布到 GHCR。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口、时区与目录权限见部署文档。
 
 ## 文档
 

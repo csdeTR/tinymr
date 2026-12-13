@@ -1,7 +1,11 @@
-# 使用已构建镜像。先构建本地 tinymr:local，或设置 TINYMR_IMAGE 指向 GHCR 镜像。
+# 默认使用南京大学 GHCR 镜像；首次启动前先执行 mkdir -p data。
+# 可用 TINYMR_IMAGE 覆盖镜像，例如 ghcr.io/csdetr/tinymr:latest 或 tinymr:local。
 services:
   tinymr:
-    image: ${TINYMR_IMAGE:-tinymr:local}
+    # 官方 GHCR：ghcr.io/csdetr/tinymr:latest
+    # 本地构建：tinymr:local
+    image: ${TINYMR_IMAGE:-ghcr.nju.edu.cn/csdetr/tinymr:latest}
+    user: "${TINYMR_UID:-1000}:${TINYMR_GID:-1000}"
     ports:
       - "${TINYMR_PORT:-6044}:6044"
     environment:
@@ -10,9 +14,6 @@ services:
       TINYMR_TRUST_PROXY: ${TINYMR_TRUST_PROXY:-false}
       TINYMR_MAX_UPLOAD_MB: ${TINYMR_MAX_UPLOAD_MB:-1024}
     volumes:
-      - tinymr-data:/data
+      - ./data:/data
     restart: unless-stopped
     stop_grace_period: 30s
-
-volumes:
-  tinymr-data:

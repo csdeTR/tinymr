@@ -1,3 +1,4 @@
+# 首次启动前先执行 mkdir -p data，目录属主需与 TINYMR_UID 和 TINYMR_GID 一致。
 services:
   tinymr:
     build:
@@ -9,6 +10,7 @@ services:
         GOLANG_IMAGE: ${GOLANG_IMAGE:-golang:1.27.4-alpine}
         ALPINE_IMAGE: ${ALPINE_IMAGE:-alpine:3.23}
     image: tinymr:local
+    user: "${TINYMR_UID:-1000}:${TINYMR_GID:-1000}"
     ports:
       - "${TINYMR_PORT:-6044}:6044"
     environment:
@@ -20,7 +22,7 @@ services:
       TINYMR_TRUST_PROXY: ${TINYMR_TRUST_PROXY:-false}
       TINYMR_MAX_UPLOAD_MB: ${TINYMR_MAX_UPLOAD_MB:-1024}
     volumes:
-      - tinymr-data:/data
+      - ./data:/data
     restart: unless-stopped
     stop_grace_period: 30s
     security_opt:
@@ -36,6 +38,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-
-volumes:
-  tinymr-data:

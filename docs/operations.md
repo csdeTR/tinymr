@@ -69,13 +69,14 @@ sudo systemctl enable --now tinymr
 
 ### 3.2 Docker
 
-仓库提供 `Dockerfile` 与 `docker-compose.yml`，镜像基于 Alpine 3.23，包含 ffmpeg 8、ca-certificates 与 tzdata，以 UID 与 GID 均为 10001 的非 root 用户运行。
+仓库提供 `Dockerfile` 与 `docker-compose.yml`，镜像基于 Alpine 3.23，包含 ffmpeg 8、ca-certificates 与 tzdata。镜像默认以 UID 与 GID 均为 10001 的非 root 用户运行；compose 为了绑定 `./data`，默认以宿主 UID 与 GID 1000 运行。
 
 ```bash
+mkdir -p data
 docker compose up -d --build
 ```
 
-默认映射 `6044:6044`，数据保存在命名卷 `tinymr-data`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，首次访问完成初始化。查看状态与日志：
+默认映射 `6044:6044`，数据保存在项目目录的 `./data`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，首次访问完成初始化。查看状态与日志：
 
 ```bash
 docker compose ps
@@ -91,6 +92,9 @@ compose 支持以下环境变量：
 | `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error` |
 | `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP |
 | `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限 |
+| `TINYMR_UID` | `1000` | 容器运行 UID，需要匹配 `./data` 属主 |
+| `TINYMR_GID` | `1000` | 容器运行 GID，需要匹配 `./data` 属主 |
+| `TINYMR_IMAGE` | `ghcr.nju.edu.cn/csdetr/tinymr:latest` | 精简 compose 使用的镜像 |
 | `GOPROXY` | `https://goproxy.cn,direct` | 构建阶段 Go 模块代理，可改为其它可达代理 |
 | `GOLANG_IMAGE` | `golang:1.27.4-alpine` | 构建阶段基础镜像 |
 | `ALPINE_IMAGE` | `alpine:3.23` | 运行阶段基础镜像 |
@@ -106,22 +110,23 @@ docker compose up -d --build
 
 环境变量需要同时用于构建与启动，避免后续 `up --build` 又回到默认代理。
 
-健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，命名卷保留；`docker compose down -v` 会连同数据库、分片与本机原始文件一起删除，执行前必须确认。
+健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，`./data` 会保留；compose 没有 Docker 卷，`down -v` 也不会删除宿主目录。旧版若使用过命名卷 `tinymr-data`，切换到 `./data` 前先把该卷内容复制到宿主目录；新版 compose 不再读取该卷。
 
-默认使用命名卷，不要直接把宿主目录挂到 `/data` 而不处理权限。改用 bind mount 时，先创建目录并把属主改为 `10001:10001`，否则非 root 进程无法写入：
+两份 compose 都直接绑定 `./data:/data`。首次启动前先执行 `mkdir -p data`，目录属主需要与 `TINYMR_UID` 和 `TINYMR_GID` 一致。默认值为 1000，常见单用户 Linux 无需修改；宿主 UID 不是 1000 时用环境变量覆盖：
 
 ```bash
-mkdir -p /srv/tinymr-data
-sudo chown -R 10001:10001 /srv/tinymr-data
+TINYMR_UID=$(id -u) TINYMR_GID=$(id -g) docker compose up -d
 ```
 
-然后在 compose 中把 `tinymr-data:/data` 改为 `/srv/tinymr-data:/data`。数据目录权限为 0700，数据库包含明文远端密钥，备份与访问都应按私有数据处理。
+数据目录权限为 0700，数据库包含明文远端密钥，备份与访问都应按私有数据处理。
 
 仍然可以直接运行镜像：
 
 ```bash
+mkdir -p data
 docker build -t tinymr .
-docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
+docker run -d --name tinymr -p 6044:6044 \
+  --user "$(id -u):$(id -g)" -v "$PWD/data:/data" tinymr
 ```
 
 已有构建好的镜像时，可以用精简 compose 直接启动，不需要构建参数：
@@ -130,15 +135,14 @@ docker run -d --name tinymr -p 6044:6044 -v tinymr-data:/data tinymr
 docker compose -f docker-compose.image.yml up -d
 ```
 
-默认使用本地 `tinymr:local`。使用 GHCR 镜像时，先登录并指定镜像名：
+默认使用 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。文件内以注释列出官方 GHCR 与本地镜像，也可以用 `TINYMR_IMAGE` 覆盖：
 
 ```bash
-docker login ghcr.io
-TINYMR_IMAGE=ghcr.io/<owner>/tinymr:latest \
+TINYMR_IMAGE=ghcr.io/csdetr/tinymr:latest \
 docker compose -f docker-compose.image.yml up -d
 ```
 
-精简 compose 依赖镜像内已有的监听地址、数据目录、配置路径与健康检查，只覆盖端口、时区、日志级别、代理信任与上传上限。它与构建版使用相同的命名卷，切换前先停止原容器。
+私有 GHCR 包需要先 `docker login ghcr.io`。NJU 镜像源适用于可公开拉取的镜像。精简 compose 依赖镜像内已有的监听地址、数据目录、配置路径与健康检查，只覆盖端口、时区、日志级别、代理信任与上传上限。两份 compose 都使用 `./data`，切换前先停止原容器。
 
 构建阶段与运行阶段的默认镜像与 compose 相同。升级时执行 `docker compose up -d --build`；进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
