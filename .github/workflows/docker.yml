@@ -109,12 +109,14 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          if [ "$(git cat-file -t "$tag" 2>/dev/null || true)" != "tag" ]; then
+          notes_ref="refs/tags/release-notes-${tag}"
+          git fetch --force --no-tags origin "+refs/tags/${tag}:${notes_ref}"
+          if [ "$(git cat-file -t "$notes_ref" 2>/dev/null || true)" != "tag" ]; then
             echo "::error::tag ${tag} must be annotated with release notes"
             exit 1
           fi
           notes="$(mktemp)"
-          git for-each-ref "refs/tags/${tag}" --format='%(contents)' > "$notes"
+          git for-each-ref "$notes_ref" --format='%(contents)' > "$notes"
           if [ ! -s "$notes" ]; then
             echo "::error::tag ${tag} has no annotation"
             exit 1
