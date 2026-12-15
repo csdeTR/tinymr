@@ -383,12 +383,12 @@ func TestRetranscodeDirCoversAllPages(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	created, err := svc.RetranscodeDirBitrate(ctx, dir.ID, 0)
+	queued, skipped, err := svc.RetranscodeDirBitrate(ctx, dir.ID, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if created != 501 {
-		t.Fatalf("created = %d", created)
+	if queued != 501 || skipped != 0 {
+		t.Fatalf("queued = %d skipped = %d", queued, skipped)
 	}
 	var jobs int
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs`).Scan(&jobs); err != nil {

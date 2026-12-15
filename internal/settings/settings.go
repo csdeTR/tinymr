@@ -93,28 +93,30 @@ type OriginalsColumns struct {
 }
 
 type Settings struct {
-	Brand               string           `json:"brand"`
-	PageInfo            string           `json:"pageInfo"`
-	Language            string           `json:"language"`
-	Timezone            string           `json:"timezone"`
-	Bitrate             int              `json:"bitrate"`
-	CacheSeconds        int              `json:"cacheSeconds"`
-	CacheExtended       bool             `json:"cacheExtended"`
-	CacheMode           string           `json:"cacheMode"`
-	PlayPasswordOn      bool             `json:"playPasswordOn"`
-	AutoShuffle         bool             `json:"autoShuffle"`
-	KeepOriginal        bool             `json:"keepOriginal"`
-	KeepOriginalStorage string           `json:"keepOriginalStorage"`
-	DisplayOrder        string           `json:"displayOrder"`
-	LibraryColumns      LibraryColumns   `json:"libraryColumns"`
-	OriginalsColumns    OriginalsColumns `json:"originalsColumns"`
-	Motion              bool             `json:"motion"`
-	ShowAdmin           bool             `json:"showAdmin"`
-	IdleWakePx          int              `json:"idleWakePx"`
-	SidebarWidth        int              `json:"sidebarWidth"`
-	Dock                Dock             `json:"dock"`
-	Appearance          Appearance       `json:"appearance"`
-	Storages            []Storage        `json:"storages"`
+	Brand                     string           `json:"brand"`
+	PageInfo                  string           `json:"pageInfo"`
+	Language                  string           `json:"language"`
+	Timezone                  string           `json:"timezone"`
+	Bitrate                   int              `json:"bitrate"`
+	CacheSeconds              int              `json:"cacheSeconds"`
+	CacheExtended             bool             `json:"cacheExtended"`
+	CacheMode                 string           `json:"cacheMode"`
+	PlayPasswordOn            bool             `json:"playPasswordOn"`
+	AutoShuffle               bool             `json:"autoShuffle"`
+	ShuffleResetOnQueueChange bool             `json:"shuffleResetOnQueueChange"`
+	ShuffleAfter              int              `json:"shuffleAfter"`
+	KeepOriginal              bool             `json:"keepOriginal"`
+	KeepOriginalStorage       string           `json:"keepOriginalStorage"`
+	DisplayOrder              string           `json:"displayOrder"`
+	LibraryColumns            LibraryColumns   `json:"libraryColumns"`
+	OriginalsColumns          OriginalsColumns `json:"originalsColumns"`
+	Motion                    bool             `json:"motion"`
+	ShowAdmin                 bool             `json:"showAdmin"`
+	IdleWakePx                int              `json:"idleWakePx"`
+	SidebarWidth              int              `json:"sidebarWidth"`
+	Dock                      Dock             `json:"dock"`
+	Appearance                Appearance       `json:"appearance"`
+	Storages                  []Storage        `json:"storages"`
 
 	// 旧页面仍会发送资料库列设置，解码后直接丢弃，避免升级后保存设置报错。
 	LegacyLibraryDisplay json.RawMessage `json:"libraryDisplay,omitempty"`
@@ -122,24 +124,26 @@ type Settings struct {
 
 func Default() Settings {
 	return Settings{
-		Brand:               "Tiny MusicRadio",
-		PageInfo:            defaultPageInfo,
-		Language:            "zh-CN",
-		Timezone:            "UTC",
-		Bitrate:             128,
-		CacheSeconds:        180,
-		CacheMode:           "deferred",
-		PlayPasswordOn:      false,
-		AutoShuffle:         true,
-		KeepOriginal:        false,
-		KeepOriginalStorage: "local",
-		DisplayOrder:        "stacked",
-		LibraryColumns:      LibraryColumns{Version: 3, Artist: true, Album: true, Bitrate: true, Duration: true},
-		OriginalsColumns:    OriginalsColumns{Version: 1, FileName: true, Artist: true, Album: true, Size: true, AddedAt: true},
-		Motion:              true,
-		ShowAdmin:           true,
-		IdleWakePx:          500,
-		SidebarWidth:        224,
+		Brand:                     "Tiny MusicRadio",
+		PageInfo:                  defaultPageInfo,
+		Language:                  "zh-CN",
+		Timezone:                  "UTC",
+		Bitrate:                   128,
+		CacheSeconds:              180,
+		CacheMode:                 "deferred",
+		PlayPasswordOn:            false,
+		AutoShuffle:               true,
+		ShuffleResetOnQueueChange: true,
+		ShuffleAfter:              0,
+		KeepOriginal:              false,
+		KeepOriginalStorage:       "local",
+		DisplayOrder:              "stacked",
+		LibraryColumns:            LibraryColumns{Version: 3, Artist: true, Album: true, Bitrate: true, Duration: true},
+		OriginalsColumns:          OriginalsColumns{Version: 1, FileName: true, Artist: true, Album: true, Size: true, AddedAt: true},
+		Motion:                    true,
+		ShowAdmin:                 true,
+		IdleWakePx:                500,
+		SidebarWidth:              224,
 		Dock: Dock{
 			AlwaysActive: false,
 			Active:       DockState{BgAlpha: 0.72, Alpha: 1, Scale: 1},
@@ -367,6 +371,9 @@ func (s Settings) Validate() error {
 	}
 	if !oneOf(s.DisplayOrder, "stacked", "artist-title", "title-artist", "title-only") {
 		return errors.New("invalid display_order")
+	}
+	if s.ShuffleAfter < 0 || s.ShuffleAfter > 9999 {
+		return errors.New("shuffle_after must be between 0 and 9999")
 	}
 	if s.LibraryColumns.Version != 3 {
 		return errors.New("invalid library_columns version")

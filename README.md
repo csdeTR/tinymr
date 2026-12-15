@@ -17,6 +17,22 @@
 
 功能细节与接口见 [docs/design.md](docs/design.md)。
 
+## 功能亮点
+
+### 缓存流与断网续播
+
+想象一下，当你出门在外时，难免会短暂进入电梯、地下室等场景；或者通过 Cloudflare Tunnel、Tailscale DERP等跨地域中继连接到 Tiny MusicRadio，可能会出现高延迟+高丢包场景，极端时还会短时间中断，实时流极有可能短时空白、跳段、无声中断，相比新闻电台，这类影响在音乐电台会被放大数倍。
+
+缓存流则是落后实时流180秒（默认），并提前把未来180秒的内容下载到本地，以解决高丢包时可能出现的卡顿问题。断网时用本地缓存继续播放，在缓存内容耗尽前恢复网络，就会自动"接上"。浏览器只保留当前需要的一段，暂停或切回实时流后会清理。只要平均网速覆盖音频比特率，一般就不会出现上面提到的卡顿问题。
+
+![缓存流落后实时流 180 秒，提前下载并在断网时继续播放的示意图](docs/assets/cache-stream.png)
+
+详见 [docs/design.md](docs/design.md) 的「6.4 实时流与缓存流」与「8.1 播放页」。
+
+### 原始文件备份
+
+转码后的音频用于播放，原始文件是上传时的原件。开启原始文件保存后，原件与播放文件分开保存，可以放在本机或远端存储（S3 兼容、WebDAV）。需要更换比特率重新转码或播放文件损坏时，可以从原件重新生成，不必重新上传；原件放在远端时，即使本机数据丢失也仍可取回。原件的存放位置可随时在本机与远端之间迁移，迁移在后台排队，失败会自动重试并留下记录供处理，删除曲目时远端清理失败也会单独列出，不影响其他内容。详见 [docs/design.md](docs/design.md) 的「5 导入与转码」与「10 远端存储」。
+
 ## 环境要求
 
 - 构建：Go 1.27.4，`go.mod` 已声明 toolchain，首次构建会自动下载。
@@ -25,20 +41,22 @@
 
 ## 快速开始
 
-复制配置模板后启动：
+从 [Releases](https://github.com/csdeTR/tinymr/releases) 下载对应平台的 `tinymr-v<版本>-<os>-<arch>.zip`，解压后得到单个二进制（Unix 为 `tinymr`，Windows 为 `tinymr.exe`）与 `LICENSE`。把二进制放在单独目录后直接运行：
 
 ```bash
-cp config.conf.example config.conf
-./start.sh
+./tinymr
 ```
 
-脚本读取同目录 `config.conf`，构建到 `.build/tinymr` 后启动，默认监听 `0.0.0.0:6044`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。
+首次启动会在二进制所在目录生成 `data/config.json` 与 `data/` 数据目录，默认监听 `0.0.0.0:6044`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。可用参数包括 `-h`/`--help`、`-config`、`--reset` 与 `--reset-access`，配置优先级为默认值、JSON、`TINYMR_*` 环境变量，详见 [部署与运维](docs/operations.md)。
 
-也可以直接运行：
+也可以从源码构建后运行：
 
 ```bash
-go run ./cmd/tinymr
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
+./tinymr
 ```
+
+`go run ./cmd/tinymr` 生成的临时二进制不在项目目录内，调试时需要显式设置 `TINYMR_DATA_DIR`，或使用上面的构建命令。
 
 ### Docker
 
@@ -52,15 +70,7 @@ docker compose up -d
 
 地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。
 
-也可以从 [Releases](https://github.com/csdeTR/tinymr/releases) 下载 `tinymr-<版本>.zip`。运行时包只含 compose、README、LICENSE 与运维文档，不含源码、测试与原型。解压后执行：
-
-```bash
-cd tinymr-<版本>
-mkdir -p data
-docker compose -f docker-compose-runner.yml up -d
-```
-
-上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。服务端时区在初始化或管理页设置，不通过容器环境变量配置。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 会构建并发布镜像、创建带运行时 zip 的 Release；手动触发 workflow 只更新镜像。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口与目录权限见部署文档。
+上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。服务端时区在初始化或管理页设置，不通过容器环境变量配置。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 会构建并发布镜像、创建包含各平台预编译二进制 zip 的 Release；手动触发 workflow 只更新镜像。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口与目录权限见部署文档。
 
 ## 文档
 

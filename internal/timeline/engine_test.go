@@ -94,21 +94,6 @@ func TestPlaybackTransitionsPauseStop(t *testing.T) {
 		t.Fatalf("history: %+v", history)
 	}
 
-	if err := e.Pause(ctx); err != nil {
-		t.Fatal(err)
-	}
-	*clock = clock.Add(30 * time.Second)
-	status, err = e.Status(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status.Current.PositionMS < 900 || status.Current.PositionMS > 1100 {
-		t.Fatalf("pause did not freeze position: %+v", status.Current)
-	}
-
-	if err := e.Play(ctx); err != nil {
-		t.Fatal(err)
-	}
 	if err := e.Stop(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -211,6 +196,119 @@ func TestRefreshCurrentKeepsPlaybackPosition(t *testing.T) {
 	}
 	if e.current == nil || e.current.track.LibraryPath != "default/moved" {
 		t.Fatalf("current snapshot not refreshed: %+v", e.current)
+	}
+}
+
+func TestShuffleIntervalResetAndQueueChangeToggle(t *testing.T) {
+	ctx := context.Background()
+	e, _, st, clock := setupEngine(t, "deferred", 60)
+	cfg := settings.Default()
+	cfg.CacheMode = "deferred"
+	cfg.CacheSeconds = 60
+	cfg.AutoShuffle = true
+	cfg.ShuffleAfter = 2
+	cfg.ShuffleResetOnQueueChange = false
+	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(13 * time.Second)
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 1 {
+		t.Fatalf("shuffle count after first transition = %d", status.ShuffleCount)
+	}
+	orderBefore := []string{}
+	for _, item := range status.Queue {
+		orderBefore = append(orderBefore, item.TrackID)
+	}
+	if err := e.ResetShuffleCount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 0 || status.Current.TrackID == "" || !status.Current.Playing {
+		t.Fatalf("reset shuffle state = count:%d current:%+v", status.ShuffleCount, status.Current)
+	}
+	if len(status.Queue) != len(orderBefore) {
+		t.Fatalf("reset changed queue: %+v", status.Queue)
+	}
+	for i := range orderBefore {
+		if status.Queue[i].TrackID != orderBefore[i] {
+			t.Fatalf("reset reordered queue: before=%v after=%+v", orderBefore, status.Queue)
+		}
+	}
+	*clock = clock.Add(13 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 1 {
+		t.Fatalf("shuffle count after reset transition = %d", status.ShuffleCount)
+	}
+	if _, err := e.AppendTracks(ctx, []string{"a"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 1 {
+		t.Fatalf("queue change reset while disabled: count=%d", status.ShuffleCount)
+	}
+	cfg.ShuffleResetOnQueueChange = true
+	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.AppendTracks(ctx, []string{"b"}); err != nil {
+		t.Fatal(err)
+	}
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 0 {
+		t.Fatalf("queue change reset while enabled: count=%d", status.ShuffleCount)
+	}
+	*clock = clock.Add(13 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 1 {
+		t.Fatalf("shuffle count before configured threshold = %d", status.ShuffleCount)
+	}
+	*clock = clock.Add(13 * time.Second)
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 0 {
+		t.Fatalf("shuffle count after configured threshold = %d", status.ShuffleCount)
+	}
+}
+
+func TestResetShuffleCountEmptyState(t *testing.T) {
+	ctx := context.Background()
+	e, _, _, _ := setupEngine(t, "deferred", 60)
+	if err := e.ResetShuffleCount(ctx); err != nil {
+		t.Fatal(err)
+	}
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.ShuffleCount != 0 || status.Current.TrackID != "" {
+		t.Fatalf("empty reset state = %+v", status)
 	}
 }
 
@@ -375,7 +473,7 @@ func setupDurationEngine(t *testing.T, cacheMode string, cacheSeconds int, durat
 		t.Fatal(err)
 	}
 	now := time.Unix(1_800_000_000, 0)
-	for _, id := range []string{"a", "b", "c"} {
+	for _, id := range []string{"a", "b", "c", "d"} {
 		duration := durations[id]
 		if duration == 0 {
 			continue

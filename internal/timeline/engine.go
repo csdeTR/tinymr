@@ -14,10 +14,24 @@ import (
 )
 
 var (
-	ErrNoCurrent     = errors.New("no current track")
-	ErrQueueEmpty    = errors.New("queue is empty")
-	ErrCacheNotReady = errors.New("cache stream is not ready")
+	ErrNoCurrent          = errors.New("no current track")
+	ErrQueueEmpty         = errors.New("queue is empty")
+	ErrCacheNotReady      = errors.New("cache stream is not ready")
+	ErrResumeUnavailable  = errors.New("resume history is unavailable")
+	ErrTrackInCacheWindow = errors.New("track is in the active cache window")
 )
+
+type ResumeUnavailableError struct {
+	WindowFirstSeq int64
+}
+
+func (e *ResumeUnavailableError) Error() string {
+	return ErrResumeUnavailable.Error()
+}
+
+func (e *ResumeUnavailableError) Unwrap() error {
+	return ErrResumeUnavailable
+}
 
 type Current struct {
 	TrackID      string `json:"trackId"`
@@ -313,7 +327,7 @@ func (e *Engine) finishCurrentLocked(ctx context.Context, boundary time.Time) {
 	}
 	old.shuffleCount++
 	cfg, _ := settings.Load(ctx, e.db)
-	if cfg.AutoShuffle && len(queue) > 1 && old.shuffleCount >= len(queue) {
+	if cfg.AutoShuffle && len(queue) > 1 && old.shuffleCount >= shuffleInterval(cfg.ShuffleAfter, len(queue)) {
 		rand.Shuffle(len(queue), func(i, j int) { queue[i], queue[j] = queue[j], queue[i] })
 		old.shuffleCount = 0
 	}
@@ -554,6 +568,22 @@ func (e *Engine) cacheTargetLocked(ctx context.Context, cfg settings.Settings, n
 		return nil, need, err
 	}
 	defer rows.Close()
+	var fallbackID string
+	var fallbackSeq int64
+	fallback := func(needMS int64) (*CachePosition, int64, error) {
+		if fallbackID == "" {
+			return nil, needMS, nil
+		}
+		track, err := e.catalog.Track(ctx, fallbackID)
+		if err != nil {
+			fallbackID = ""
+			return nil, needMS, nil
+		}
+		return &CachePosition{
+			TrackID: track.ID, Title: track.Title, Artist: track.Artist, Album: track.Album,
+			OffsetMS: 0, BehindMS: delay, Degraded: true, seqBase: fallbackSeq,
+		}, needMS, nil
+	}
 	for rows.Next() {
 		var trackID string
 		var duration, seqBase int64
@@ -562,24 +592,106 @@ func (e *Engine) cacheTargetLocked(ctx context.Context, cfg settings.Settings, n
 			return nil, need, err
 		}
 		if deleted != 0 {
-			return nil, need, nil
+			return fallback(need)
 		}
 		if need <= duration {
 			track, err := e.catalog.Track(ctx, trackID)
 			if err != nil {
-				return nil, need, nil
+				return fallback(need)
 			}
 			return &CachePosition{
 				TrackID: track.ID, Title: track.Title, Artist: track.Artist, Album: track.Album,
 				OffsetMS: duration - need, BehindMS: delay, seqBase: seqBase,
 			}, 0, nil
 		}
+		fallbackID = trackID
+		fallbackSeq = seqBase
 		need -= duration
 	}
 	if err := rows.Err(); err != nil {
 		return nil, need, err
 	}
 	return nil, need, nil
+}
+
+func cacheWindowTracksLocked(ctx context.Context, db *sql.DB, current *currentState, cfg settings.Settings, now time.Time) (map[string]bool, error) {
+	tracks := make(map[string]bool)
+	if current == nil {
+		return tracks, nil
+	}
+	tracks[current.track.ID] = true
+	delay := int64(cfg.CacheSeconds) * 1000
+	if delay <= 0 {
+		return tracks, nil
+	}
+	position := current.positionMS
+	if current.playing {
+		position += now.Sub(current.anchor).Milliseconds()
+	}
+	if position >= delay {
+		return tracks, nil
+	}
+	need := delay - position
+	rows, err := db.QueryContext(ctx, `SELECT track_id, duration_ms FROM timeline_items
+		WHERE seq_base < ? ORDER BY seq_base DESC LIMIT 5000`, current.mediaSeq)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var trackID string
+		var duration int64
+		if err := rows.Scan(&trackID, &duration); err != nil {
+			return nil, err
+		}
+		tracks[trackID] = true
+		if need <= duration {
+			break
+		}
+		need -= duration
+	}
+	return tracks, rows.Err()
+}
+
+func (e *Engine) TrackInCacheWindow(ctx context.Context, trackID string) (bool, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureLoadedLocked(ctx); err != nil {
+		return false, err
+	}
+	now := e.now()
+	e.advanceLocked(ctx, now)
+	cfg, err := settings.Load(ctx, e.db)
+	if err != nil {
+		return false, err
+	}
+	tracks, err := cacheWindowTracksLocked(ctx, e.db, e.current, cfg, now)
+	if err != nil {
+		return false, err
+	}
+	return tracks[trackID], nil
+}
+
+func (e *Engine) ReplaceAudioIfOutsideCacheWindow(ctx context.Context, trackID string, replace func() error) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureLoadedLocked(ctx); err != nil {
+		return err
+	}
+	now := e.now()
+	e.advanceLocked(ctx, now)
+	cfg, err := settings.Load(ctx, e.db)
+	if err != nil {
+		return err
+	}
+	tracks, err := cacheWindowTracksLocked(ctx, e.db, e.current, cfg, now)
+	if err != nil {
+		return err
+	}
+	if tracks[trackID] {
+		return ErrTrackInCacheWindow
+	}
+	return replace()
 }
 
 func (e *Engine) Status(ctx context.Context) (Status, error) {
@@ -643,7 +755,7 @@ func (e *Engine) AppendTracks(ctx context.Context, trackIDs []string) (int, erro
 		if err := e.writeQueueLocked(ctx, queue); err != nil {
 			return 0, err
 		}
-		e.resetShuffleLocked(ctx)
+		e.resetShuffleForQueueChangeLocked(ctx)
 	}
 	return added, nil
 }
@@ -685,7 +797,7 @@ func (e *Engine) appendPlaylistItems(ctx context.Context, items []catalog.Playli
 	if err := e.writeQueueLocked(ctx, queue); err != nil {
 		return 0, err
 	}
-	e.resetShuffleLocked(ctx)
+	e.resetShuffleForQueueChangeLocked(ctx)
 	return len(items), nil
 }
 
@@ -715,7 +827,7 @@ func (e *Engine) ReplaceQueue(ctx context.Context, items []QueueItem) error {
 	if err := e.writeQueueLocked(ctx, items); err != nil {
 		return err
 	}
-	e.resetShuffleLocked(ctx)
+	e.resetShuffleForQueueChangeLocked(ctx)
 	return nil
 }
 
@@ -757,6 +869,39 @@ func (e *Engine) resetShuffleLocked(ctx context.Context) {
 		e.current.shuffleCount = 0
 	}
 	e.persistLocked(ctx)
+}
+
+func (e *Engine) resetShuffleForQueueChangeLocked(ctx context.Context) {
+	cfg, err := settings.Load(ctx, e.db)
+	if err != nil {
+		slog.Error("load shuffle settings", "error", err)
+		e.resetShuffleLocked(ctx)
+		return
+	}
+	if cfg.ShuffleResetOnQueueChange {
+		e.resetShuffleLocked(ctx)
+	}
+}
+
+func shuffleInterval(configured, queueLen int) int {
+	if configured > 0 {
+		return configured
+	}
+	return queueLen
+}
+
+func (e *Engine) ResetShuffleCount(ctx context.Context) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if err := e.ensureLoadedLocked(ctx); err != nil {
+		return err
+	}
+	e.advanceLocked(ctx, e.now())
+	if e.current != nil {
+		e.current.shuffleCount = 0
+	}
+	e.persistLocked(ctx)
+	return nil
 }
 
 func (e *Engine) Play(ctx context.Context) error {
@@ -818,57 +963,38 @@ func (e *Engine) Play(ctx context.Context) error {
 	return nil
 }
 
-func (e *Engine) Pause(ctx context.Context) error {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if err := e.ensureLoadedLocked(ctx); err != nil {
-		return err
-	}
-	now := e.now()
-	e.advanceLocked(ctx, now)
-	if e.current == nil {
-		return ErrNoCurrent
-	}
-	if e.current.playing {
-		position := e.current.positionMS + now.Sub(e.current.anchor).Milliseconds()
-		if position > e.current.track.DurationMS {
-			position = e.current.track.DurationMS
-		}
-		e.current.positionMS = position
-		e.current.playing = false
-		e.current.anchor = now
-	}
-	e.lastTick = now
-	e.persistLocked(ctx)
-	return nil
+func (e *Engine) Stop(ctx context.Context) error {
+	_, err := e.StopWithReport(ctx)
+	return err
 }
 
-func (e *Engine) Stop(ctx context.Context) error {
+func (e *Engine) StopWithReport(ctx context.Context) (bool, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if err := e.ensureLoadedLocked(ctx); err != nil {
-		return err
+		return false, err
 	}
 	now := e.now()
 	e.advanceLocked(ctx, now)
-	if e.current != nil {
+	stopped := e.current != nil
+	if stopped {
 		queue, err := e.queueLocked(ctx)
 		if err != nil {
-			return err
+			return false, err
 		}
 		queue = append(queue, QueueItem{
 			TrackID: e.current.track.ID, Title: e.current.title, Artist: e.current.artist, Album: e.current.album,
 			DurationMS: e.current.track.DurationMS,
 		})
 		if err := e.writeQueueLocked(ctx, queue); err != nil {
-			return err
+			return false, err
 		}
 	}
 	e.current = nil
 	e.clearTimelineLocked(ctx)
 	e.lastTick = now
 	e.persistLocked(ctx)
-	return nil
+	return stopped, nil
 }
 
 func (e *Engine) fastForwardLocked(ctx context.Context, mediaMS int64, now time.Time) error {

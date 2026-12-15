@@ -38,6 +38,39 @@ func TestLoadEnvironmentOverride(t *testing.T) {
 	}
 }
 
+func TestLoadWithBaseResolvesRelativeDataDir(t *testing.T) {
+	base := t.TempDir()
+	path := filepath.Join(base, "data", "config.json")
+	cfg, err := LoadWithBase("", base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(base, "data")
+	if cfg.DataDir != want {
+		t.Fatalf("DataDir = %q, want %q", cfg.DataDir, want)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("TINYMR_DATA_DIR", "custom")
+	cfg, err = LoadWithBase(path, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DataDir != filepath.Join(base, "custom") {
+		t.Fatalf("env relative DataDir = %q", cfg.DataDir)
+	}
+	absolute := filepath.Join(base, "absolute")
+	t.Setenv("TINYMR_DATA_DIR", absolute)
+	cfg, err = LoadWithBase(path, base)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.DataDir != absolute {
+		t.Fatalf("env absolute DataDir = %q", cfg.DataDir)
+	}
+}
+
 func TestEnsureDirsRestrictsPermissions(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("permissions are not enforced on windows")

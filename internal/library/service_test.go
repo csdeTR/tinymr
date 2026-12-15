@@ -141,6 +141,46 @@ func TestMoveAndMergeDirectories(t *testing.T) {
 	}
 }
 
+func TestDirectoryRootParentConstraints(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, _ := setupLibrary(t)
+	defaultID, err := cat.DefaultDirID(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cat.CreateChildDir(ctx, nil, "bad-root"); !errors.Is(err, catalog.ErrParentRequired) {
+		t.Fatalf("root child create error = %v", err)
+	}
+	missing := int64(99999)
+	if _, err := cat.CreateChildDir(ctx, &missing, "bad-parent"); !errors.Is(err, catalog.ErrParentInvalid) {
+		t.Fatalf("missing parent create error = %v", err)
+	}
+	nested, err := cat.CreateChildDir(ctx, &defaultID, "nested")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := manager.MoveDir(ctx, nested.ID, "nested", nil); !errors.Is(err, catalog.ErrParentRequired) {
+		t.Fatalf("nested move to root error = %v", err)
+	}
+	if _, _, err := manager.MoveDir(ctx, nested.ID, "nested", &missing); !errors.Is(err, catalog.ErrParentInvalid) {
+		t.Fatalf("missing parent move error = %v", err)
+	}
+	legacyRoot, err := cat.CreateDir(ctx, nil, "legacy-root")
+	if err != nil {
+		t.Fatal(err)
+	}
+	renamed, _, err := manager.MoveDir(ctx, legacyRoot.ID, "legacy-renamed", nil)
+	if err != nil {
+		t.Fatalf("legacy root rename: %v", err)
+	}
+	if renamed.Path != "legacy-renamed" {
+		t.Fatalf("legacy root path = %q", renamed.Path)
+	}
+	if _, _, err := manager.MoveDir(ctx, legacyRoot.ID, "legacy-renamed", &defaultID); err != nil {
+		t.Fatalf("legacy root move under default: %v", err)
+	}
+}
+
 func TestMoveDirRejectsSystemDirParent(t *testing.T) {
 	ctx := context.Background()
 	manager, cat, _ := setupLibrary(t)

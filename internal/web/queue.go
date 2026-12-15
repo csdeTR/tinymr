@@ -85,15 +85,19 @@ func (s *Server) handleQueue(w http.ResponseWriter, r *http.Request, parts []str
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	case "pause":
-		if err := s.engine.Pause(ctx); err != nil {
+	case "stop":
+		stopped, err := s.engine.StopWithReport(ctx)
+		if err != nil {
 			queueError(w, err)
 			return
 		}
+		if stopped {
+			s.playback.NotifyStop()
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
-	case "stop":
-		if err := s.engine.Stop(ctx); err != nil {
-			queueError(w, err)
+	case "reset-shuffle":
+		if err := s.engine.ResetShuffleCount(ctx); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "重置打乱进度失败。", err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})

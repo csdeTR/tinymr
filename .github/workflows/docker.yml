@@ -68,14 +68,40 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Create runtime package
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build release archives
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          archive="tinymr-${tag}.zip"
-          git archive --format=zip --prefix="tinymr-${tag}/" -o "$archive" HEAD \
-            README.md README.en.md LICENSE docker-compose-runner.yml docs/operations.md
-          unzip -l "$archive"
+          mkdir -p dist release
+          while read -r goos goarch; do
+            name="tinymr"
+            if [ "$goos" = "windows" ]; then
+              name="tinymr.exe"
+            fi
+            dir="dist/${goos}-${goarch}"
+            mkdir -p "$dir"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath -ldflags="-s -w" -o "$dir/$name" ./cmd/tinymr
+            cp LICENSE "$dir/LICENSE"
+            archive="$PWD/release/tinymr-${tag}-${goos}-${goarch}.zip"
+            (cd "$dir" && zip -9 "$archive" "$name" LICENSE)
+          done <<'PLATFORMS'
+          linux amd64
+          linux arm64
+          darwin amd64
+          darwin arm64
+          windows amd64
+          windows arm64
+          PLATFORMS
+          ls -lh release
+          for archive in release/*.zip; do
+            unzip -l "$archive"
+          done
 
       - name: Publish release
         env:
@@ -83,7 +109,6 @@ jobs:
         run: |
           set -euo pipefail
           tag="${GITHUB_REF_NAME}"
-          archive="tinymr-${tag}.zip"
           if [ "$(git cat-file -t "$tag" 2>/dev/null || true)" != "tag" ]; then
             echo "::error::tag ${tag} must be annotated with release notes"
             exit 1
@@ -95,8 +120,8 @@ jobs:
             exit 1
           fi
           if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" "$archive" --clobber
+            gh release upload "$tag" release/*.zip --clobber
             gh release edit "$tag" --title "Tiny MusicRadio ${tag}" --notes-file "$notes"
           else
-            gh release create "$tag" "$archive" --title "Tiny MusicRadio ${tag}" --notes-file "$notes"
+            gh release create "$tag" release/*.zip --title "Tiny MusicRadio ${tag}" --notes-file "$notes"
           fi

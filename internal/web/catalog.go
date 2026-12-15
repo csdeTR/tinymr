@@ -74,7 +74,7 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 			if body.ParentID != nil && *body.ParentID == 0 {
 				body.ParentID = nil
 			}
-			dir, err := s.catalog.CreateDir(ctx, body.ParentID, body.Name)
+			dir, err := s.catalog.CreateChildDir(ctx, body.ParentID, body.Name)
 			if err != nil {
 				s.dataError(w, err)
 				return
@@ -103,12 +103,12 @@ func (s *Server) handleDirs(w http.ResponseWriter, r *http.Request, parts []stri
 		if r.ContentLength > 0 && !decodeJSON(w, r, &body) {
 			return
 		}
-		count, err := s.transcode.RetranscodeDirBitrate(ctx, id, body.Bitrate)
+		queued, skipped, err := s.transcode.RetranscodeDirBitrate(ctx, id, body.Bitrate)
 		if err != nil {
 			s.dataError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"queued": count})
+		writeJSON(w, http.StatusOK, map[string]any{"queued": queued, "skipped": skipped})
 		return
 	}
 	if len(parts) != 1 {
@@ -228,6 +228,52 @@ func (s *Server) handleDirBatch(w http.ResponseWriter, r *http.Request, remove b
 		Deleted int    `json:"deleted,omitempty"`
 	}
 	results := make([]result, 0, len(roots))
+	if !remove {
+		if body.ParentID == nil || *body.ParentID <= 0 {
+			writeError(w, http.StatusBadRequest, "dir_parent_required", "请选择有效的上级目录。")
+			return
+		}
+		parent, ok := byID[*body.ParentID]
+		if !ok {
+			writeError(w, http.StatusBadRequest, "dir_parent_invalid", "上级目录不存在。")
+			return
+		}
+		for current := &parent; current != nil; {
+			if selected[current.ID] {
+				s.dataError(w, catalog.ErrDirCycle)
+				return
+			}
+			if current.ParentID == nil {
+				break
+			}
+			next, ok := byID[*current.ParentID]
+			if !ok {
+				break
+			}
+			current = &next
+		}
+		names := make(map[string]bool, len(roots))
+		for _, dir := range roots {
+			if dir.System {
+				s.dataError(w, catalog.ErrSystemDir)
+				return
+			}
+			if names[dir.Name] {
+				s.dataError(w, catalog.ErrExists)
+				return
+			}
+			names[dir.Name] = true
+			for _, other := range dirs {
+				if other.ID == dir.ID || selected[other.ID] {
+					continue
+				}
+				if sameDirParent(other.ParentID, body.ParentID) && other.Name == dir.Name {
+					s.dataError(w, catalog.ErrExists)
+					return
+				}
+			}
+		}
+	}
 	playheadChanged := false
 	deleted := 0
 	for _, dir := range roots {
@@ -404,6 +450,8 @@ func (s *Server) handleTracks(w http.ResponseWriter, r *http.Request, parts []st
 				writeError(w, http.StatusConflict, "original_unavailable", "该音频未保存原始文件，无法重新转码。")
 			case errors.Is(err, transcode.ErrTrackPlaying):
 				writeError(w, http.StatusConflict, "track_playing", "该音频正在播放，无法重新转码。")
+			case errors.Is(err, transcode.ErrTrackInCacheWindow):
+				writeError(w, http.StatusConflict, "track_in_cache_window", "该音频仍在缓存流窗口中，请等待离开窗口后再重新转码。")
 			case errors.Is(err, transcode.ErrAlreadyTranscoding):
 				writeError(w, http.StatusConflict, "already_transcoding", "该音频已在转码队列中。")
 			case errors.Is(err, transcode.ErrTransferActive):
@@ -878,6 +926,13 @@ func boolDefaultTrue(v *bool) bool {
 	return v == nil || *v
 }
 
+func sameDirParent(a, b *int64) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return *a == *b
+}
+
 func (s *Server) dataError(w http.ResponseWriter, err error) {
 	var remoteDelete *library.RemoteDeleteError
 	if errors.As(err, &remoteDelete) {
@@ -896,6 +951,10 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeError(w, http.StatusBadRequest, "invalid_move", "不能移动到自身或其子目录。")
 	case errors.Is(err, catalog.ErrSystemDir):
 		writeError(w, http.StatusConflict, "system_dir_locked", "默认目录不允许重命名、移动或删除。")
+	case errors.Is(err, catalog.ErrParentRequired):
+		writeError(w, http.StatusBadRequest, "dir_parent_required", "请选择有效的上级目录。")
+	case errors.Is(err, catalog.ErrParentInvalid):
+		writeError(w, http.StatusBadRequest, "dir_parent_invalid", "上级目录不存在。")
 	case errors.Is(err, catalog.ErrTrackInUse):
 		writeError(w, http.StatusConflict, "track_in_use", "该音频仍被引用。")
 	case errors.Is(err, library.ErrDirTargetExists):
@@ -916,6 +975,8 @@ func (s *Server) dataError(w http.ResponseWriter, err error) {
 		writeErrorDetail(w, http.StatusConflict, "recycle_target_exists", "收件目录已有同名文件，未回收任务。", err.Error())
 	case errors.Is(err, transcode.ErrTrackQueued):
 		writeErrorDetail(w, http.StatusConflict, "track_queued", "该音频仍在播放队列中，需先从队列移除。", err.Error())
+	case errors.Is(err, transcode.ErrTrackInCacheWindow):
+		writeError(w, http.StatusConflict, "track_in_cache_window", "该音频仍在缓存流窗口中，请等待离开窗口后再重新转码。")
 	case errors.Is(err, transcode.ErrJobActive):
 		writeError(w, http.StatusConflict, "track_busy", "该音频有正在进行的转码任务，请稍后再试。")
 	case errors.Is(err, transcode.ErrOriginalChanged):

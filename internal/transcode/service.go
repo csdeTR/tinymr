@@ -23,6 +23,7 @@ import (
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
+	"github.com/csdeTR/tinymr/internal/timeline"
 	"github.com/csdeTR/tinymr/internal/transfer"
 )
 
@@ -32,6 +33,7 @@ var (
 	ErrAlreadyTranscoding  = errors.New("track is already being transcoded")
 	ErrTransferActive      = errors.New("track has an active transfer")
 	ErrTrackQueued         = errors.New("track is still in the queue")
+	ErrTrackInCacheWindow  = errors.New("track is in the active cache window")
 	ErrIncomingUnsafePath  = errors.New("incoming path is not allowed")
 	ErrIncomingInUse       = errors.New("incoming file is in use")
 	ErrJobActive           = errors.New("track has an active transcode job")
@@ -75,12 +77,16 @@ type IncomingFile struct {
 }
 
 type Service struct {
-	cfg       Config
-	store     *store.Store
-	catalog   *catalog.Catalog
-	transfers *transfer.Queue
-	notify    chan struct{}
-	audioDone func(string)
+	cfg        Config
+	store      *store.Store
+	catalog    *catalog.Catalog
+	transfers  *transfer.Queue
+	notify     chan struct{}
+	audioDone  func(string)
+	cacheGuard interface {
+		TrackInCacheWindow(ctx context.Context, trackID string) (bool, error)
+		ReplaceAudioIfOutsideCacheWindow(ctx context.Context, trackID string, replace func() error) error
+	}
 
 	mu         sync.Mutex
 	running    map[string]*runState
@@ -118,6 +124,13 @@ func (s *Service) SetTransferQueue(queue *transfer.Queue) {
 
 func (s *Service) SetAudioReplacedHook(hook func(string)) {
 	s.audioDone = hook
+}
+
+func (s *Service) SetCacheWindowGuard(guard interface {
+	TrackInCacheWindow(ctx context.Context, trackID string) (bool, error)
+	ReplaceAudioIfOutsideCacheWindow(ctx context.Context, trackID string, replace func() error) error
+}) {
+	s.cacheGuard = guard
 }
 
 func (s *Service) ActiveJob(ctx context.Context, trackID string) error {
@@ -815,6 +828,15 @@ func (s *Service) RetranscodeBitrate(ctx context.Context, trackID string, meta *
 	if queued > 0 {
 		return ErrTrackQueued
 	}
+	if s.cacheGuard != nil {
+		inWindow, err := s.cacheGuard.TrackInCacheWindow(ctx, trackID)
+		if err != nil {
+			return err
+		}
+		if inWindow {
+			return ErrTrackInCacheWindow
+		}
+	}
 	var running int
 	if err := s.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM import_jobs WHERE track_id = ? AND status IN (?, ?, ?, ?)`,
 		trackID, StatusPending, StatusPaused, StatusProbing, StatusTranscoding).Scan(&running); err != nil {
@@ -866,32 +888,35 @@ func (s *Service) RetranscodeBitrate(ctx context.Context, trackID string, meta *
 	return nil
 }
 
-func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, error) {
+func (s *Service) RetranscodeDir(ctx context.Context, dirID int64) (int, int, error) {
 	return s.RetranscodeDirBitrate(ctx, dirID, 0)
 }
 
-func (s *Service) RetranscodeDirBitrate(ctx context.Context, dirID int64, bitrate int) (int, error) {
-	created := 0
+func (s *Service) RetranscodeDirBitrate(ctx context.Context, dirID int64, bitrate int) (int, int, error) {
+	queued := 0
+	skipped := 0
 	offset := 0
 	for {
 		tracks, total, err := s.catalog.Tracks(ctx, &dirID, "", 500, offset)
 		if err != nil {
-			return created, err
+			return queued, skipped, err
 		}
 		for _, track := range tracks {
 			if !track.OriginalKept {
 				continue
 			}
-			if err := s.RetranscodeBitrate(ctx, track.ID, nil, bitrate); err == nil {
-				created++
+			if err := s.RetranscodeBitrate(ctx, track.ID, nil, bitrate); err != nil {
+				skipped++
+				continue
 			}
+			queued++
 		}
 		offset += len(tracks)
 		if len(tracks) == 0 || offset >= total {
 			break
 		}
 	}
-	return created, nil
+	return queued, skipped, nil
 }
 
 func (s *Service) RetranscodeTracks(ctx context.Context, ids []string, bitrate int) (int, []string, error) {
@@ -1302,7 +1327,17 @@ func (s *Service) process(ctx context.Context, job Job) {
 			}
 			return
 		}
-		if err := s.catalog.ReplaceTrackAudio(ctx, track); err != nil {
+		replace := func() error { return s.catalog.ReplaceTrackAudio(ctx, track) }
+		var replaceErr error
+		if s.cacheGuard != nil {
+			replaceErr = s.cacheGuard.ReplaceAudioIfOutsideCacheWindow(ctx, job.TrackID, replace)
+			if errors.Is(replaceErr, timeline.ErrTrackInCacheWindow) {
+				replaceErr = ErrTrackInCacheWindow
+			}
+		} else {
+			replaceErr = replace()
+		}
+		if replaceErr != nil {
 			_ = os.RemoveAll(libraryDir)
 			if backup != "" {
 				_ = os.Rename(backup, libraryDir)
@@ -1310,7 +1345,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 			if canonicalCreated {
 				s.removeOriginalDir(trackID, originalPath)
 			}
-			s.fail(ctx, job, err)
+			s.fail(ctx, job, replaceErr)
 			return
 		}
 		if s.audioDone != nil {

@@ -14,7 +14,6 @@
 !/internal/web/
 draft/
 data/
-/config.conf
 /tinymr
 *.db
 *.db-journal

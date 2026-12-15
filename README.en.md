@@ -27,20 +27,22 @@ See [docs/design.md](docs/design.md) for details and APIs (Chinese).
 
 ## Quick start
 
-Copy the config template and start:
+Download the `tinymr-v<version>-<os>-<arch>.zip` for your platform from [Releases](https://github.com/csdeTR/tinymr/releases). It contains a single binary (`tinymr` on Unix, `tinymr.exe` on Windows) and `LICENSE`. Put the binary in its own directory and run it:
 
 ```bash
-cp config.conf.example config.conf
-./start.sh
+./tinymr
 ```
 
-The script reads `config.conf` in the same directory, builds to `.build/tinymr`, and starts the service. It listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts.
+On first start it creates `data/config.json` and the `data/` directory beside the binary, and listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts. Options include `-h`/`--help`, `-config`, `--reset`, and `--reset-access`. Configuration precedence is defaults, JSON, then `TINYMR_*` environment variables; see the deployment document for details (Chinese).
 
-You can also run it directly:
+You can also build from source and run it:
 
 ```bash
-go run ./cmd/tinymr
+CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
+./tinymr
 ```
+
+The temporary binary created by `go run ./cmd/tinymr` is outside the project directory, so set `TINYMR_DATA_DIR` explicitly when debugging or use the build command above.
 
 ### Docker
 
@@ -54,15 +56,7 @@ docker compose up -d
 
 The address follows the latest pushed commit on `main`; local commits do not appear.
 
-You can also download `tinymr-<version>.zip` from [Releases](https://github.com/csdeTR/tinymr/releases). The runtime package contains only the compose file, READMEs, LICENSE, and deployment notes, without source, tests, or prototype files. Extract it and run:
-
-```bash
-cd tinymr-<version>
-mkdir -p data
-docker compose -f docker-compose-runner.yml up -d
-```
-
-The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag builds and publishes the image and creates a release with the runtime zip; manually running the workflow only updates the image. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
+The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag builds and publishes the image and creates a release with prebuilt per-platform binary zip archives; manually running the workflow only updates the image. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
 
 ## Documentation
 

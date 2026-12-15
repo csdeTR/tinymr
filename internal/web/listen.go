@@ -198,6 +198,7 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 		"current":    status.Current,
 		"cache":      status.Cache,
 		"listeners":  s.presence.Count(time.Now()),
+		"playback":   s.playback.State(status.Current.TrackID != "" && status.Current.Playing),
 		"serverTime": time.Now().UnixMilli(),
 	})
 }
@@ -259,6 +260,7 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 		"cache":      status.Cache,
 		"listeners":  s.presence.Count(now),
 		"me":         listener,
+		"playback":   s.playback.State(status.Current.TrackID != "" && status.Current.Playing),
 		"serverTime": now.UnixMilli(),
 	})
 }

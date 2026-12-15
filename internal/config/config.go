@@ -36,8 +36,16 @@ func Default() Config {
 }
 
 func Load(path string) (Config, error) {
+	return LoadWithBase(path, "")
+}
+
+func LoadWithBase(path, baseDir string) (Config, error) {
 	if path == "" {
-		path = DefaultPath
+		if baseDir != "" {
+			path = filepath.Join(baseDir, "data", "config.json")
+		} else {
+			path = DefaultPath
+		}
 	}
 
 	cfg := Default()
@@ -56,6 +64,9 @@ func Load(path string) (Config, error) {
 	}
 
 	applyEnv(&cfg)
+	if baseDir != "" && !filepath.IsAbs(cfg.DataDir) {
+		cfg.DataDir = filepath.Clean(filepath.Join(baseDir, cfg.DataDir))
+	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
 	}

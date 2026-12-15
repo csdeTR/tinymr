@@ -1,7 +1,0 @@
-# TinyMR start.sh 配置示例
-# 复制本文件为 config.conf 后按本机环境修改；config.conf 不纳入版本管理。
-# PATH 中已有 go 时写 go，否则填写绝对路径。
-GO_BIN="go"
-LISTEN_ADDR="0.0.0.0"
-LISTEN_PORT="6044"
-CONFIG_JSON="data/config.json"

@@ -53,3 +53,68 @@ func TestSegmentUsesPrivateCacheAndAudioVersion(t *testing.T) {
 		t.Fatalf("stale segment status = %d", rec.Code)
 	}
 }
+
+func TestCacheStreamStatusClassification(t *testing.T) {
+	ctx := context.Background()
+	srv := newTestServer(t)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stream/cache.m3u8", nil))
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), `"no_current"`) {
+		t.Fatalf("empty cache stream status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	dir, err := srv.catalog.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.UnixMilli(1_800_000_000)
+	track := catalog.Track{
+		ID: "cache-track", DirID: dir.ID, Title: "Song", DurationMS: 12000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 3,
+		Segments: []catalog.Segment{
+			{Name: "seg_00000.m4s", DurationMS: 4000},
+			{Name: "seg_00001.m4s", DurationMS: 4000},
+			{Name: "seg_00002.m4s", DurationMS: 4000},
+		},
+		LibraryPath: "default/cache-track", CreatedAt: now.UnixMilli(), UpdatedAt: now.UnixMilli(),
+	}
+	if err := srv.catalog.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv.engine.AppendTracks(ctx, []string{"cache-track"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.engine.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stream/cache.m3u8", nil))
+	if rec.Code != http.StatusConflict || !strings.Contains(rec.Body.String(), `"cache_not_ready"`) {
+		t.Fatalf("not-ready cache stream status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stream/cache.m3u8?fromSeq=10000", nil))
+	if rec.Code != http.StatusGone || !strings.Contains(rec.Body.String(), `"resume_unavailable"`) {
+		t.Fatalf("future resume status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stream/cache.m3u8?fromSeq=bad", nil))
+	if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), `"invalid_from_seq"`) {
+		t.Fatalf("invalid fromSeq status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/stream/cache.m3u8?fromSeq=0", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "#EXT-X-MEDIA-SEQUENCE:0") || rec.Header().Get("X-TMR-Segments") != "1" {
+		t.Fatalf("resume from zero status = %d segments=%q body=%s", rec.Code, rec.Header().Get("X-TMR-Segments"), rec.Body.String())
+	}
+}
+
+func TestQueuePauseRouteRemoved(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	rec := postJSON(t, srv, "/api/admin/queue/pause", map[string]any{}, admin)
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("queue pause status = %d body=%s", rec.Code, rec.Body.String())
+	}
+}

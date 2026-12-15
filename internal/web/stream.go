@@ -29,13 +29,26 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	manifest, err := s.engine.HLS(r.Context(), mode)
+	var fromSeq *int64
+	if mode == "cache" {
+		if raw := strings.TrimSpace(r.URL.Query().Get("fromSeq")); raw != "" {
+			value, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || value < 0 {
+				writeError(w, http.StatusBadRequest, "invalid_from_seq", "续播序号无效。")
+				return
+			}
+			fromSeq = &value
+		}
+	}
+	manifest, err := s.engine.HLSFrom(r.Context(), mode, fromSeq)
 	if err != nil {
 		switch {
 		case errors.Is(err, timeline.ErrNoCurrent):
 			writeError(w, http.StatusNotFound, "no_current", "当前没有正在播放的曲目。")
 		case errors.Is(err, timeline.ErrCacheNotReady):
 			writeError(w, http.StatusConflict, "cache_not_ready", "缓存流尚未就绪。")
+		case errors.Is(err, timeline.ErrResumeUnavailable):
+			writeError(w, http.StatusGone, "resume_unavailable", "续播历史不足，无法从该位置继续。")
 		default:
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成播放列表失败。", err.Error())
 		}

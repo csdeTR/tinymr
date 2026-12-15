@@ -4,38 +4,42 @@
 
 ## 1 配置
 
-### 1.1 start.sh 配置
+### 1.1 二进制启动与命令行
 
-推荐使用根目录的 `start.sh`。脚本读取同目录的 `config.conf`，每次构建到 `.build/tinymr` 后启动；构建失败时保留上一份二进制。仓库只提供模板，首次使用先复制：
+Release 提供各平台预编译二进制 zip，解压后把二进制放在单独目录直接运行即可，不需要源码与构建环境。二进制通过 `os.Executable()`（优先解析符号链接）定位自身目录，默认数据目录为 `<二进制目录>/data`，默认配置为其中的 `config.json`；配置不存在时自动生成，数据目录与子目录权限为 0700。
 
 ```bash
-cp config.conf.example config.conf
+./tinymr
+./tinymr -h
+./tinymr -config /path/to/config.json
+./tinymr --reset-access
+./tinymr --reset
 ```
 
-`config.conf` 保存本机路径与端口，不纳入版本管理。解析采用受限的 `key=value`，不执行文件内容，支持注释与引号：
+| 参数 | 说明 |
+|---|---|
+| `-h`、`--help`、`help` | 打印用法并退出 0 |
+| `-config <路径>` | 指定 `config.json`，未指定时取 `TINYMR_CONFIG` 或默认路径 |
+| `--reset` | 服务停止后恢复初始状态，交互确认并选择是否清理远端原始文件 |
+| `--reset-access` | 服务停止后把管理员重置为 `admin/admin123`，其他数据保留 |
 
-| 键 | 默认值 | 说明 |
-|---|---|---|
-| `GO_BIN` | `go` | Go 可执行文件，可填绝对路径 |
-| `LISTEN_ADDR` | `0.0.0.0` | 监听地址，IPv6 自动加方括号 |
-| `LISTEN_PORT` | `6044` | 监听端口 |
-| `CONFIG_JSON` | `data/config.json` | 传给 `-config` 的配置文件 |
+未知参数、位置参数或同时传入 `--reset` 与 `--reset-access` 时打印用法并退出 2。两项重置操作仍需通过监听状态检查，服务运行或端口被占用时拒绝执行。不再提供 `start.sh` 与 `config.conf`。
 
 ### 1.2 服务配置
 
-配置文件默认 `data/config.json`，权限 0600，可用 `-config` 或 `TINYMR_CONFIG` 指定。
+配置文件默认位于 `<二进制目录>/data/config.json`，权限 0600，可用 `-config` 或 `TINYMR_CONFIG` 指定；`TINYMR_CONFIG` 为相对路径时以二进制目录为基准。配置中的相对 `data_dir` 与 `TINYMR_DATA_DIR` 的相对值同样以二进制目录为基准解析为绝对路径后使用。配置优先级为默认值 < JSON < 环境变量。
 
 | 字段 | 默认值 | 说明 |
 |---|---|---|
 | `listen` | `0.0.0.0:6044` | HTTP 监听地址 |
-| `data_dir` | `data` | 数据目录 |
+| `data_dir` | `data` | 数据目录，相对路径以二进制目录为基准 |
 | `ffmpeg` | `ffmpeg` | ffmpeg 可执行文件路径 |
 | `ffprobe` | `ffprobe` | ffprobe 可执行文件路径 |
 | `log_level` | `info` | `debug`、`info`、`warn`、`error` |
 | `trust_proxy` | `false` | 是否信任反向代理传入的客户端 IP |
 | `max_upload_mb` | `1024` | 单个音频上传上限 |
 
-环境变量：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`、`TINYMR_CONFIG`。
+环境变量：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`、`TINYMR_CONFIG`。`TINYMR_CONFIG` 只决定配置文件位置，不会覆盖 JSON 内其他字段。
 
 ## 2 数据目录
 
@@ -151,17 +155,11 @@ docker compose -f docker-compose-runner.yml pull
 docker compose -f docker-compose-runner.yml up -d
 ```
 
-GitHub Release 的运行时 zip 为 `tinymr-<tag>.zip`，根目录同名，包含运行用 compose、中英文 README、LICENSE 与本文档，不含源码、测试、迁移、原型与 CI 配置。解压后执行：
-
-```bash
-cd tinymr-<tag>
-mkdir -p data
-docker compose -f docker-compose-runner.yml up -d
-```
+GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-<os>-<arch>.zip`，覆盖 Linux、macOS、Windows 的 amd64 与 arm64。每个 zip 内含单个可执行文件（Unix 为 `tinymr`，Windows 为 `tinymr.exe`）与 `LICENSE`，不含源码、测试、迁移、原型、运行时 compose 或文档。下载后解压到单独目录，直接运行二进制即可；容器部署继续使用仓库中的 `docker-compose-runner.yml` 或上方 raw 地址。
 
 进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
 
-仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、创建 Release 并上传运行时 zip；手动触发只更新 `latest`，不创建 Release；重复运行 tag 时覆盖同名 Release 资产。Release 正文取自附注 tag 的注释，因此发布 tag 时需在注释中写明运行时包用途与相对上一版本的变更；轻量 tag 会使 release job 失败。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
+仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、交叉构建 6 个平台二进制并打成平台 zip（`CGO_ENABLED=0`、`-trimpath -ldflags="-s -w"`），创建或更新 Release 并覆盖同名平台资产；手动触发只更新 `latest`，不创建 Release，也不构建平台包。Release 正文取自附注 tag 的注释，因此发布 tag 时需在注释中写明平台包用途与相对上一版本的变更；轻量 tag 会使 release job 失败。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
 
 ### 3.3 反向代理
 
@@ -176,27 +174,21 @@ docker compose -f docker-compose-runner.yml up -d
 ## 4 维护操作
 
 ```bash
-./start.sh -h
-./start.sh --reset-access
-./start.sh --reset
+./tinymr -h
+./tinymr --reset-access
+./tinymr --reset
 ```
 
-`--reset-access` 把管理员重置为 `admin/admin123` 并注销全部管理会话，其他数据保留。`--reset` 恢复初始状态，交互确认后执行，并询问是否清理远端原始文件。两项维护操作都要求服务已停止且监听端口空闲；脚本不会自动重启服务。
+`--reset-access` 把管理员重置为 `admin/admin123` 并注销全部管理会话，其他数据保留。`--reset` 恢复初始状态，交互确认后执行，并询问是否清理远端原始文件。两项维护操作都要求服务已停止且监听端口空闲，由 `maintenance.CheckStopped` 检查，已有本服务或其它程序监听时拒绝执行；二进制不会自动重启服务。
 
-启动前脚本会请求 `/api/health`。同一地址已有本服务时直接提示并退出 0；端口被其它程序占用时错误退出。`--reset` 与 `--reset-access` 在任一情况下都拒绝执行。
-
-也可以直接运行或构建：
-
-```bash
-go run ./cmd/tinymr
-```
+未知参数、多余位置参数或同时传入两项重置参数时，二进制打印用法并退出 2。`go run` 的临时目录不能保留默认数据，建议先构建后运行：
 
 ```bash
 CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 ./tinymr -config /path/to/config.json
 ```
 
-默认监听 `0.0.0.0:6044`，首次启动在 `data/` 下生成配置、数据库与目录。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。
+默认监听 `0.0.0.0:6044`，未指定 `-config` 与 `TINYMR_CONFIG` 时在二进制目录 `data/` 下生成配置、数据库与目录。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。
 
 ## 5 备份
 

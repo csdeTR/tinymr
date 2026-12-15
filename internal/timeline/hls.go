@@ -2,6 +2,8 @@ package timeline
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -18,6 +20,10 @@ type hlsEntry struct {
 }
 
 func (e *Engine) HLS(ctx context.Context, mode string) (string, error) {
+	return e.HLSFrom(ctx, mode, nil)
+}
+
+func (e *Engine) HLSFrom(ctx context.Context, mode string, fromSeq *int64) (string, error) {
 	current, queue, _, target, err := e.hlsState(ctx)
 	if err != nil {
 		return "", err
@@ -25,12 +31,19 @@ func (e *Engine) HLS(ctx context.Context, mode string) (string, error) {
 	var entries []hlsEntry
 	var firstSeq int64
 	if mode == "cache" {
-		if target == nil {
-			return "", ErrCacheNotReady
-		}
-		entries, firstSeq, err = e.buildCacheEntries(ctx, current, queue, target)
-		if err != nil {
-			return "", err
+		if fromSeq != nil {
+			entries, firstSeq, err = e.buildResumeEntries(ctx, current, *fromSeq)
+			if err != nil {
+				return "", err
+			}
+		} else {
+			if target == nil {
+				return "", ErrCacheNotReady
+			}
+			entries, firstSeq, err = e.buildCacheEntries(ctx, current, queue, target)
+			if err != nil {
+				return "", err
+			}
 		}
 	} else {
 		entries, firstSeq = e.buildEntries(ctx, current, queue, 0)
@@ -128,27 +141,32 @@ func (e *Engine) buildCacheEntries(ctx context.Context, current *currentState, _
 	}
 
 	appendTrack(targetTrack, targetIndex, target.seqBase)
-	rows, err := e.db.QueryContext(ctx, `SELECT track_id, seq_base, deleted FROM timeline_items
-		WHERE seq_base > ? AND seq_base < ? ORDER BY seq_base ASC LIMIT 2000`, target.seqBase, edgeSeqExclusive)
+	rows, err := e.db.QueryContext(ctx, `SELECT track_id, segment_count, seq_base, deleted FROM timeline_items
+		WHERE seq_base > ? AND seq_base < ? ORDER BY seq_base ASC LIMIT 5000`, target.seqBase, edgeSeqExclusive)
 	if err != nil {
 		return nil, 0, err
 	}
 	defer rows.Close()
+	expectedSeq := target.seqBase + int64(len(targetTrack.Segments))
 	for rows.Next() {
 		var trackID string
-		var seqBase int64
+		var segmentCount, seqBase int64
 		var deleted int
-		if err := rows.Scan(&trackID, &seqBase, &deleted); err != nil {
+		if err := rows.Scan(&trackID, &segmentCount, &seqBase, &deleted); err != nil {
 			return nil, 0, err
 		}
-		if deleted != 0 || seqBase >= edgeSeqExclusive {
-			continue
+		if deleted != 0 || seqBase != expectedSeq {
+			return nil, 0, ErrCacheNotReady
+		}
+		if seqBase >= edgeSeqExclusive {
+			break
 		}
 		track, err := e.catalog.Track(ctx, trackID)
-		if err != nil {
-			continue
+		if err != nil || int64(len(track.Segments)) != segmentCount {
+			return nil, 0, ErrCacheNotReady
 		}
 		appendTrack(track, 0, seqBase)
+		expectedSeq = seqBase + segmentCount
 	}
 	if err := rows.Err(); err != nil {
 		return nil, 0, err
@@ -157,6 +175,91 @@ func (e *Engine) buildCacheEntries(ctx context.Context, current *currentState, _
 		return nil, 0, ErrCacheNotReady
 	}
 	return entries, firstSeq, nil
+}
+
+func (e *Engine) buildResumeEntries(ctx context.Context, current *currentState, fromSeq int64) ([]hlsEntry, int64, error) {
+	unavailable := func() ([]hlsEntry, int64, error) {
+		return nil, 0, &ResumeUnavailableError{WindowFirstSeq: current.mediaSeq}
+	}
+	edgeIndex, _ := segmentIndex(current.track.Segments, current.positionMS)
+	edgeSeqExclusive := current.mediaSeq + int64(edgeIndex) + 1
+	if fromSeq < 0 || fromSeq >= edgeSeqExclusive {
+		return unavailable()
+	}
+	var startTrackID string
+	var startSegmentCount, startSeqBase int64
+	var startDeleted int
+	err := e.db.QueryRowContext(ctx, `SELECT track_id, segment_count, seq_base, deleted FROM timeline_items
+		WHERE seq_base <= ? ORDER BY seq_base DESC LIMIT 1`, fromSeq).Scan(
+		&startTrackID, &startSegmentCount, &startSeqBase, &startDeleted)
+	if errors.Is(err, sql.ErrNoRows) {
+		return unavailable()
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	startIndex := fromSeq - startSeqBase
+	if startDeleted != 0 || startIndex < 0 || startIndex >= startSegmentCount {
+		return unavailable()
+	}
+	rows, err := e.db.QueryContext(ctx, `SELECT track_id, segment_count, seq_base, deleted FROM timeline_items
+		WHERE seq_base >= ? AND seq_base < ? ORDER BY seq_base ASC LIMIT 5000`, startSeqBase, edgeSeqExclusive)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	var entries []hlsEntry
+	expectedSeq := startSeqBase
+	firstTrack := true
+	for rows.Next() {
+		var trackID string
+		var segmentCount, seqBase int64
+		var deleted int
+		if err := rows.Scan(&trackID, &segmentCount, &seqBase, &deleted); err != nil {
+			return nil, 0, err
+		}
+		if deleted != 0 || seqBase != expectedSeq || segmentCount <= 0 {
+			return unavailable()
+		}
+		track, err := e.catalog.Track(ctx, trackID)
+		if err != nil || int64(len(track.Segments)) != segmentCount {
+			return unavailable()
+		}
+		start := 0
+		if firstTrack {
+			start = int(startIndex)
+		}
+		if start >= len(track.Segments) {
+			return unavailable()
+		}
+		for i := start; i < len(track.Segments); i++ {
+			seq := seqBase + int64(i)
+			if seq >= edgeSeqExclusive {
+				break
+			}
+			if len(entries) >= 30000 {
+				return unavailable()
+			}
+			entries = append(entries, hlsEntry{
+				trackID:       track.ID,
+				version:       track.AudioVersion,
+				segment:       track.Segments[i],
+				discontinuity: !firstTrack && i == start,
+			})
+		}
+		firstTrack = false
+		expectedSeq = seqBase + segmentCount
+		if expectedSeq >= edgeSeqExclusive {
+			break
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+	if len(entries) == 0 || expectedSeq < edgeSeqExclusive {
+		return unavailable()
+	}
+	return entries, fromSeq, nil
 }
 
 func (e *Engine) nextHLSTrack(ctx context.Context, original catalog.Track, queue []QueueItem, queuePos *int, loops *int) (catalog.Track, bool) {

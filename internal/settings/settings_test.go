@@ -157,6 +157,45 @@ func TestLoadSave(t *testing.T) {
 	}
 }
 
+func TestShuffleSettingsDefaultsAndExplicitFalse(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if _, err := st.DB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES (?, ?)`, settings.Key, `{"brand":"Legacy"}`); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.ShuffleResetOnQueueChange || loaded.ShuffleAfter != 0 {
+		t.Fatalf("legacy shuffle defaults = %+v", loaded)
+	}
+	loaded.ShuffleResetOnQueueChange = false
+	loaded.ShuffleAfter = 7
+	if err := settings.Save(ctx, st.DB, loaded); err != nil {
+		t.Fatal(err)
+	}
+	again, err := settings.Load(ctx, st.DB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if again.ShuffleResetOnQueueChange || again.ShuffleAfter != 7 {
+		t.Fatalf("explicit shuffle settings not preserved = %+v", again)
+	}
+	again.ShuffleAfter = -1
+	if err := again.Validate(); err == nil {
+		t.Fatal("negative shuffleAfter accepted")
+	}
+	again.ShuffleAfter = 10000
+	if err := again.Validate(); err == nil {
+		t.Fatal("shuffleAfter above 9999 accepted")
+	}
+}
+
 func TestCacheExtendedValidation(t *testing.T) {
 	s := settings.Default()
 	if s.CacheExtended {

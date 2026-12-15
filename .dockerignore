@@ -7,5 +7,4 @@ prototype
 node_modules
 screenshots
 .build
-config.conf
 tinymr

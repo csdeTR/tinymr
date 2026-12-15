@@ -1,3 +1,4 @@
+# systemd 显式传入绝对路径；直接运行二进制时默认使用 <二进制目录>/data 与其中的 config.json。
 [Unit]
 Description=Tiny MusicRadio
 Documentation=https://github.com/csdeTR/tinymr

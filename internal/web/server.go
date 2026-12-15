@@ -42,6 +42,7 @@ type Server struct {
 	envLimiter    *auth.Limiter
 	listenLimiter *auth.Limiter
 	pingLimiter   *auth.Limiter
+	playback      *playbackHub
 	handler       http.Handler
 
 	lifecycleMu     sync.Mutex
@@ -60,6 +61,7 @@ func New(cfg config.Config, st *store.Store) *Server {
 	service := transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat)
 	service.SetTransferQueue(transfers)
 	engine := timeline.New(st.DB, cat)
+	service.SetCacheWindowGuard(engine)
 	service.SetAudioReplacedHook(func(trackID string) {
 		engine.InvalidateTimeline(context.Background(), []string{trackID})
 	})
@@ -80,6 +82,7 @@ func New(cfg config.Config, st *store.Store) *Server {
 		envLimiter:    auth.NewLimiter(10, 10),
 		listenLimiter: auth.NewLimiter(10, 10),
 		pingLimiter:   auth.NewLimiter(600, 200),
+		playback:      newPlaybackHub(),
 	}
 	s.handler = s.securityHeaders(s.recoverer(s.requestDeadlines(http.HandlerFunc(s.route))))
 	return s
@@ -90,6 +93,10 @@ func (s *Server) requestDeadlines(next http.Handler) http.Handler {
 		limit := 30 * time.Second
 		if strings.HasPrefix(r.URL.Path, "/api/admin/upload") || strings.HasPrefix(r.URL.Path, "/api/admin/assets/") {
 			limit = 2 * time.Hour
+		}
+		if r.URL.Path == "/api/listen/events" {
+			next.ServeHTTP(w, r)
+			return
 		}
 		controller := http.NewResponseController(w)
 		if err := controller.SetReadDeadline(time.Now().Add(limit)); err == nil {
@@ -160,6 +167,7 @@ func (s *Server) stopServices() bool {
 	s.transcode.Stop()
 	s.transfers.Stop()
 	s.engine.Shutdown()
+	s.playback.Close()
 	if cancel != nil {
 		cancel()
 	}
@@ -215,6 +223,8 @@ func (s *Server) route(w http.ResponseWriter, r *http.Request) {
 		s.handleListenAuth(w, r)
 	case r.URL.Path == "/api/listen/ping":
 		s.handleListenPing(w, r)
+	case r.URL.Path == "/api/listen/events":
+		s.handleListenEvents(w, r)
 	case r.URL.Path == "/api/listen/leave":
 		s.handleListenLeave(w, r)
 	case strings.HasPrefix(r.URL.Path, "/api/stream/"):

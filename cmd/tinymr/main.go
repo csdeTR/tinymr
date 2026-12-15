@@ -6,11 +6,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
@@ -23,27 +25,52 @@ import (
 	"github.com/csdeTR/tinymr/internal/web"
 )
 
+type exitError struct {
+	code int
+	err  error
+}
+
+func (e *exitError) Error() string { return e.err.Error() }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "tinymr:", err)
+		var exit *exitError
+		if errors.As(err, &exit) {
+			os.Exit(exit.code)
+		}
 		os.Exit(1)
 	}
 }
 
 func run() error {
-	configPath := flag.String("config", defaultConfigPath(), "path to config.json")
-	reset := flag.Bool("reset", false, "reset all data and return to initial setup")
-	resetAccess := flag.Bool("reset-access", false, "reset admin credentials to admin/admin123")
-	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: tinymr [options]\n")
-		flag.PrintDefaults()
+	baseDir := executableDir()
+	fs := flag.NewFlagSet("tinymr", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	configPath := fs.String("config", defaultConfigPath(baseDir), "path to config.json")
+	reset := fs.Bool("reset", false, "reset all data and return to initial setup")
+	resetAccess := fs.Bool("reset-access", false, "reset admin credentials to admin/admin123")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage(os.Stdout)
+			return nil
+		}
+		printUsage(os.Stderr)
+		return &exitError{code: 2, err: err}
 	}
-	flag.Parse()
+	if rest := fs.Args(); len(rest) > 0 {
+		if len(rest) == 1 && rest[0] == "help" {
+			printUsage(os.Stdout)
+			return nil
+		}
+		printUsage(os.Stderr)
+		return &exitError{code: 2, err: fmt.Errorf("unknown argument: %s", rest[0])}
+	}
 	if *reset && *resetAccess {
-		return errors.New("-reset and -reset-access cannot be used together")
+		return &exitError{code: 2, err: errors.New("-reset and -reset-access cannot be used together")}
 	}
 
-	cfg, err := config.Load(*configPath)
+	cfg, err := config.LoadWithBase(*configPath, baseDir)
 	if err != nil {
 		return err
 	}
@@ -186,11 +213,39 @@ func runResetAccess(ctx context.Context, st *store.Store) error {
 	return nil
 }
 
-func defaultConfigPath() string {
-	if v := os.Getenv("TINYMR_CONFIG"); v != "" {
-		return v
+func printUsage(w io.Writer) {
+	fmt.Fprintln(w, "Usage: tinymr [options]")
+	fmt.Fprintln(w, "  -config string")
+	fmt.Fprintln(w, "\tpath to config.json (default <binary dir>/data/config.json)")
+	fmt.Fprintln(w, "  -reset")
+	fmt.Fprintln(w, "\treset all data and return to initial setup")
+	fmt.Fprintln(w, "  -reset-access")
+	fmt.Fprintln(w, "\treset admin credentials to admin/admin123")
+	fmt.Fprintln(w, "  -h, --help, help")
+	fmt.Fprintln(w, "\tshow this help")
+}
+
+func executableDir() string {
+	exe, err := os.Executable()
+	if err != nil || strings.TrimSpace(exe) == "" {
+		return "."
 	}
-	return config.DefaultPath
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	} else if abs, err := filepath.Abs(exe); err == nil {
+		exe = abs
+	}
+	return filepath.Dir(exe)
+}
+
+func defaultConfigPath(baseDir string) string {
+	if v := strings.TrimSpace(os.Getenv("TINYMR_CONFIG")); v != "" {
+		if filepath.IsAbs(v) {
+			return v
+		}
+		return filepath.Join(baseDir, v)
+	}
+	return filepath.Join(baseDir, "data", "config.json")
 }
 
 func parseLevel(value string) slog.Level {

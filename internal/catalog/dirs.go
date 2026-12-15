@@ -11,12 +11,14 @@ import (
 )
 
 var (
-	ErrDirNotEmpty = errors.New("directory is not empty")
-	ErrDirCycle    = errors.New("directory move creates a cycle")
-	ErrNotFound    = errors.New("not found")
-	ErrExists      = errors.New("name already exists")
-	ErrTrackInUse  = errors.New("track is referenced")
-	ErrSystemDir   = errors.New("system directory cannot be renamed or deleted")
+	ErrDirNotEmpty    = errors.New("directory is not empty")
+	ErrDirCycle       = errors.New("directory move creates a cycle")
+	ErrNotFound       = errors.New("not found")
+	ErrExists         = errors.New("name already exists")
+	ErrTrackInUse     = errors.New("track is referenced")
+	ErrSystemDir      = errors.New("system directory cannot be renamed or deleted")
+	ErrParentRequired = errors.New("parent directory is required")
+	ErrParentInvalid  = errors.New("parent directory does not exist")
 )
 
 type Dir struct {
@@ -114,6 +116,35 @@ func (c *Catalog) CreateDir(ctx context.Context, parentID *int64, name string) (
 		if exists == 0 {
 			return Dir{}, ErrNotFound
 		}
+	}
+	res, err := c.store.DB.ExecContext(ctx, `INSERT INTO dirs (parent_id, name) VALUES (?, ?)`, parentID, name)
+	if err != nil {
+		if strings.Contains(err.Error(), "UNIQUE") {
+			return Dir{}, ErrExists
+		}
+		return Dir{}, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil {
+		return Dir{}, err
+	}
+	return c.Dir(ctx, id)
+}
+
+func (c *Catalog) CreateChildDir(ctx context.Context, parentID *int64, name string) (Dir, error) {
+	if parentID == nil || *parentID <= 0 {
+		return Dir{}, ErrParentRequired
+	}
+	name, err := validateDirName(name)
+	if err != nil {
+		return Dir{}, err
+	}
+	var exists int
+	if err := c.store.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM dirs WHERE id = ?`, *parentID).Scan(&exists); err != nil {
+		return Dir{}, err
+	}
+	if exists == 0 {
+		return Dir{}, ErrParentInvalid
 	}
 	res, err := c.store.DB.ExecContext(ctx, `INSERT INTO dirs (parent_id, name) VALUES (?, ?)`, parentID, name)
 	if err != nil {
