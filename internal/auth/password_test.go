@@ -1,6 +1,9 @@
 package auth
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestHashAndVerifyPassword(t *testing.T) {
 	hash, err := HashPassword("correct horse battery")
@@ -15,6 +18,29 @@ func TestHashAndVerifyPassword(t *testing.T) {
 	}
 	if VerifyPassword("not-a-hash", "anything") {
 		t.Fatal("malformed hash accepted")
+	}
+}
+
+func TestWeakPasswordParams(t *testing.T) {
+	hash, err := HashPasswordWithParams("correct horse battery", WeakParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(hash, "m=16384,t=3,p=1") {
+		t.Fatalf("weak hash = %s", hash)
+	}
+	if !VerifyPassword(hash, "correct horse battery") {
+		t.Fatal("weak hash rejected")
+	}
+	params, err := ParseParams(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if params.Memory != 16*1024 || params.Time != 3 || params.Threads != 1 {
+		t.Fatalf("parsed params = %+v", params)
+	}
+	if memory, ok := HashMemory(hash); !ok || memory != 16*1024 {
+		t.Fatalf("hash memory = %d ok=%v", memory, ok)
 	}
 }
 

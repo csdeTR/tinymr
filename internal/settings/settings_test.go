@@ -34,6 +34,21 @@ func TestDefaultsValidate(t *testing.T) {
 	}
 }
 
+func TestLowMemoryDefaultsAndEffective(t *testing.T) {
+	s := settings.Default()
+	lm := s.LowMemory
+	if lm.SequentialImport || lm.WeakPasswordHash || lm.LimitGoMemory || lm.FFmpegSingleThread || lm.SerialUploads || lm.CompactSQLite {
+		t.Fatalf("low memory defaults should be off: %+v", lm)
+	}
+	eff := s.EffectiveLowMemory(true)
+	if !eff.SequentialImport || !eff.WeakPasswordHash || !eff.LimitGoMemory || !eff.FFmpegSingleThread || !eff.SerialUploads || !eff.CompactSQLite {
+		t.Fatalf("low-memory effective settings should all be on: %+v", eff)
+	}
+	if s.Effective(false).LowMemory != s.LowMemory {
+		t.Fatal("standard effective should preserve stored values")
+	}
+}
+
 func TestTimezoneValidation(t *testing.T) {
 	s := settings.Default()
 	for _, tz := range []string{"UTC", "Asia/Shanghai", "America/New_York"} {

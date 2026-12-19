@@ -92,31 +92,41 @@ type OriginalsColumns struct {
 	AddedAt   bool `json:"addedAt"`
 }
 
+type LowMemorySettings struct {
+	SequentialImport   bool `json:"sequentialImport"`
+	WeakPasswordHash   bool `json:"weakPasswordHash"`
+	LimitGoMemory      bool `json:"limitGoMemory"`
+	FFmpegSingleThread bool `json:"ffmpegSingleThread"`
+	SerialUploads      bool `json:"serialUploads"`
+	CompactSQLite      bool `json:"compactSqlite"`
+}
+
 type Settings struct {
-	Brand                     string           `json:"brand"`
-	PageInfo                  string           `json:"pageInfo"`
-	Language                  string           `json:"language"`
-	Timezone                  string           `json:"timezone"`
-	Bitrate                   int              `json:"bitrate"`
-	CacheSeconds              int              `json:"cacheSeconds"`
-	CacheExtended             bool             `json:"cacheExtended"`
-	CacheMode                 string           `json:"cacheMode"`
-	PlayPasswordOn            bool             `json:"playPasswordOn"`
-	AutoShuffle               bool             `json:"autoShuffle"`
-	ShuffleResetOnQueueChange bool             `json:"shuffleResetOnQueueChange"`
-	ShuffleAfter              int              `json:"shuffleAfter"`
-	KeepOriginal              bool             `json:"keepOriginal"`
-	KeepOriginalStorage       string           `json:"keepOriginalStorage"`
-	DisplayOrder              string           `json:"displayOrder"`
-	LibraryColumns            LibraryColumns   `json:"libraryColumns"`
-	OriginalsColumns          OriginalsColumns `json:"originalsColumns"`
-	Motion                    bool             `json:"motion"`
-	ShowAdmin                 bool             `json:"showAdmin"`
-	IdleWakePx                int              `json:"idleWakePx"`
-	SidebarWidth              int              `json:"sidebarWidth"`
-	Dock                      Dock             `json:"dock"`
-	Appearance                Appearance       `json:"appearance"`
-	Storages                  []Storage        `json:"storages"`
+	Brand                     string            `json:"brand"`
+	PageInfo                  string            `json:"pageInfo"`
+	Language                  string            `json:"language"`
+	Timezone                  string            `json:"timezone"`
+	Bitrate                   int               `json:"bitrate"`
+	CacheSeconds              int               `json:"cacheSeconds"`
+	CacheExtended             bool              `json:"cacheExtended"`
+	CacheMode                 string            `json:"cacheMode"`
+	PlayPasswordOn            bool              `json:"playPasswordOn"`
+	AutoShuffle               bool              `json:"autoShuffle"`
+	ShuffleResetOnQueueChange bool              `json:"shuffleResetOnQueueChange"`
+	ShuffleAfter              int               `json:"shuffleAfter"`
+	KeepOriginal              bool              `json:"keepOriginal"`
+	KeepOriginalStorage       string            `json:"keepOriginalStorage"`
+	DisplayOrder              string            `json:"displayOrder"`
+	LibraryColumns            LibraryColumns    `json:"libraryColumns"`
+	OriginalsColumns          OriginalsColumns  `json:"originalsColumns"`
+	Motion                    bool              `json:"motion"`
+	ShowAdmin                 bool              `json:"showAdmin"`
+	IdleWakePx                int               `json:"idleWakePx"`
+	SidebarWidth              int               `json:"sidebarWidth"`
+	Dock                      Dock              `json:"dock"`
+	Appearance                Appearance        `json:"appearance"`
+	LowMemory                 LowMemorySettings `json:"lowMemory"`
+	Storages                  []Storage         `json:"storages"`
 
 	// 旧页面仍会发送资料库列设置，解码后直接丢弃，避免升级后保存设置报错。
 	LegacyLibraryDisplay json.RawMessage `json:"libraryDisplay,omitempty"`
@@ -161,6 +171,26 @@ func Default() Settings {
 		},
 		Storages: []Storage{{ID: "local", Type: "local", Builtin: true}},
 	}
+}
+
+func (s Settings) EffectiveLowMemory(low bool) LowMemorySettings {
+	if low {
+		return LowMemorySettings{
+			SequentialImport:   true,
+			WeakPasswordHash:   true,
+			LimitGoMemory:      true,
+			FFmpegSingleThread: true,
+			SerialUploads:      true,
+			CompactSQLite:      true,
+		}
+	}
+	return s.LowMemory
+}
+
+func (s Settings) Effective(low bool) Settings {
+	next := s
+	next.LowMemory = s.EffectiveLowMemory(low)
+	return next
 }
 
 const defaultPageInfo = `# Tiny MusicRadio
@@ -492,5 +522,6 @@ func Public(s Settings) map[string]any {
 	_ = json.Unmarshal(raw, &out)
 	delete(out, "storages")
 	delete(out, "keepOriginalStorage")
+	delete(out, "lowMemory")
 	return out
 }
