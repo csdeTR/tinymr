@@ -159,6 +159,7 @@ func clearDatabase(ctx context.Context, db *sql.DB) error {
 		`DELETE FROM import_jobs`,
 		`DELETE FROM originals_staging`,
 		`DELETE FROM original_transfers`,
+		`DELETE FROM upload_sessions`,
 		`DELETE FROM pending_remote_deletes`,
 		`DELETE FROM storage_retirements`,
 		`DELETE FROM playhead`,

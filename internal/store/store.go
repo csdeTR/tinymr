@@ -17,7 +17,15 @@ type Store struct {
 	Path string
 }
 
+type Options struct {
+	LowMemory bool
+}
+
 func Open(ctx context.Context, path string) (*Store, error) {
+	return OpenWithOptions(ctx, path, Options{})
+}
+
+func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, error) {
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return nil, fmt.Errorf("resolve database path: %w", err)
@@ -32,14 +40,24 @@ func Open(ctx context.Context, path string) (*Store, error) {
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
+	if opts.LowMemory {
+		q.Add("_pragma", "cache_size(-2000)")
+		q.Add("_pragma", "mmap_size(0)")
+		q.Add("_pragma", "temp_store(FILE)")
+	}
 	u.RawQuery = q.Encode()
 
 	db, err := sql.Open("sqlite", u.String())
 	if err != nil {
 		return nil, fmt.Errorf("open database: %w", err)
 	}
-	db.SetMaxOpenConns(4)
-	db.SetMaxIdleConns(4)
+	if opts.LowMemory {
+		db.SetMaxOpenConns(2)
+		db.SetMaxIdleConns(2)
+	} else {
+		db.SetMaxOpenConns(4)
+		db.SetMaxIdleConns(4)
+	}
 	db.SetConnMaxIdleTime(5 * time.Minute)
 
 	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)

@@ -34,11 +34,7 @@ func (s *Server) handleAdminData(w http.ResponseWriter, r *http.Request) {
 	case "import":
 		s.handleImport(w, r, parts[1:])
 	case "upload":
-		if len(parts) != 1 || r.Method != http.MethodPost {
-			methodNotAllowed(w)
-			return
-		}
-		s.handleUpload(w, r)
+		s.handleUploadRoute(w, r, parts[1:])
 	case "originals":
 		s.handleOriginals(w, r)
 	case "storages":

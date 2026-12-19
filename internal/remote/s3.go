@@ -18,9 +18,10 @@ import (
 type s3Client struct {
 	client *minio.Client
 	bucket string
+	opts   Options
 }
 
-func newS3(st settings.Storage) (Client, error) {
+func newS3(st settings.Storage, opts Options) (Client, error) {
 	if strings.TrimSpace(st.Endpoint) == "" || strings.TrimSpace(st.Bucket) == "" {
 		return nil, errors.New("endpoint and bucket are required")
 	}
@@ -41,7 +42,7 @@ func newS3(st settings.Storage) (Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &s3Client{client: client, bucket: st.Bucket}, nil
+	return &s3Client{client: client, bucket: st.Bucket, opts: opts}, nil
 }
 
 func normalizeEndpoint(raw string) (host string, secure bool, err error) {
@@ -102,7 +103,14 @@ func (c *s3Client) Test(ctx context.Context) error {
 }
 
 func (c *s3Client) Put(ctx context.Context, key string, body io.Reader, size int64, contentType string) error {
-	_, err := c.client.PutObject(ctx, c.bucket, key, body, size, minio.PutObjectOptions{ContentType: contentType})
+	opts := minio.PutObjectOptions{ContentType: contentType}
+	if c.opts.PartSize > 0 {
+		opts.PartSize = c.opts.PartSize
+	}
+	if c.opts.NumThreads > 0 {
+		opts.NumThreads = c.opts.NumThreads
+	}
+	_, err := c.client.PutObject(ctx, c.bucket, key, body, size, opts)
 	return s3Error("s3 put", err)
 }
 

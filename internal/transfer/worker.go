@@ -74,7 +74,7 @@ func (q *Queue) claim(ctx context.Context) (*Transfer, error) {
 	var kind, state string
 	var cancel int
 	err := q.cfg.Store.DB.QueryRowContext(ctx, `UPDATE original_transfers
-		SET state = 'running', attempts = attempts + 1, started_at = ?, next_attempt_at = 0, updated_at = ?
+		SET state = 'running', started_at = ?, next_attempt_at = 0, updated_at = ?
 		WHERE id = (
 			SELECT id FROM original_transfers
 			WHERE state = 'pending' AND cancel_requested = 0 AND next_attempt_at <= ?
@@ -115,7 +115,13 @@ func (q *Queue) execute(parent context.Context, transfer Transfer) {
 		close(done)
 		cancel()
 	}()
-	err := q.transfer(runCtx, transfer)
+	release, err := q.cfg.Gate.Acquire(runCtx)
+	if err != nil {
+		q.finish(parent, transfer, err)
+		return
+	}
+	err = q.transfer(runCtx, transfer)
+	release()
 	q.finish(parent, transfer, err)
 	if err == nil && (transfer.Kind == KindMigrate || transfer.Kind == KindMove) && transfer.SourceStorage != "local" {
 		q.finalizeRetirement(context.WithoutCancel(parent), transfer.SourceStorage)
@@ -444,11 +450,12 @@ func (q *Queue) finish(parent context.Context, transfer Transfer, err error) {
 			transferred_bytes = 0, last_error = '', updated_at = ? WHERE id = ?`, now, transfer.ID)
 		return
 	}
+	policy := q.retryPolicy(ctx)
 	permanentFailure := isPermanent(err)
 	if strings.Contains(err.Error(), "size mismatch") {
-		permanentFailure = transfer.Attempts >= 2
+		permanentFailure = transfer.Attempts >= 1
 	}
-	if permanentFailure || transfer.Attempts >= q.cfg.MaxAttempts {
+	if permanentFailure || transfer.Attempts >= policy.maxRetries {
 		message := truncateError(err.Error())
 		_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'failed', last_error = ?,
 			started_at = 0, updated_at = ? WHERE id = ?`, message, now, transfer.ID)
@@ -456,14 +463,55 @@ func (q *Queue) finish(parent context.Context, transfer Transfer, err error) {
 			WHERE id = ?`, message, now, transfer.TrackID)
 		return
 	}
-	delay := q.backoff(transfer.Attempts)
+	nextRetries := transfer.Attempts + 1
+	var delay time.Duration
+	if policy.fixed {
+		delay = policy.fixedDelay
+		if policy.maxTotal > 0 {
+			used := time.Duration(transfer.Attempts) * policy.fixedDelay
+			if used >= policy.maxTotal {
+				delay = 0
+			} else if used+delay > policy.maxTotal {
+				delay = policy.maxTotal - used
+			}
+		}
+	} else {
+		delay = q.backoff(nextRetries)
+	}
 	next := now + delay.Milliseconds()
-	_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'pending', next_attempt_at = ?,
+	_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'pending', attempts = ?, next_attempt_at = ?,
 		transferred_bytes = 0, last_error = ?, started_at = 0, updated_at = ? WHERE id = ?`,
-		next, truncateError(err.Error()), now, transfer.ID)
+		nextRetries, next, truncateError(err.Error()), now, transfer.ID)
 	_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET remote_state = 'pending', remote_error = '', updated_at = ?
 		WHERE id = ?`, now, transfer.TrackID)
 	time.AfterFunc(delay, q.Notify)
+}
+
+type retryPolicy struct {
+	maxRetries int
+	fixed      bool
+	fixedDelay time.Duration
+	maxTotal   time.Duration
+}
+
+func (q *Queue) retryPolicy(ctx context.Context) retryPolicy {
+	sequential := q.cfg.LowMemory
+	if cfg, err := settings.Load(ctx, q.cfg.Store.DB); err == nil && cfg.LowMemory.SequentialImport {
+		sequential = true
+	}
+	if sequential {
+		return retryPolicy{
+			maxRetries: 5,
+			fixed:      true,
+			fixedDelay: 5 * time.Second,
+			maxTotal:   10 * time.Minute,
+		}
+	}
+	maxRetries := q.cfg.MaxAttempts - 1
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	return retryPolicy{maxRetries: maxRetries}
 }
 
 func (q *Queue) backoff(attempts int) time.Duration {

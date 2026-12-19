@@ -1,9 +1,9 @@
 package web
 
 import (
+	"errors"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,73 +16,79 @@ import (
 func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 	maxBytes := s.cfg.MaxUploadMB << 20
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "上传内容超过大小限制。")
-		return
-	}
-	if r.MultipartForm == nil {
-		writeError(w, http.StatusBadRequest, "no_files", "未收到文件。")
-		return
-	}
-	files := append([]*multipart.FileHeader{}, r.MultipartForm.File["file"]...)
-	files = append(files, r.MultipartForm.File["files"]...)
-	if len(files) == 0 {
-		writeError(w, http.StatusBadRequest, "no_files", "未收到文件。")
-		return
-	}
-	if len(files) > 100 {
-		writeError(w, http.StatusBadRequest, "too_many_files", "单次最多上传 100 个文件。")
+	reader, err := r.MultipartReader()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_multipart", "上传格式无效。")
 		return
 	}
 	incoming := filepath.Join(s.cfg.DataDir, "incoming")
-	uploaded := make([]string, 0, len(files))
-	for _, header := range files {
-		if !transcode.IsAudioFile(header.Filename) {
+	uploaded := make([]string, 0, 4)
+	count := 0
+	for {
+		part, err := reader.NextPart()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			writeMultipartError(w, err)
+			return
+		}
+		name := part.FileName()
+		field := part.FormName()
+		if name == "" || (field != "file" && field != "files") {
+			_, _ = io.Copy(io.Discard, part)
+			_ = part.Close()
+			continue
+		}
+		count++
+		if count > 100 {
+			_ = part.Close()
+			writeError(w, http.StatusBadRequest, "too_many_files", "单次最多上传 100 个文件。")
+			return
+		}
+		if !transcode.IsAudioFile(name) {
+			_ = part.Close()
 			writeError(w, http.StatusBadRequest, "unsupported_type", "仅支持常见音频格式。")
 			return
 		}
-		if header.Size > maxBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "单个文件超过大小限制。")
+		tmpPath, _, err := streamFilePart(part, incoming, maxBytes)
+		_ = part.Close()
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) || errors.Is(err, errPartTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "单个文件超过大小限制。")
+			} else {
+				writeErrorDetail(w, http.StatusInternalServerError, "upload_failed", "保存上传文件失败。", err.Error())
+			}
 			return
 		}
-		name := safeUploadName(header.Filename)
-		target := filepath.Join(incoming, name)
+		fileName := safeUploadName(name)
+		target := filepath.Join(incoming, fileName)
 		if _, err := os.Stat(target); err == nil {
-			target = uniqueTarget(incoming, name)
-			name = filepath.Base(target)
+			target = uniqueTarget(incoming, fileName)
+			fileName = filepath.Base(target)
 		}
-		if err := saveUpload(header, target); err != nil {
+		if err := os.Rename(tmpPath, target); err != nil {
+			_ = os.Remove(tmpPath)
 			writeErrorDetail(w, http.StatusInternalServerError, "upload_failed", "保存上传文件失败。", err.Error())
 			return
 		}
-		uploaded = append(uploaded, name)
+		uploaded = append(uploaded, fileName)
+	}
+	if len(uploaded) == 0 {
+		writeError(w, http.StatusBadRequest, "no_files", "未收到文件。")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"uploaded": uploaded})
 }
 
-func saveUpload(header *multipart.FileHeader, target string) error {
-	src, err := header.Open()
-	if err != nil {
-		return err
+func writeMultipartError(w http.ResponseWriter, err error) {
+	var maxErr *http.MaxBytesError
+	if errors.As(err, &maxErr) {
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "上传内容超过大小限制。")
+		return
 	}
-	defer src.Close()
-	tmp, err := os.CreateTemp(filepath.Dir(target), ".upload-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer os.Remove(tmpName)
-	if _, err := io.Copy(tmp, src); err != nil {
-		tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, target)
+	writeErrorDetail(w, http.StatusBadRequest, "invalid_multipart", "上传格式无效。", err.Error())
 }
 
 func safeUploadName(input string) string {

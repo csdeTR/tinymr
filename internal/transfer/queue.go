@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/lowmem"
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
@@ -34,6 +35,8 @@ type Config struct {
 	MaxAttempts int
 	BackoffBase time.Duration
 	NewRemote   func(settings.Storage) (remote.Client, error)
+	Gate        *lowmem.Gate
+	LowMemory   bool
 }
 
 type Queue struct {
@@ -262,35 +265,40 @@ func (q *Queue) recover(ctx context.Context) error {
 }
 
 func (q *Queue) EnqueueUpload(ctx context.Context, req UploadRequest) (bool, error) {
+	_, queued, err := q.EnqueueUploadWithID(ctx, req)
+	return queued, err
+}
+
+func (q *Queue) EnqueueUploadWithID(ctx context.Context, req UploadRequest) (int64, bool, error) {
 	cfg, err := settings.Load(ctx, q.cfg.Store.DB)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	return q.enqueueUpload(ctx, cfg, req)
 }
 
-func (q *Queue) enqueueUpload(ctx context.Context, cfg settings.Settings, req UploadRequest) (bool, error) {
+func (q *Queue) enqueueUpload(ctx context.Context, cfg settings.Settings, req UploadRequest) (int64, bool, error) {
 	target, err := findStorage(cfg, req.TargetStorage)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if target.Type == "local" {
-		return false, errors.New("target storage must be remote")
+		return 0, false, errors.New("target storage must be remote")
 	}
 	track, err := q.cfg.Catalog.Track(ctx, req.TrackID)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	sourcePath := strings.TrimSpace(req.SourcePath)
 	if sourcePath == "" {
 		sourcePath = track.OriginalPath
 	}
 	if sourcePath == "" {
-		return false, errors.New("source file is not available")
+		return 0, false, errors.New("source file is not available")
 	}
 	info, err := os.Stat(sourcePath)
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	key := strings.TrimSpace(req.TargetKey)
 	if key == "" {
@@ -319,16 +327,16 @@ func (q *Queue) enqueueUpload(ctx context.Context, cfg settings.Settings, req Up
 		track.ID, sourcePath, track.SourceSHA256, req.TargetStorage, key, info.Size(),
 		req.CleanupStorage, req.CleanupKey, now, now).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return 0, false, nil
 	}
 	if err != nil {
-		return false, err
+		return 0, false, err
 	}
 	if _, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET remote_state = 'pending', remote_error = '', updated_at = ? WHERE id = ?`, now, track.ID); err != nil {
-		return false, err
+		return 0, false, err
 	}
 	q.Notify()
-	return true, nil
+	return id, true, nil
 }
 
 func (q *Queue) EnqueueMigration(ctx context.Context, req MigrationRequest) (bool, error) {
@@ -612,7 +620,7 @@ func (q *Queue) EnqueueSyncAll(ctx context.Context, targetStorage string) (Enque
 			req.CleanupStorage = track.OriginalStorage
 			req.CleanupKey = track.OriginalKey
 		}
-		ok, err := q.enqueueUpload(ctx, cfg, req)
+		_, ok, err := q.enqueueUpload(ctx, cfg, req)
 		if err != nil {
 			result.skip(SkipQueueError)
 			continue

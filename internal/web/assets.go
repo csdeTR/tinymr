@@ -5,12 +5,12 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
 	_ "image/png"
 	"io"
-	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -51,17 +51,22 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 		maxBytes = 8 << 20
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", fmt.Sprintf("素材超过 %d MB 限制。", maxBytes>>20))
-		return
-	}
-	header, file, err := firstUploadedFile(r)
+	reader, err := r.MultipartReader()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "no_files", "未收到文件。")
+		writeError(w, http.StatusBadRequest, "invalid_multipart", "上传格式无效。")
 		return
 	}
-	defer file.Close()
-	ext := strings.ToLower(filepath.Ext(header.Filename))
+	part, err := nextFilePart(reader)
+	if err != nil {
+		if errors.Is(err, io.EOF) {
+			writeError(w, http.StatusBadRequest, "no_files", "未收到文件。")
+		} else {
+			writeMultipartError(w, err)
+		}
+		return
+	}
+	defer part.Close()
+	ext := strings.ToLower(filepath.Ext(part.FileName()))
 	allowed := false
 	for _, want := range exts {
 		if ext == want {
@@ -84,26 +89,17 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	target := filepath.Join(dir, name)
-	tmp, err := os.CreateTemp(dir, ".asset-*")
+	tmpName, _, err := streamFilePart(part, dir, maxBytes)
 	if err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) || errors.Is(err, errPartTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", fmt.Sprintf("素材超过 %d MB 限制。", maxBytes>>20))
+		} else {
+			writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
+		}
 		return
 	}
-	tmpName := tmp.Name()
 	defer os.Remove(tmpName)
-	if _, err := io.Copy(tmp, file); err != nil {
-		tmp.Close()
-		writeError(w, http.StatusBadRequest, "upload_too_large", "素材超过大小限制。")
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
-		return
-	}
-	if err := os.Chmod(tmpName, 0o644); err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "asset_failed", "保存素材失败。", err.Error())
-		return
-	}
 	if kind == "artwork" {
 		img, err := os.Open(tmpName)
 		if err != nil {
@@ -130,22 +126,6 @@ func (s *Server) handleAssetUpload(w http.ResponseWriter, r *http.Request) {
 		"url":  "/media/" + kind + "/" + name,
 		"kind": kind,
 	})
-}
-
-func firstUploadedFile(r *http.Request) (*multipart.FileHeader, multipart.File, error) {
-	if r.MultipartForm == nil {
-		return nil, nil, http.ErrMissingFile
-	}
-	headers := append([]*multipart.FileHeader{}, r.MultipartForm.File["file"]...)
-	headers = append(headers, r.MultipartForm.File["files"]...)
-	if len(headers) == 0 {
-		return nil, nil, http.ErrMissingFile
-	}
-	file, err := headers[0].Open()
-	if err != nil {
-		return nil, nil, err
-	}
-	return headers[0], file, nil
 }
 
 func randomAssetName(ext string) (string, error) {

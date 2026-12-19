@@ -2,6 +2,7 @@ package web
 
 import (
 	"errors"
+	"io"
 	"net/http"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
@@ -58,33 +59,34 @@ func (s *Server) handleTrackOriginal(w http.ResponseWriter, r *http.Request, tra
 		}
 		maxBytes := s.cfg.MaxUploadMB << 20
 		r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
-		if err := r.ParseMultipartForm(32 << 20); err != nil {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "上传内容超过大小限制。")
+		reader, err := r.MultipartReader()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", "上传格式无效。")
 			return
 		}
-		if r.MultipartForm == nil || len(r.MultipartForm.File["file"]) == 0 {
-			writeError(w, http.StatusBadRequest, "no_file", "未收到文件。")
+		part, err := nextFilePart(reader)
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				writeError(w, http.StatusBadRequest, "no_file", "未收到文件。")
+			} else {
+				writeMultipartError(w, err)
+			}
 			return
 		}
-		header := r.MultipartForm.File["file"][0]
-		if !transcode.IsAudioFile(header.Filename) {
+		defer part.Close()
+		if !transcode.IsAudioFile(part.FileName()) {
 			writeError(w, http.StatusBadRequest, "unsupported_type", "仅支持常见音频格式。")
 			return
 		}
-		if header.Size > maxBytes {
-			writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "单个文件超过大小限制。")
-			return
-		}
-		file, err := header.Open()
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "upload_failed", "读取上传文件失败。")
-			return
-		}
-		defer file.Close()
-		prepared, err := s.transcode.PrepareOriginal(ctx, trackID, file, header.Filename)
+		prepared, err := s.transcode.PrepareOriginal(ctx, trackID, part, part.FileName(), maxBytes)
 		if err != nil {
 			if errors.Is(err, catalog.ErrNotFound) {
 				s.dataError(w, err)
+				return
+			}
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) || errors.Is(err, transcode.ErrOriginalTooLarge) {
+				writeError(w, http.StatusRequestEntityTooLarge, "upload_too_large", "单个文件超过大小限制。")
 				return
 			}
 			writeError(w, http.StatusBadRequest, "original_invalid", "原始文件处理失败："+err.Error())

@@ -79,7 +79,7 @@ func (s *Service) cleanupStaging(ctx context.Context) {
 	}
 }
 
-func (s *Service) PrepareOriginal(ctx context.Context, trackID string, src io.Reader, originalName string) (OriginalPreparation, error) {
+func (s *Service) PrepareOriginal(ctx context.Context, trackID string, src io.Reader, originalName string, maxBytes ...int64) (OriginalPreparation, error) {
 	if _, err := s.catalog.Track(ctx, trackID); err != nil {
 		return OriginalPreparation{}, err
 	}
@@ -99,40 +99,51 @@ func (s *Service) PrepareOriginal(ctx context.Context, trackID string, src io.Re
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return OriginalPreparation{}, err
 	}
-	path := filepath.Join(dir, token+ext)
-	out, err := os.Create(path)
+	tmp, err := os.CreateTemp(dir, ".orig-*")
 	if err != nil {
 		return OriginalPreparation{}, err
 	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 	hash := sha256.New()
-	size, err := io.Copy(io.MultiWriter(out, hash), src)
+	size, err := io.Copy(io.MultiWriter(tmp, hash), src)
 	if err != nil {
-		out.Close()
-		os.Remove(path)
+		_ = tmp.Close()
 		return OriginalPreparation{}, err
 	}
-	if err := out.Sync(); err != nil {
-		out.Close()
-		os.Remove(path)
+	if len(maxBytes) > 0 && maxBytes[0] > 0 && size > maxBytes[0] {
+		_ = tmp.Close()
+		return OriginalPreparation{}, ErrOriginalTooLarge
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
 		return OriginalPreparation{}, err
 	}
-	if err := out.Close(); err != nil {
-		os.Remove(path)
+	if err := tmp.Close(); err != nil {
 		return OriginalPreparation{}, err
 	}
-	probe, err := probeFile(ctx, s.cfg.FFprobe, path)
+	probe, err := probeFile(ctx, s.cfg.FFprobe, tmpPath)
 	if err != nil {
-		os.Remove(path)
 		return OriginalPreparation{}, err
 	}
+	finalPath := filepath.Join(dir, token+ext)
+	if err := os.Rename(tmpPath, finalPath); err != nil {
+		return OriginalPreparation{}, err
+	}
+	cleanup = false
 	meta := Metadata{Title: probe.Title, Artist: probe.Artist, Album: probe.Album}
 	metadataJSON, _ := json.Marshal(meta)
 	now := time.Now().UnixMilli()
 	if _, err := s.store.DB.ExecContext(ctx, `INSERT INTO originals_staging
 		(token, track_id, path, original_name, sha256, size_bytes, metadata_json, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-		token, trackID, path, originalName, hex.EncodeToString(hash.Sum(nil)), size, string(metadataJSON), now); err != nil {
-		os.Remove(path)
+		token, trackID, finalPath, originalName, hex.EncodeToString(hash.Sum(nil)), size, string(metadataJSON), now); err != nil {
+		_ = os.Remove(finalPath)
 		return OriginalPreparation{}, err
 	}
 	return OriginalPreparation{

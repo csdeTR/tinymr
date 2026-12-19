@@ -43,6 +43,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_settings", "设置值无效。")
 			return
 		}
+		if s.lowMemory {
+			next.LowMemory = current.LowMemory
+		}
 		// 旧页面没有 cacheExtended，超过 600 秒的请求按扩展窗口处理，避免升级后保存失败。
 		if next.CacheSeconds > 600 && !next.CacheExtended {
 			next.CacheExtended = true
@@ -98,9 +101,13 @@ func (s *Server) writeSettings(w http.ResponseWriter, r *http.Request) {
 	hash, hashErr := s.store.Setting(ctx, store.KeyPlayPasswordHash)
 	username, _ := s.store.Setting(ctx, store.KeyAdminUsername)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"settings":        maskSettings(cfg),
+		"settings":        maskSettings(cfg.Effective(s.lowMemory)),
 		"playPasswordSet": hashErr == nil && hash != "",
 		"adminUsername":   username,
+		"lowMemory": map[string]any{
+			"active":           s.lowMemory,
+			"memoryLimitBytes": s.memoryLimitBytes,
+		},
 	})
 }
 
@@ -143,7 +150,7 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_password", "收听密码长度需为 4 至 256 个字符。")
 			return
 		}
-		hash, err := auth.HashPassword(body.Password)
+		hash, err := auth.HashPasswordWithParams(body.Password, s.passwordParams)
 		if err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 			return

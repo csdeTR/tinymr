@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
@@ -21,6 +23,7 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/catalog"
+	"github.com/csdeTR/tinymr/internal/lowmem"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/timeline"
@@ -38,6 +41,7 @@ var (
 	ErrIncomingInUse       = errors.New("incoming file is in use")
 	ErrJobActive           = errors.New("track has an active transcode job")
 	ErrOriginalChanged     = errors.New("track original file changed during transcoding")
+	ErrOriginalTooLarge    = errors.New("original file exceeds size limit")
 	ErrRecycleTargetExists = errors.New("recycle target already exists")
 )
 
@@ -81,6 +85,7 @@ type Service struct {
 	store      *store.Store
 	catalog    *catalog.Catalog
 	transfers  *transfer.Queue
+	gate       *lowmem.Gate
 	notify     chan struct{}
 	audioDone  func(string)
 	cacheGuard interface {
@@ -103,9 +108,11 @@ type runState struct {
 }
 
 type Config struct {
-	DataDir string
-	FFmpeg  string
-	FFprobe string
+	DataDir      string
+	FFmpeg       string
+	FFprobe      string
+	LowMemory    bool
+	FreeOSMemory bool
 }
 
 func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
@@ -120,6 +127,19 @@ func New(cfg Config, st *store.Store, cat *catalog.Catalog) *Service {
 
 func (s *Service) SetTransferQueue(queue *transfer.Queue) {
 	s.transfers = queue
+}
+
+func (s *Service) SetResourceGate(gate *lowmem.Gate) {
+	s.gate = gate
+}
+
+func (s *Service) withResource(ctx context.Context, fn func() error) error {
+	release, err := s.gate.Acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	return fn()
 }
 
 func (s *Service) SetAudioReplacedHook(hook func(string)) {
@@ -200,7 +220,7 @@ func (s *Service) recover(ctx context.Context) error {
 	entries, err := os.ReadDir(tmp)
 	if err == nil {
 		for _, entry := range entries {
-			if entry.Name() == "transfers" || entry.Name() == "orig" {
+			if entry.Name() == "transfers" || entry.Name() == "orig" || entry.Name() == "upload-sessions" {
 				continue
 			}
 			_ = os.RemoveAll(filepath.Join(tmp, entry.Name()))
@@ -231,6 +251,9 @@ func (s *Service) loop(ctx context.Context) {
 				break
 			}
 			s.runJob(ctx, *job)
+			if s.cfg.FreeOSMemory {
+				debug.FreeOSMemory()
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -1026,8 +1049,12 @@ func (s *Service) process(ctx context.Context, job Job) {
 		s.fail(ctx, job, errors.New("原始文件不存在"))
 		return
 	}
-	probe, err := probeFile(ctx, s.cfg.FFprobe, inputPath)
-	if err != nil {
+	probe := probeResult{}
+	if err := s.withResource(ctx, func() error {
+		var probeErr error
+		probe, probeErr = probeFile(ctx, s.cfg.FFprobe, inputPath)
+		return probeErr
+	}); err != nil {
 		if ctx.Err() != nil {
 			s.pauseCanceled(ctx, job)
 			return
@@ -1165,8 +1192,11 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 
 	s.setJob(ctx, job.ID, StatusTranscoding, 0, "")
-	err = runFFmpeg(ctx, s.cfg.FFmpeg, inputPath, tmpDir, bitrate, probe.DurationMS, func(progress float64) {
-		s.setJob(ctx, job.ID, StatusTranscoding, progress, "")
+	singleThread := s.cfg.LowMemory || settingsValue.LowMemory.FFmpegSingleThread
+	err = s.withResource(ctx, func() error {
+		return runFFmpeg(ctx, s.cfg.FFmpeg, inputPath, tmpDir, bitrate, probe.DurationMS, func(progress float64) {
+			s.setJob(ctx, job.ID, StatusTranscoding, progress, "")
+		}, singleThread)
 	})
 	if err != nil {
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
@@ -1368,6 +1398,8 @@ func (s *Service) process(ctx context.Context, job Job) {
 		_ = os.Remove(job.SourcePath)
 	}
 
+	transferID := int64(0)
+	queuedTransfer := false
 	switch {
 	case uploadTarget == "" || originalPath == "":
 		_ = s.catalog.SetRemoteState(ctx, trackID, "", "")
@@ -1382,16 +1414,51 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if isRetranscode {
 			req.TargetKey = existing.OriginalKey
 		}
-		queued, queueErr := s.transfers.EnqueueUpload(ctx, req)
+		id, queued, queueErr := s.transfers.EnqueueUploadWithID(ctx, req)
 		if queueErr != nil {
 			_ = s.catalog.SetRemoteState(ctx, trackID, "failed", truncateError(queueErr))
 		} else if !queued {
 			_ = s.catalog.SetRemoteState(ctx, trackID, "failed", "该曲目已有传输任务")
+		} else {
+			transferID = id
+			queuedTransfer = true
 		}
 	}
 
 	s.setJob(ctx, job.ID, StatusReady, 100, "")
 	s.setJobTrack(ctx, job.ID, trackID)
+	if queuedTransfer && (s.cfg.LowMemory || settingsValue.LowMemory.SequentialImport) {
+		slog.Info("import waiting for transfer", "job", job.ID, "track", trackID, "transfer", transferID)
+		s.waitTransfer(ctx, trackID, transferID)
+	}
+}
+
+func (s *Service) waitTransfer(ctx context.Context, trackID string, transferID int64) {
+	started := time.Now()
+	result, err := s.transfers.WaitAttempt(ctx, transferID)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Warn("wait transfer failed", "track", trackID, "transfer", transferID, "error", err)
+		}
+		return
+	}
+	elapsed := time.Since(started).Round(time.Millisecond)
+	switch result.Outcome {
+	case transfer.AttemptSucceeded:
+		slog.Info("import transfer finished", "track", trackID, "transfer", transferID, "retries", result.Retries, "elapsed", elapsed)
+	case transfer.AttemptPermanent:
+		message := result.LastError
+		if message == "" {
+			message = "远端传输失败"
+		}
+		_ = s.catalog.SetRemoteState(context.WithoutCancel(ctx), trackID, "failed", truncateError(errors.New(message)))
+		slog.Warn("import transfer failed", "track", trackID, "transfer", transferID, "retries", result.Retries, "error", message)
+	case transfer.AttemptPaused:
+		_ = s.catalog.SetRemoteState(context.WithoutCancel(ctx), trackID, "pending", "等待传输队列恢复")
+		slog.Warn("import transfer paused", "track", trackID, "transfer", transferID, "retries", result.Retries)
+	default:
+		slog.Warn("import transfer missing", "track", trackID, "transfer", transferID, "outcome", result.Outcome)
+	}
 }
 
 func truncateError(err error) string {
@@ -1553,13 +1620,18 @@ func tagValue(tags map[string]string, names ...string) string {
 	return ""
 }
 
-func runFFmpeg(ctx context.Context, ffmpeg, source, dir string, bitrate int, durationMS int64, onProgress func(float64)) error {
+func ffmpegArgs(source, dir string, bitrate int, singleThread bool) []string {
 	args := []string{
 		"-hide_banner", "-nostdin", "-y",
 		"-i", source,
 		"-map", "0:a:0", "-vn",
 		"-c:a", "aac", "-b:a", fmt.Sprintf("%dk", bitrate),
 		"-ar", "48000", "-ac", "2",
+	}
+	if singleThread {
+		args = append(args, "-threads", "1")
+	}
+	return append(args,
 		"-f", "hls",
 		"-hls_time", "4",
 		"-hls_playlist_type", "vod",
@@ -1570,7 +1642,11 @@ func runFFmpeg(ctx context.Context, ffmpeg, source, dir string, bitrate int, dur
 		"-hls_list_size", "0",
 		"-progress", "pipe:1", "-nostats",
 		filepath.Join(dir, "index.m3u8"),
-	}
+	)
+}
+
+func runFFmpeg(ctx context.Context, ffmpeg, source, dir string, bitrate int, durationMS int64, onProgress func(float64), singleThread bool) error {
+	args := ffmpegArgs(source, dir, bitrate, singleThread)
 	cmd := exec.CommandContext(ctx, ffmpeg, args...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

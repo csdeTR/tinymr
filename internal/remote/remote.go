@@ -72,10 +72,19 @@ func IsPermanent(err error) bool {
 	return false
 }
 
+type Options struct {
+	PartSize   uint64
+	NumThreads uint
+}
+
 func New(st settings.Storage) (Client, error) {
+	return NewWithOptions(st, Options{})
+}
+
+func NewWithOptions(st settings.Storage, opts Options) (Client, error) {
 	switch st.Type {
 	case "s3":
-		return newS3(st)
+		return newS3(st, opts)
 	case "webdav":
 		return newWebDAV(st)
 	default:

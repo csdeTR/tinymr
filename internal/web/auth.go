@@ -83,6 +83,10 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"authenticated": authenticated,
 		"username":      username,
 		"settings":      settings.Public(cfg),
+		"lowMemory": map[string]any{
+			"active":           s.lowMemory,
+			"memoryLimitBytes": s.memoryLimitBytes,
+		},
 	})
 }
 
@@ -248,7 +252,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_settings", "初始化设置无效。")
 		return
 	}
-	hash, err := auth.HashPassword(req.Password)
+	hash, err := auth.HashPasswordWithParams(req.Password, s.passwordParams)
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 		return
@@ -456,7 +460,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 8 至 256 个字符。")
 			return
 		}
-		newHash, err = auth.HashPassword(req.Password)
+		newHash, err = auth.HashPasswordWithParams(req.Password, s.passwordParams)
 		if err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "生成密码哈希失败。", err.Error())
 			return

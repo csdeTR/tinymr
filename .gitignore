@@ -4,6 +4,7 @@
 !/internal/catalog/
 !/internal/config/
 !/internal/library/
+!/internal/lowmem/
 !/internal/maintenance/
 !/internal/remote/
 !/internal/settings/

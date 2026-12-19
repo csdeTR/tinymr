@@ -18,7 +18,9 @@ import (
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/apptime"
+	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/config"
+	"github.com/csdeTR/tinymr/internal/lowmem"
 	"github.com/csdeTR/tinymr/internal/maintenance"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
@@ -50,6 +52,8 @@ func run() error {
 	configPath := fs.String("config", defaultConfigPath(baseDir), "path to config.json")
 	reset := fs.Bool("reset", false, "reset all data and return to initial setup")
 	resetAccess := fs.Bool("reset-access", false, "reset admin credentials to admin/admin123")
+	lowMemory := fs.Bool("low-memory", false, "force low-memory mode")
+	noLowMemory := fs.Bool("no-low-memory", false, "force standard mode")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(os.Stdout)
@@ -58,6 +62,15 @@ func run() error {
 		printUsage(os.Stderr)
 		return &exitError{code: 2, err: err}
 	}
+	lowSet, noLowSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "low-memory":
+			lowSet = true
+		case "no-low-memory":
+			noLowSet = true
+		}
+	})
 	if rest := fs.Args(); len(rest) > 0 {
 		if len(rest) == 1 && rest[0] == "help" {
 			printUsage(os.Stdout)
@@ -76,17 +89,28 @@ func run() error {
 	}
 	slog.SetDefault(slog.New(newLogHandler(parseLevel(cfg.LogLevel))))
 
+	maintenanceCommand := *reset || *resetAccess
+	decision, err := resolveRuntimeMode(lowSet, *lowMemory, noLowSet, *noLowMemory, maintenanceCommand)
+	if err != nil {
+		return &exitError{code: exitConfig, err: err}
+	}
+	lowMode := decision.Mode == lowmem.ModeLow
+	memoryLimit := lowmem.MemoryLimitFor(decision.MemoryBytes)
+	if lowMode {
+		lowmem.Apply(memoryLimit)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	if *reset || *resetAccess {
+	if maintenanceCommand {
 		if err := cfg.EnsureDirs(); err != nil {
 			return err
 		}
 		if err := maintenance.CheckStopped(ctx, cfg); err != nil {
 			return err
 		}
-		st, err := store.Open(ctx, cfg.DBPath())
+		st, err := store.OpenWithOptions(ctx, cfg.DBPath(), store.Options{LowMemory: lowMode})
 		if err != nil {
 			return err
 		}
@@ -94,29 +118,61 @@ func run() error {
 		if *reset {
 			return runReset(ctx, cfg, st)
 		}
-		return runResetAccess(ctx, st)
+		stored, err := settings.Load(ctx, st.DB)
+		if err != nil {
+			return fmt.Errorf("load settings: %w", err)
+		}
+		params := auth.DefaultParams
+		if lowMode || stored.LowMemory.WeakPasswordHash {
+			params = auth.WeakParams
+		}
+		return runResetAccess(ctx, st, params)
 	}
 
 	if err := cfg.EnsureDirs(); err != nil {
 		return err
 	}
 
-	st, err := store.Open(ctx, cfg.DBPath())
+	st, stored, err := openRuntimeStore(ctx, cfg.DBPath(), lowMode)
 	if err != nil {
 		return err
 	}
 	defer st.Close()
-
-	stored, err := settings.Load(ctx, st.DB)
+	eff := stored.EffectiveLowMemory(lowMode)
+	if eff.LimitGoMemory && !lowMode {
+		lowmem.Apply(memoryLimit)
+	}
+	passwordParams, err := handlePasswordBudget(ctx, st, lowMode, stored)
 	if err != nil {
-		return fmt.Errorf("load settings: %w", err)
+		return err
+	}
+	if changed, err := maintenance.EnsurePlayPasswordConsistent(ctx, st); err != nil {
+		slog.Warn("check play password consistency", "error", err)
+	} else if changed {
+		slog.Warn("play password was enabled without a stored hash, disabled automatically")
 	}
 	if err := apptime.Set(stored.Timezone); err != nil {
 		slog.Warn("invalid stored timezone", "timezone", stored.Timezone, "error", err)
 		_ = apptime.Set("UTC")
 	}
 
-	srv := web.New(cfg, st)
+	srv := web.NewWithOptions(cfg, st, web.Options{
+		LowMemory:        lowMode,
+		MemoryLimitBytes: decision.MemoryBytes,
+		AuthParams:       passwordParams,
+		FreeOSMemory:     eff.LimitGoMemory,
+	})
+	if lowMode {
+		slog.Info("low-memory mode enabled",
+			"reason", decision.Source,
+			"mem_mb", decision.MemoryBytes>>20,
+			"argon2_memory_kib", auth.WeakParams.Memory,
+			"gomemlimit_mb", memoryLimit>>20,
+			"gogc", 50,
+			"ffmpeg_threads", 1,
+			"workers", 1,
+		)
+	}
 	if err := srv.Start(ctx); err != nil {
 		return err
 	}
@@ -132,7 +188,7 @@ func run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		slog.Info("tinymr listening", "addr", cfg.Listen, "data", cfg.DataDir)
+		slog.Info("tinymr listening", "addr", cfg.Listen, "data", cfg.DataDir, "low_memory", lowMode)
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}
@@ -196,9 +252,9 @@ func runReset(ctx context.Context, cfg config.Config, st *store.Store) error {
 	return nil
 }
 
-func runResetAccess(ctx context.Context, st *store.Store) error {
+func runResetAccess(ctx context.Context, st *store.Store, params auth.Params) error {
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Println("该操作会把管理员重置为 admin/admin123，并注销所有管理会话，其他数据保留。")
+	fmt.Println("该操作会把管理员重置为 admin/admin123，清除收听密码并注销所有管理会话，其他数据保留。")
 	confirm, err := readPrompt(reader, "继续？[y/N]：")
 	if err != nil {
 		return err
@@ -206,10 +262,14 @@ func runResetAccess(ctx context.Context, st *store.Store) error {
 	if !strings.EqualFold(confirm, "y") && !strings.EqualFold(confirm, "yes") {
 		return errors.New("reset access cancelled")
 	}
-	if err := maintenance.ResetAccess(ctx, st); err != nil {
+	if err := maintenance.ResetAccessWithOptions(ctx, st, maintenance.ResetAccessOptions{
+		Username: "admin",
+		Password: "admin123",
+		Params:   params,
+	}); err != nil {
 		return err
 	}
-	fmt.Println("管理员已重置为 admin/admin123，请登录后立即修改密码。")
+	fmt.Println("管理员已重置为 admin/admin123，收听密码已清除，请登录后立即修改密码。")
 	return nil
 }
 
@@ -221,6 +281,10 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "\treset all data and return to initial setup")
 	fmt.Fprintln(w, "  -reset-access")
 	fmt.Fprintln(w, "\treset admin credentials to admin/admin123")
+	fmt.Fprintln(w, "  -low-memory")
+	fmt.Fprintln(w, "\tforce low-memory mode")
+	fmt.Fprintln(w, "  -no-low-memory")
+	fmt.Fprintln(w, "\tforce standard mode")
 	fmt.Fprintln(w, "  -h, --help, help")
 	fmt.Fprintln(w, "\tshow this help")
 }

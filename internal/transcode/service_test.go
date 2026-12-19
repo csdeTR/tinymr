@@ -189,6 +189,19 @@ func TestDeleteIncomingFiles(t *testing.T) {
 	}
 }
 
+func TestFFmpegArgsSingleThread(t *testing.T) {
+	dir := filepath.Join("tmp", "job")
+	args := ffmpegArgs("source.mp3", dir, 128, true)
+	joined := strings.Join(args, " ")
+	if !strings.Contains(joined, "-threads 1") {
+		t.Fatalf("single-thread args missing -threads 1: %v", args)
+	}
+	standard := ffmpegArgs("source.mp3", dir, 128, false)
+	if strings.Contains(strings.Join(standard, " "), "-threads") {
+		t.Fatalf("standard args contain threads: %v", standard)
+	}
+}
+
 func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -198,7 +211,7 @@ func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	svc := New(Config{DataDir: dataDir}, st, catalog.New(st))
-	for _, dir := range []string{"transfers", "orig", "junk"} {
+	for _, dir := range []string{"transfers", "orig", "upload-sessions", "junk"} {
 		path := filepath.Join(dataDir, "tmp", dir)
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
@@ -210,7 +223,7 @@ func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
 	if err := svc.recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"transfers", "orig"} {
+	for _, dir := range []string{"transfers", "orig", "upload-sessions"} {
 		if _, err := os.Stat(filepath.Join(dataDir, "tmp", dir, "x")); err != nil {
 			t.Fatalf("%s was removed: %v", dir, err)
 		}

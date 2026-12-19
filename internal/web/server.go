@@ -20,6 +20,9 @@ import (
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/config"
 	"github.com/csdeTR/tinymr/internal/library"
+	"github.com/csdeTR/tinymr/internal/lowmem"
+	"github.com/csdeTR/tinymr/internal/remote"
+	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/timeline"
 	"github.com/csdeTR/tinymr/internal/transcode"
@@ -27,23 +30,37 @@ import (
 	webassets "github.com/csdeTR/tinymr/web"
 )
 
+type Options struct {
+	LowMemory        bool
+	MemoryLimitBytes uint64
+	AuthParams       auth.Params
+	Gate             *lowmem.Gate
+	TransferWorkers  int
+	RemoteOptions    remote.Options
+	FreeOSMemory     bool
+}
+
 type Server struct {
-	cfg           config.Config
-	store         *store.Store
-	catalog       *catalog.Catalog
-	library       *library.Manager
-	transcode     *transcode.Service
-	transfers     *transfer.Queue
-	engine        *timeline.Engine
-	listeners     *listenerTokens
-	presence      *Presence
-	loginLimiter  *auth.Limiter
-	setupLimiter  *auth.Limiter
-	envLimiter    *auth.Limiter
-	listenLimiter *auth.Limiter
-	pingLimiter   *auth.Limiter
-	playback      *playbackHub
-	handler       http.Handler
+	cfg              config.Config
+	store            *store.Store
+	catalog          *catalog.Catalog
+	library          *library.Manager
+	transcode        *transcode.Service
+	transfers        *transfer.Queue
+	engine           *timeline.Engine
+	passwordParams   auth.Params
+	lowMemory        bool
+	memoryLimitBytes uint64
+	listeners        *listenerTokens
+	presence         *Presence
+	loginLimiter     *auth.Limiter
+	setupLimiter     *auth.Limiter
+	envLimiter       *auth.Limiter
+	listenLimiter    *auth.Limiter
+	pingLimiter      *auth.Limiter
+	playback         *playbackHub
+	uploadLocks      sync.Map
+	handler          http.Handler
 
 	lifecycleMu     sync.Mutex
 	resetMu         sync.Mutex
@@ -56,10 +73,49 @@ type Server struct {
 }
 
 func New(cfg config.Config, st *store.Store) *Server {
+	return NewWithOptions(cfg, st, Options{})
+}
+
+func NewWithOptions(cfg config.Config, st *store.Store, opts Options) *Server {
+	if opts.AuthParams.Memory == 0 {
+		opts.AuthParams = auth.DefaultParams
+	}
+	if opts.LowMemory {
+		if opts.Gate == nil {
+			opts.Gate = lowmem.NewGate(true)
+		}
+		if opts.TransferWorkers == 0 {
+			opts.TransferWorkers = 1
+		}
+		if opts.RemoteOptions.PartSize == 0 {
+			opts.RemoteOptions.PartSize = 8 << 20
+		}
+		if opts.RemoteOptions.NumThreads == 0 {
+			opts.RemoteOptions.NumThreads = 1
+		}
+	}
 	cat := catalog.New(st)
-	transfers := transfer.New(transfer.Config{DataDir: cfg.DataDir, Store: st, Catalog: cat})
-	service := transcode.New(transcode.Config{DataDir: cfg.DataDir, FFmpeg: cfg.FFmpeg, FFprobe: cfg.FFprobe}, st, cat)
+	newRemote := func(storage settings.Storage) (remote.Client, error) {
+		return remote.NewWithOptions(storage, opts.RemoteOptions)
+	}
+	transfers := transfer.New(transfer.Config{
+		DataDir:   cfg.DataDir,
+		Store:     st,
+		Catalog:   cat,
+		Workers:   opts.TransferWorkers,
+		Gate:      opts.Gate,
+		LowMemory: opts.LowMemory,
+		NewRemote: newRemote,
+	})
+	service := transcode.New(transcode.Config{
+		DataDir:      cfg.DataDir,
+		FFmpeg:       cfg.FFmpeg,
+		FFprobe:      cfg.FFprobe,
+		LowMemory:    opts.LowMemory,
+		FreeOSMemory: opts.FreeOSMemory,
+	}, st, cat)
 	service.SetTransferQueue(transfers)
+	service.SetResourceGate(opts.Gate)
 	engine := timeline.New(st.DB, cat)
 	service.SetCacheWindowGuard(engine)
 	service.SetAudioReplacedHook(func(trackID string) {
@@ -68,21 +124,24 @@ func New(cfg config.Config, st *store.Store) *Server {
 	manager := library.New(cfg.DataDir, st, cat)
 	manager.SetTransferQueue(transfers)
 	s := &Server{
-		cfg:           cfg,
-		store:         st,
-		catalog:       cat,
-		library:       manager,
-		transcode:     service,
-		transfers:     transfers,
-		engine:        engine,
-		listeners:     newListenerTokens(),
-		presence:      NewPresence(),
-		loginLimiter:  auth.NewLimiter(5, 5),
-		setupLimiter:  auth.NewLimiter(3, 3),
-		envLimiter:    auth.NewLimiter(10, 10),
-		listenLimiter: auth.NewLimiter(10, 10),
-		pingLimiter:   auth.NewLimiter(600, 200),
-		playback:      newPlaybackHub(),
+		cfg:              cfg,
+		store:            st,
+		catalog:          cat,
+		library:          manager,
+		transcode:        service,
+		transfers:        transfers,
+		engine:           engine,
+		passwordParams:   opts.AuthParams,
+		lowMemory:        opts.LowMemory,
+		memoryLimitBytes: opts.MemoryLimitBytes,
+		listeners:        newListenerTokens(),
+		presence:         NewPresence(),
+		loginLimiter:     auth.NewLimiter(5, 5),
+		setupLimiter:     auth.NewLimiter(3, 3),
+		envLimiter:       auth.NewLimiter(10, 10),
+		listenLimiter:    auth.NewLimiter(10, 10),
+		pingLimiter:      auth.NewLimiter(600, 200),
+		playback:         newPlaybackHub(),
 	}
 	s.handler = s.securityHeaders(s.recoverer(s.requestDeadlines(http.HandlerFunc(s.route))))
 	return s
@@ -91,7 +150,8 @@ func New(cfg config.Config, st *store.Store) *Server {
 func (s *Server) requestDeadlines(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		limit := 30 * time.Second
-		if strings.HasPrefix(r.URL.Path, "/api/admin/upload") || strings.HasPrefix(r.URL.Path, "/api/admin/assets/") {
+		if strings.HasPrefix(r.URL.Path, "/api/admin/upload") || strings.HasPrefix(r.URL.Path, "/api/admin/assets/") ||
+			(strings.HasPrefix(r.URL.Path, "/api/admin/tracks/") && strings.HasSuffix(r.URL.Path, "/original/prepare")) {
 			limit = 2 * time.Hour
 		}
 		if r.URL.Path == "/api/listen/events" {
@@ -135,6 +195,7 @@ func (s *Server) Start(ctx context.Context) error {
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
 	s.startSessionSweeper(serviceCtx)
+	s.startUploadSessionSweeper(serviceCtx)
 	return nil
 }
 
@@ -202,6 +263,7 @@ func (s *Server) restartServices(ctx context.Context) error {
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
 	s.startSessionSweeper(serviceCtx)
+	s.startUploadSessionSweeper(serviceCtx)
 	return nil
 }
 
@@ -295,9 +357,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":   true,
-		"app":  "tinymr",
-		"time": time.Now().UnixMilli(),
+		"ok":        true,
+		"app":       "tinymr",
+		"time":      time.Now().UnixMilli(),
+		"lowMemory": s.lowMemory,
 	})
 }
 

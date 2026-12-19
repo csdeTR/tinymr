@@ -83,6 +83,24 @@ type UploadRequest struct {
 	CleanupKey     string
 }
 
+type AttemptOutcome string
+
+const (
+	AttemptSucceeded AttemptOutcome = "succeeded"
+	AttemptPermanent AttemptOutcome = "failed_permanent"
+	AttemptPaused    AttemptOutcome = "paused"
+	AttemptCancelled AttemptOutcome = "cancelled"
+	AttemptMissing   AttemptOutcome = "missing"
+)
+
+type AttemptResult struct {
+	TransferID    int64
+	Outcome       AttemptOutcome
+	Retries       int
+	LastError     string
+	NextAttemptAt int64
+}
+
 type MigrationRequest struct {
 	TrackID       string
 	SourceStorage string
