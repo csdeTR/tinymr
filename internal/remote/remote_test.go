@@ -450,3 +450,17 @@ func TestWebDAVRealEndpoint(t *testing.T) {
 		t.Fatalf("delete: %v", err)
 	}
 }
+
+func TestNewWithOptionsCarriesS3Tuning(t *testing.T) {
+	client, err := NewWithOptions(settings.Storage{
+		Type: "s3", Endpoint: "https://s3.example.com", Bucket: "bucket",
+		AccessKey: "access", SecretKey: "secret",
+	}, Options{PartSize: 8 << 20, NumThreads: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s3 := client.(*s3Client)
+	if s3.opts.PartSize != 8<<20 || s3.opts.NumThreads != 1 {
+		t.Fatalf("options = %+v", s3.opts)
+	}
+}
