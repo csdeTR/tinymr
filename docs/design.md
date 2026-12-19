@@ -226,6 +226,28 @@ CREATE INDEX idx_original_transfers_claim ON original_transfers(state, next_atte
 CREATE INDEX idx_original_transfers_target ON original_transfers(target_storage);
 CREATE INDEX idx_original_transfers_source ON original_transfers(source_storage);
 
+-- 浏览器分片上传会话；received_bitmap 按分片序号记录已接收分片
+CREATE TABLE upload_sessions (
+  id              TEXT PRIMARY KEY,
+  fingerprint     TEXT NOT NULL,
+  file_name       TEXT NOT NULL,
+  size_bytes      INTEGER NOT NULL,
+  chunk_size      INTEGER NOT NULL,
+  total_chunks    INTEGER NOT NULL,
+  received_bitmap BLOB NOT NULL,
+  received_chunks INTEGER NOT NULL DEFAULT 0,
+  received_bytes  INTEGER NOT NULL DEFAULT 0,
+  expected_sha256 TEXT NOT NULL DEFAULT '',
+  state           TEXT NOT NULL CHECK (state IN ('open', 'completing', 'done')),
+  final_name      TEXT NOT NULL DEFAULT '',
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  expires_at      INTEGER NOT NULL
+);
+
+CREATE INDEX idx_upload_sessions_fingerprint ON upload_sessions(fingerprint, state);
+CREATE INDEX idx_upload_sessions_expiry ON upload_sessions(expires_at);
+
 -- 迁移完成后待删除的存储配置，避免在迁移尚未结束时就移除连接信息
 CREATE TABLE storage_retirements (
   storage_id TEXT PRIMARY KEY,
@@ -246,9 +268,9 @@ CREATE TABLE pending_remote_deletes (
 );
 ```
 
-迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。迁移 0005 新增媒体时间轴，0006 增加播放列表显示字段，0007 增加转码任务与曲目的远端状态，0008 增加目录系统标记，0009 新增待清理远端删除记录表，0010 新增远端传输队列表，0011 重建 `import_jobs` 以移除远端状态列，0012 新增待删除存储配置表，0013 为传输类型加入 `move`，0014 重建 `original_transfers` 把成功完成的记录保留为 `done`，0015 为曲目增加 `audio_version`（默认 1，重转码自增）用于分片地址版本化。迁移 0007 的远端列保留在曲目表中，任务列表通过曲目关联展示。新列均带默认值，可对现有数据库原地执行。
+迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。迁移 0005 新增媒体时间轴，0006 增加播放列表显示字段，0007 增加转码任务与曲目的远端状态，0008 增加目录系统标记，0009 新增待清理远端删除记录表，0010 新增远端传输队列表，0011 重建 `import_jobs` 以移除远端状态列，0012 新增待删除存储配置表，0013 为传输类型加入 `move`，0014 重建 `original_transfers` 把成功完成的记录保留为 `done`，0015 为曲目增加 `audio_version`（默认 1，重转码自增）用于分片地址版本化，0016 新增浏览器分片上传会话表。迁移 0007 的远端列保留在曲目表中，任务列表通过曲目关联展示。新列均带默认值，可对现有数据库原地执行。
 
-`settings` 至少包含：默认比特率、缓存流时长（60 到 600，默认 180，开启扩展后放宽到 3600）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、增删队列时是否重置打乱进度（默认开启）、打乱间隔（0 到 9999，0 表示跟随当前队列长度）、是否保存原始文件、原始文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、资料库行与列显示（作曲家、专辑、比特率、时长、添加时间，默认全开）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、全局专辑图片、界面语言、服务端时区（IANA 名称，默认 UTC）、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）。播放列表的显示字段单独存于 `playlists` 表。资料库列设置存于 `libraryColumns`，格式版本为 3；作曲家、专辑、比特率、时长与添加时间默认开启，原始文件存储默认关闭。
+`settings` 至少包含：默认比特率、缓存流时长（60 到 600，默认 180，开启扩展后放宽到 3600）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、增删队列时是否重置打乱进度（默认开启）、打乱间隔（0 到 9999，0 表示跟随当前队列长度）、是否保存原始文件、原始文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、资料库行与列显示（作曲家、专辑、比特率、时长、添加时间，默认全开）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、全局专辑图片、界面语言、服务端时区（IANA 名称，默认 UTC）、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）与低占用六项开关。低占用开关存于 `lowMemory`，包括 `sequentialImport`、`weakPasswordHash`、`limitGoMemory`、`ffmpegSingleThread`、`serialUploads` 与 `compactSqlite`，默认全部关闭；低占用模式下接口按全开返回并忽略写入，但保留用户为将来标准模式保存的偏好。播放列表的显示字段单独存于 `playlists` 表。资料库列设置存于 `libraryColumns`，格式版本为 3；作曲家、专辑、比特率、时长与添加时间默认开启，原始文件存储默认关闭。
 
 底栏设置分为活跃状态与隐藏状态。两种状态各自包含背景不透明度、整体不透明度与显示尺寸；隐藏状态另有下移距离。原型默认活跃状态为 0.72、1、1，隐藏状态为 0.34、0.55、0.88，下移 12px。隐藏状态以底边为基准缩放并下移，不再围绕中心缩放。
 
@@ -272,6 +294,8 @@ data/
   assets/                   上传的字体与背景
   tmp/
     orig/                   更换原始文件的待提交文件
+    transfers/              远端传输临时文件
+    upload-sessions/        浏览器分片上传暂存文件
     trash/                  删除与恢复出厂的待清理文件
   tinymr.db
   config.json               权限 0600
@@ -279,7 +303,7 @@ data/
 
 数据根目录及 incoming、library、originals、assets、tmp 使用 0700；SQLite 主文件与 WAL/SHM 在打开后尝试设为 0600。systemd 单元同时设置 `StateDirectoryMode=0700` 与 `UMask=0077`。数据库保存管理员与收听密码哈希、会话哈希及明文远端密钥，目录不可被其它本机用户读取。
 
-选择远端存储保存原始文件时，导入完成后本机先保留副本，后台上传并校验大小成功后才删除；传输中断或校验失败时副本保留，可重试。对象键为 `originals/<uuid>/original.<ext>`。重新转码时临时下载到 `tmp/`，迁移与同步的临时文件位于 `tmp/transfers/`，由传输队列自行清理；更换原始文件的 staging 文件按 24 小时清理。服务启动时只清理其余 `tmp` 残留，不删除这两类目录中的在途文件。恢复出厂的本地文件先移入 `.reset-trash-<id>`，数据库清空成功后再删除。清空顺序先删播放头再删曲目，避免 `playhead.track_id` 外键阻止删除；同时清理待删除存储登记。
+选择远端存储保存原始文件时，导入完成后本机先保留副本，后台上传并校验大小成功后才删除；传输中断或校验失败时副本保留，可重试。对象键为 `originals/<uuid>/original.<ext>`。重新转码时临时下载到 `tmp/`，迁移与同步的临时文件位于 `tmp/transfers/`，由传输队列自行清理；更换原始文件的 staging 文件按 24 小时清理；浏览器分片上传的暂存文件位于 `tmp/upload-sessions/`，按 30 分钟滑动过期。服务启动时只清理其余 `tmp` 残留，不删除这三类目录中的在途文件。恢复出厂的本地文件先移入 `.reset-trash-<id>`，数据库清空成功后再删除。清空顺序先删播放头再删曲目，避免 `playhead.track_id` 外键阻止删除；同时清理待删除存储登记。
 
 以数据库为准，禁止手工改动文件系统。启动时与资料库页打开时各执行一次核对，磁盘多出或数据库缺失的条目仅报告，不自动删除。
 
@@ -417,6 +441,10 @@ pending -> probing -> transcoding -> ready
 | POST | /api/admin/tracks/{id}/retranscode | 单曲重转，可带最终元数据与目标比特率；仍在缓存流窗口内时返回 409 `track_in_cache_window` |
 | POST | /api/admin/dirs/{id}/retranscode | 目录批量重转，返回 queued 与 skipped 数量 |
 | POST | /api/admin/upload | 浏览器上传到收件目录 |
+| POST | /api/admin/upload/session | 创建或复用分片上传会话，可按指纹续传 |
+| GET/DELETE | /api/admin/upload/session/{id} | 查询已收分片或删除会话 |
+| PUT | /api/admin/upload/session/{id}/chunk?index=N | 上传单个分片，顺序不限，重复分片幂等 |
+| POST | /api/admin/upload/session/{id}/complete | 校验完整性并移入收件目录，返回 SHA-256 |
 | GET/POST | /api/admin/storages | 存储列表与新增，密钥字段返回时脱敏 |
 | PATCH/DELETE | /api/admin/storages/{id} | 编辑或删除存储，id 不可改；默认删除在仍有引用时返回 409。DELETE 支持 mode=purge 清空该存储原始文件后删除，或 mode=migrate&target={id} 迁移完成后自动删除，迁移目标可为本机；改类型同样受限 |
 | GET | /api/admin/storages/{id}/sources | 列出该存储当前保存的原始文件及对应曲目 |
@@ -573,7 +601,7 @@ type Client interface {
 - 存储改为列表配置，始终包含不可删除的本机存储。每项包含 id、显示名称、类型与连接配置。id 仅可使用小写字母、数字与下划线，首字符必须为小写字母，长度不超过 24，创建后不可修改；名称可留空，界面显示时回退至 id。
 - 每个曲目的原始文件记录存放存储与对象键，可分别位于本机或任一无状态存储。删除被原始文件、待清理记录或未完成传输任务引用的存储会被拒绝，修改存储类型同样受限，需要先移除引用或迁移。
 - 密钥存于 SQLite，数据库备份将包含明文密钥，文档需注明。TLS 使用系统根证书池，最低 TLS 1.2，不提供跳过校验的选项。配置为 HTTP 且带账号或密钥时，接口与界面给出明文传输警告。
-- 原始文件传输统一进入 `original_transfers` 队列，每个曲目最多一条记录。队列使用两个工作协程，按创建顺序领取任务；失败按指数退避与抖动重试，默认最多 5 次，4xx 等永久错误直接置为失败。任务类型为上传、迁移或用户发起的文件移动；移动支持本机到远端、远端到本机与远端到远端。上传采用稳定对象键，先 PUT 再查询大小，不一致时删除目标对象并报错，重复执行不会产生多份对象。远端到本机先下载并校验大小，再写入 `originals/<uuid>/` 并把曲目记录改为本机；远端源对象删除失败写入待清理记录。成功后任务保留为 `done`，清空进度以外的重试与错误字段，作为传输中心的完成记录，可手动移除。传输中心可暂停或恢复队列；暂停会取消运行中任务的上下文，任务回到 pending 且不计失败次数。按条目移除会先等待运行中任务停下，再删除任务并清空对应曲目的远端状态；已完成的记录被移除时只删历史，不改动曲目的远端同步状态。若存储配置正在迁移后删除，最后一条迁移完成时校验无剩余引用并移除配置。
+- 原始文件传输统一进入 `original_transfers` 队列，每个曲目最多一条记录。队列在标准模式使用两个工作协程，低占用模式降为一个，按创建顺序领取任务；标准模式失败按指数退避与抖动重试，默认最多 5 次，4xx 等永久错误直接置为失败；逐条目导入使用固定 5 秒间隔、最多 5 次且总时长不超过 10 分钟的重试链。`attempts` 只在安排重试时递增，新建任务从 0 开始。任务类型为上传、迁移或用户发起的文件移动；移动支持本机到远端、远端到本机与远端到远端。上传采用稳定对象键，先 PUT 再查询大小，不一致时删除目标对象并报错，重复执行不会产生多份对象。远端到本机先下载并校验大小，再写入 `originals/<uuid>/` 并把曲目记录改为本机；远端源对象删除失败写入待清理记录。成功后任务保留为 `done`，清空进度以外的重试与错误字段，作为传输中心的完成记录，可手动移除。传输中心可暂停或恢复队列；暂停会取消运行中任务的上下文，任务回到 pending 且不计失败次数。按条目移除会先等待运行中任务停下，再删除任务并清空对应曲目的远端状态；已完成的记录被移除时只删历史，不改动曲目的远端同步状态。若存储配置正在迁移后删除，最后一条迁移完成时校验无剩余引用并移除配置。
 - 上传成功后记录曲目的存放存储、对象键与远端同步标记，并删除本机副本。原始文件从旧远端换到新远端时，任务携带待清理的旧存储与对象键，新对象校验成功后再删除旧对象，旧对象清理失败写入待清理记录。
 - 用户发起的文件移动统一进入 `original_transfers`，类型为 `move`，来源与目标可以是本机或远端。迁移与上传共用同一个队列，接口返回排队数量、跳过数量与跳过原因计数。原始文件管理页的传输中心统一显示全部任务的来源、目标、类型、状态、进度与错误，并提供开始/停止、批量移除、重试失败与清除失败记录入口。
 - 删除音频时先停止并等待该曲目的运行中传输，重新读取曲目记录，收集远端对象与本地文件，把本地文件移入待清理目录，再在单个事务中删除曲目、传输任务并写入待清理记录；提交后才执行远端删除，避免不可逆分叉。远端删除使用 30 秒超时，失败项写入 `pending_remote_deletes`，保留曲目 id、标题、存储、对象键与原始错误。原始文件管理页的远端清理标签按存储分组列出待清理对象，支持单条与批量重试或移除；批量删除产生失败项时自动切换到该标签。重试成功移除记录，强制移除需二次确认，仅用于用户已确认远端对象不存在的情况。清理重试使用 2 分钟超时，存储配置缺失时返回明确错误，不阻塞其他记录。
@@ -591,8 +619,8 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 ```
 
 - 二进制定位自身所在目录时优先解析符号链接，默认数据目录为 `<二进制目录>/data`，默认配置为其中的 `config.json`。`-config`、`TINYMR_CONFIG` 可覆盖配置路径；配置中的相对 `data_dir` 与环境变量给出的相对路径以二进制目录为基准。配置优先级保持默认值 < JSON < 环境变量，配置不存在时自动生成。
-- 命令行参数由二进制直接解析：`-config`、`-h`/`--help`/`help`、`--reset`、`--reset-access`。帮助退出 0，未知参数与互斥的重置参数退出 2；`--reset` 与 `--reset-access` 调用 `maintenance.CheckStopped`，在服务运行或监听端口被占用时拒绝执行，服务停止后完成交互确认，不自动重启。
-- `internal/maintenance` 提供恢复出厂、重置管理员与停止状态检测。网页恢复出厂与 CLI 共用同一套实现；CLI 的 reset-access 写入 `admin/admin123` 的 Argon2id 哈希并删除全部管理会话，其他数据保留。
+- 命令行参数由二进制直接解析：`-config`、`-h`/`--help`/`help`、`--reset`、`--reset-access`、`-low-memory`、`-no-low-memory`。帮助退出 0，未知参数与互斥的重置参数退出 2；`--reset` 与 `--reset-access` 调用 `maintenance.CheckStopped`，在服务运行或监听端口被占用时拒绝执行，服务停止后完成交互确认，不自动重启。模式冲突、非法环境变量与非交互环境内存不足未指定模式时退出 78。
+- `internal/maintenance` 提供恢复出厂、重置管理员与停止状态检测。网页恢复出厂与 CLI 共用同一套实现；CLI 的 reset-access 写入 `admin/admin123` 的 Argon2id 哈希，清除收听密码并删除全部管理会话，其他数据保留。
 - 收到终止信号后先取消绑定到 `http.Server.BaseContext` 的根上下文，中断在途请求，再执行 8 秒 `Shutdown`；超时只记录警告并 `Close()`，随后关闭后台服务。关停超时不再作为致命错误退出，避免存储测试等慢请求拖住进程。
 - `.build/` 加入 `.gitignore` 与 `.dockerignore`；不再提供 `start.sh` 与 `config.conf` 模板，本机配置由 `config.json` 与环境变量承担。
 
@@ -649,11 +677,21 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 2. 停止时间线、转码与传输队列，取消运行中的 ffmpeg 与远端传输。
 3. 需要清理远端时，先逐个存储列出 `originals/` 前缀并快照对象清单；列表失败的存储记入警告，继续处理其他存储。
 4. 把 `library`、`incoming`、`assets`、`tmp` 移入 `.reset-trash-<id>`，按选项一并移走 `originals`。
-5. 单事务清空播放列表、队列、历史、任务、staging、传输任务、待清理记录、音频、目录、会话、播放头与设置，再插入空播放头。事务失败时把第 4 步移走的文件移回原处。
+5. 单事务清空播放列表、队列、历史、任务、staging、传输任务、上传会话、待清理记录、音频、目录、会话、播放头与设置，再插入空播放头。事务失败时把第 4 步移走的文件移回原处。
 6. 按第 3 步快照逐个删除远端对象，失败项计入警告与计数，不恢复本地数据；快照为空时表示未选择清理远端。
 7. 删除待清理目录并重建空数据目录，按原状态重启服务。
 8. 清除管理 cookie，前端清除本地缓存并进入初始化。
 
 未选择清理远端时，存储配置仍会被删除，远端原始文件将成为孤儿，界面会明确警告。远端删除失败不中止恢复出厂，本地与数据库已清空，遗留对象需手工清理。设置页的待清理记录随数据库一起清空，不会保留恢复出厂前的删除失败项。
 
-服务停止后也可执行 `./tinymr --reset`，走同一套清理实现，本机原始文件默认清理，远端清理交互选择。`./tinymr --reset-access` 只重置管理员凭据并删除会话，不修改其他数据。两项操作都需通过 `maintenance.CheckStopped` 检查，已有监听时拒绝执行。
+服务停止后也可执行 `./tinymr --reset`，走同一套清理实现，本机原始文件默认清理，远端清理交互选择。`./tinymr --reset-access` 只重置管理员凭据，清除收听密码并删除会话，不修改其他数据。两项操作都需通过 `maintenance.CheckStopped` 检查，已有监听时拒绝执行。
+
+## 15 低占用模式
+
+低占用模式由启动期判定，不写入配置或数据库。优先级为命令行 `-low-memory` / `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。探测取 cgroup v2、cgroup v1 与 `/proc/meminfo` 的最小有效值；小于 128MiB 且输入为终端时询问，非终端且未显式指定时退出 78。维护命令绕过该拒绝逻辑。
+
+`internal/lowmem` 只承担与业务无关的启动逻辑：`mode.go` 负责探测、判定与 `debug.SetMemoryLimit`，`gate.go` 提供容量为 1 的共享资源闸门。闸门只包住 ffprobe、ffmpeg 与传输 worker 的实际上传段；逐条目导入等待传输结果时不持有闸门，避免死锁。转码服务在每个任务结束后按开关调用 `debug.FreeOSMemory`，ffmpeg 追加 `-threads 1`；传输队列低占用时降为 1 个 worker，S3 使用 8MiB 分片与单线程；SQLite 使用小缓存、关闭 mmap、临时表落盘并限制为 2 个连接。
+
+低占用六项开关全部强制开启：逐条目导入、弱密码哈希、限制 Go 内存、ffmpeg 单线程、串行上传与 SQLite 紧凑配置。标准模式可在设置页单独开启并持久化，其中弱哈希重启生效。低占用模式返回的设置值按全开处理，PATCH 不覆盖数据库中的标准模式偏好。密码哈希参数由 `auth.Params` 描述，默认 `m=64MiB,t=2,p=2`，弱参数 `m=16MiB,t=3,p=1`；验证时从哈希串解析参数，新旧哈希可共存。启动时审计管理员与收听密码哈希：若管理员旧哈希超出当前预算，交互式选择重设登录信息或关闭弱哈希，非交互退出 78；超预算的收听密码在低占用模式下自动关闭。
+
+浏览器上传采用 `MultipartReader` 流式落盘，素材与待替换原始文件同样不整包读入内存。前端以 8MiB 为阈值，大文件按 4MiB 分片，基于 `name:size:lastModified` 指纹在 localStorage 保存会话；服务端以 `upload_sessions` 表与 `tmp/upload-sessions/<id>.part` 稀疏文件保存进度，分片写入用会话锁串行化，位图保证重复分片幂等。会话 TTL 30 分钟滑动，配额 4GiB，并发上限标准 4、低占用 1；完成时校验分片齐全、文件大小与可选 SHA-256，再原子移入收件目录。

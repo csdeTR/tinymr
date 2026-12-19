@@ -14,6 +14,7 @@ The core structure references [cheatsnake/airstation](https://github.com/cheatsn
 - The listening page uses hls.js for HLS fMP4 playback, with live and cached streams, local caching, offline resume, and Media Session.
 - The admin page covers the queue, playlists, nested library folders, import and transcoding, original file management, settings, account, and online listeners.
 - Original files can stay local or go to remote storage (S3 compatible, including Cloudflare R2, and WebDAV), with migration, a transfer queue, and failure cleanup.
+- Low-memory mode for 64MiB-class LXC, container, or small hosts: 16MiB password hashes, a Go heap soft limit, single-threaded ffmpeg, serial imports and uploads, and compact SQLite. It is off by default; the six measures are also available individually in standard mode.
 - An optional listening password, admin sessions in SQLite, and online listeners counted per playback tab.
 - Appearance supports dark and light themes, accent colors, page backgrounds, fonts, favicons, and one global album artwork. Narrow screens switch layout automatically. The artwork appears on the lock screen, notifications, and system media controls.
 
@@ -33,7 +34,7 @@ Download the `tinymr-v<version>-<os>-<arch>.zip` for your platform from [Release
 ./tinymr
 ```
 
-On first start it creates `data/config.json` and the `data/` directory beside the binary, and listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts. Options include `-h`/`--help`, `-config`, `--reset`, and `--reset-access`. Configuration precedence is defaults, JSON, then `TINYMR_*` environment variables; see the deployment document for details (Chinese).
+On first start it creates `data/config.json` and the `data/` directory beside the binary, and listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts. Options include `-h`/`--help`, `-config`, `--reset`, `--reset-access`, `-low-memory`, and `-no-low-memory`. Configuration precedence is defaults, JSON, then `TINYMR_*` environment variables; see the deployment document for details (Chinese). On small hosts, set `TINYMR_LOW_MEMORY=1` or add `-low-memory` before the first start.
 
 You can also build from source and run it:
 

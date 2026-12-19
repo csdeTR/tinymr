@@ -16,6 +16,8 @@ Environment=TINYMR_CONFIG=/var/lib/tinymr/config.json
 Environment=TINYMR_DATA_DIR=/var/lib/tinymr/data
 Environment=TINYMR_FFMPEG=/usr/bin/ffmpeg
 Environment=TINYMR_FFPROBE=/usr/bin/ffprobe
+# 小内存主机可取消下一行注释启用低占用模式；默认保持标准模式。
+# Environment=TINYMR_LOW_MEMORY=1
 ExecStart=/usr/local/bin/tinymr
 Restart=on-failure
 RestartSec=5

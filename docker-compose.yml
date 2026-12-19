@@ -21,6 +21,7 @@ services:
       TINYMR_LOG_LEVEL: ${TINYMR_LOG_LEVEL:-info}
       TINYMR_TRUST_PROXY: ${TINYMR_TRUST_PROXY:-false}
       TINYMR_MAX_UPLOAD_MB: ${TINYMR_MAX_UPLOAD_MB:-1024}
+      TINYMR_LOW_MEMORY: ${TINYMR_LOW_MEMORY:-}
     volumes:
       - ./data:/data
     restart: unless-stopped

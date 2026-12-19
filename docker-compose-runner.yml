@@ -10,11 +10,12 @@ services:
     ports:
       # 端口冲突时修改左侧宿主机端口。
       - "6044:6044"
-    # 需要覆盖服务默认值时，取消下面四行的注释。
+    # 需要覆盖服务默认值时，取消下面五行的注释。
     # environment:
     #   TINYMR_LOG_LEVEL: info
     #   TINYMR_TRUST_PROXY: "false"
     #   TINYMR_MAX_UPLOAD_MB: "1024"
+    #   TINYMR_LOW_MEMORY: "1"
     volumes:
       - ./data:/data
     restart: unless-stopped

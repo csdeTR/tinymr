@@ -14,6 +14,7 @@ Release 提供各平台预编译二进制 zip，解压后把二进制放在单�
 ./tinymr -config /path/to/config.json
 ./tinymr --reset-access
 ./tinymr --reset
+./tinymr -low-memory
 ```
 
 | 参数 | 说明 |
@@ -21,9 +22,11 @@ Release 提供各平台预编译二进制 zip，解压后把二进制放在单�
 | `-h`、`--help`、`help` | 打印用法并退出 0 |
 | `-config <路径>` | 指定 `config.json`，未指定时取 `TINYMR_CONFIG` 或默认路径 |
 | `--reset` | 服务停止后恢复初始状态，交互确认并选择是否清理远端原始文件 |
-| `--reset-access` | 服务停止后把管理员重置为 `admin/admin123`，其他数据保留 |
+| `--reset-access` | 服务停止后把管理员重置为 `admin/admin123`，清除收听密码并注销全部管理会话，其他数据保留 |
+| `-low-memory` | 强制低占用模式，覆盖环境变量与内存探测 |
+| `-no-low-memory` | 强制标准模式，覆盖环境变量与内存探测 |
 
-未知参数、位置参数或同时传入 `--reset` 与 `--reset-access` 时打印用法并退出 2。两项重置操作仍需通过监听状态检查，服务运行或端口被占用时拒绝执行。不再提供 `start.sh` 与 `config.conf`。
+未知参数、位置参数或同时传入 `--reset` 与 `--reset-access` 时打印用法并退出 2。两项重置操作仍需通过监听状态检查，服务运行或端口被占用时拒绝执行。`-low-memory` 与 `-no-low-memory` 同时出现、`TINYMR_LOW_MEMORY` 取值非法，或非交互环境内存不足且未显式指定模式时退出 78。不再提供 `start.sh` 与 `config.conf`。
 
 ### 1.2 服务配置
 
@@ -39,7 +42,7 @@ Release 提供各平台预编译二进制 zip，解压后把二进制放在单�
 | `trust_proxy` | `false` | 是否信任反向代理传入的客户端 IP |
 | `max_upload_mb` | `1024` | 单个音频上传上限 |
 
-环境变量：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`、`TINYMR_CONFIG`。`TINYMR_CONFIG` 只决定配置文件位置，不会覆盖 JSON 内其他字段。
+环境变量：`TINYMR_LISTEN`、`TINYMR_DATA_DIR`、`TINYMR_FFMPEG`、`TINYMR_FFPROBE`、`TINYMR_LOG_LEVEL`、`TINYMR_TRUST_PROXY`、`TINYMR_MAX_UPLOAD_MB`、`TINYMR_CONFIG`、`TINYMR_LOW_MEMORY`。`TINYMR_CONFIG` 只决定配置文件位置，不会覆盖 JSON 内其他字段。`TINYMR_LOW_MEMORY` 取值 `1`、`0`、`true`、`false`，空值视为未设置；模式本身不写入配置或数据库。
 
 ## 2 数据目录
 
@@ -54,7 +57,7 @@ data/
   config.json   配置
 ```
 
-数据库是唯一数据源，不支持手工改动目录或数据库。选择远端存储保存原始文件时，上传完成前会在本机保留临时副本，校验成功后删除，远端对象位于 `originals/<trackID>/original.<ext>`。设置中的远端密钥存于 SQLite，数据库备份包含这些内容。传输队列的临时文件位于 `tmp/transfers`，归传输队列所有；更换原始文件的 staging 文件位于 `tmp/orig`，按 24 小时清理。服务启动时只清理其余 `tmp` 残留，避免删除在途任务文件。数据目录与子目录权限为 0700，数据库及 WAL 文件为 0600；数据库包含明文远端密钥，备份与访问都应按私有数据处理。
+数据库是唯一数据源，不支持手工改动目录或数据库。选择远端存储保存原始文件时，上传完成前会在本机保留临时副本，校验成功后删除，远端对象位于 `originals/<trackID>/original.<ext>`。设置中的远端密钥存于 SQLite，数据库备份包含这些内容。传输队列的临时文件位于 `tmp/transfers`，归传输队列所有；更换原始文件的 staging 文件位于 `tmp/orig`，按 24 小时清理；浏览器分片上传的暂存文件位于 `tmp/upload-sessions`，按 30 分钟滑动过期清理。服务启动时只清理其余 `tmp` 残留，避免删除在途任务文件。数据目录与子目录权限为 0700，数据库及 WAL 文件为 0600；数据库包含明文远端密钥，备份与访问都应按私有数据处理。
 
 ## 3 部署
 
@@ -97,13 +100,14 @@ compose 支持以下环境变量：
 | `TINYMR_LOG_LEVEL` | `info` | `debug`、`info`、`warn`、`error`；运行用默认注释 |
 | `TINYMR_TRUST_PROXY` | `false` | 是否信任反向代理传入的客户端 IP；运行用默认注释 |
 | `TINYMR_MAX_UPLOAD_MB` | `1024` | 单个音频上传上限；运行用默认注释 |
+| `TINYMR_LOW_MEMORY` | 空 | 设为 `1` 或 `true` 启用低占用模式；空值保持自动判定与标准模式，运行用默认注释 |
 | `TINYMR_UID` | `1000` | 容器运行 UID，需要匹配 `./data` 属主 |
 | `TINYMR_GID` | `1000` | 容器运行 GID，需要匹配 `./data` 属主 |
 | `GOPROXY` | `https://goproxy.cn,direct` | 构建阶段 Go 模块代理，可改为其它可达代理 |
 | `GOLANG_IMAGE` | `golang:1.27.4-alpine` | 构建阶段基础镜像 |
 | `ALPINE_IMAGE` | `alpine:3.23` | 运行阶段基础镜像 |
 
-`TINYMR_PORT` 只用于构建用 compose；`GOPROXY`、`GOLANG_IMAGE` 与 `ALPINE_IMAGE` 只在构建阶段生效。运行用 compose 读取 `TINYMR_UID` 与 `TINYMR_GID`，日志级别、代理信任与上传上限以默认值注释，取消注释后生效。
+`TINYMR_PORT` 只用于构建用 compose；`GOPROXY`、`GOLANG_IMAGE` 与 `ALPINE_IMAGE` 只在构建阶段生效。运行用 compose 读取 `TINYMR_UID` 与 `TINYMR_GID`，日志级别、代理信任、上传上限与低占用模式以默认值注释，取消注释后生效。低占用模式的环境变量在两份 compose 中都是可选透传，不设置时按内存探测结果判定。
 
 默认 Go 模块代理为 `https://goproxy.cn,direct`。基础镜像不可达或需要改用官方代理时，通过环境变量覆盖后重建：
 
@@ -142,7 +146,7 @@ mkdir -p data
 docker compose -f docker-compose-runner.yml up -d
 ```
 
-默认使用 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。文件内以注释列出官方 GHCR 与本地镜像，切换时直接修改 `image` 一行。运行用文件读取 `TINYMR_UID` 与 `TINYMR_GID`；日志级别、代理信任与上传上限以注释形式保留默认值，取消注释即可修改。
+默认使用 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。文件内以注释列出官方 GHCR 与本地镜像，切换时直接修改 `image` 一行。运行用文件读取 `TINYMR_UID` 与 `TINYMR_GID`；日志级别、代理信任、上传上限与低占用模式以注释形式保留默认值，取消注释即可修改。
 
 时区不使用容器环境变量，在初始化账号步骤或管理页设置页的账号标签中选择 IANA 时区。它影响日志时间、管理页时间与回收站目录名，不改变容器系统时钟，也不需要重启。可选值与浏览器一致，初始化默认取当前浏览器时区。
 
@@ -171,6 +175,27 @@ GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-
 
 初始化接口在首次启动时公开。若服务会直接暴露在公网，应先在本机完成初始化；初始化阶段的存储连接测试会访问填写的主机，允许指向私网是为了兼容自建 MinIO 与 NAS，不能把它当作内网探测防护。
 
+### 3.4 低占用模式
+
+低占用模式面向 64MiB 级 LXC、容器或小内存主机，默认关闭，不影响标准模式行为。启用方式按优先级从高到低为：命令行 `-low-memory` 或 `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。内存探测取 cgroup v2 `memory.max`、cgroup v1 `memory.limit_in_bytes` 与 `/proc/meminfo` 的有效值中的最小值；小于 128MiB 且输入为终端时询问是否进入低占用模式，默认 Y；小于 128MiB 且非终端且未显式指定时打印两种指定方式并退出 78。维护命令 `--reset` 与 `--reset-access` 不受该拒绝逻辑影响。
+
+低占用模式下以下六项强制开启并在设置页锁定，数据库中的标准模式偏好不会被覆盖。
+
+| 项目 | 标准模式默认 | 低占用模式 |
+|---|---|---|
+| 密码哈希 | argon2id `m=64MiB,t=2,p=2` | argon2id `m=16MiB,t=3,p=1` |
+| Go 内存 | 不设置软限制 | `debug.SetMemoryLimit` 取内存限制的三分之一，夹在 16MiB 与 48MiB 之间；GC 目标 50，每个任务后释放 |
+| ffmpeg | 默认线程数 | `-threads 1` |
+| 远端传输 | 2 个 worker | 1 个 worker，S3 分片 8MiB、单线程 |
+| 导入 | 转码与远端上传并行 | 逐条目等待远端传输重试链结束 |
+| SQLite | 4 个连接 | `cache_size=-2000`、`mmap_size=0`、`temp_store=FILE`，2 个连接 |
+
+`debug.SetMemoryLimit` 是 Go 堆软限制，不约束 SQLite 缓存、网络缓冲和 ffmpeg 子进程；容器的 `--memory` 或 LXC 配额才是硬约束。低占用模式仍以 64MiB 为目标，但实际最低内存取决于音频时长、比特率与 ffmpeg 峰值，不能把 64MiB 当作所有素材都可用的承诺。
+
+标准模式也可以在管理页设置的低占用标签中单独开启六项开关。其中弱密码哈希在下次启动时生效。若检测到现有管理员哈希的内存参数高于当前弱参数，交互式启动会要求选择重设登录信息或关闭弱哈希后继续；非交互启动退出 78，可先执行 `tinymr -reset-access`。低占用模式下若存在超出内存预算的收听密码哈希，会关闭收听密码并提示登录后重新设置。
+
+浏览器上传统一走流式 multipart，不再把整个请求读入内存。小于 8MiB 的文件走单请求；大文件由前端按 4MiB 分片上传，支持乱序、重复分片、断网续传、进程重启后继续与暂停/继续。分片会话默认 30 分钟滑动过期，暂存配额 4GiB，并发会话标准模式 4 个、低占用模式 1 个。接口为 `POST /api/admin/upload/session`、`GET/DELETE /api/admin/upload/session/{id}`、`PUT /api/admin/upload/session/{id}/chunk?index=N` 与 `POST /api/admin/upload/session/{id}/complete`；完成时服务端计算 SHA-256，客户端可在创建会话时提供期望值进行严格比对。
+
 ## 4 维护操作
 
 ```bash
@@ -179,7 +204,7 @@ GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-
 ./tinymr --reset
 ```
 
-`--reset-access` 把管理员重置为 `admin/admin123` 并注销全部管理会话，其他数据保留。`--reset` 恢复初始状态，交互确认后执行，并询问是否清理远端原始文件。两项维护操作都要求服务已停止且监听端口空闲，由 `maintenance.CheckStopped` 检查，已有本服务或其它程序监听时拒绝执行；二进制不会自动重启服务。
+`--reset-access` 把管理员重置为 `admin/admin123` 并注销全部管理会话，同时清除收听密码并关闭该开关，其他数据保留。`--reset` 恢复初始状态，交互确认后执行，并询问是否清理远端原始文件。两项维护操作都要求服务已停止且监听端口空闲，由 `maintenance.CheckStopped` 检查，已有本服务或其它程序监听时拒绝执行；二进制不会自动重启服务。
 
 未知参数、多余位置参数或同时传入两项重置参数时，二进制打印用法并退出 2。`go run` 的临时目录不能保留默认数据，建议先构建后运行：
 
