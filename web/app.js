@@ -5,7 +5,7 @@
   var STORE_KEY = 'tinymr-proto-v1';
   var SPEED = 1;
   var IDLE_MS = 15000;
-  var APP_VERSION = '1.0.2';
+  var APP_VERSION = '1.0.3';
   var DEFAULT_BRAND = 'Tiny MusicRadio';
   var DEFAULT_LANG = 'zh-CN';
   var DEFAULT_FONT_URL = 'https://dist.csdetr.dpdns.org/MiSansVF.ttf';
@@ -162,6 +162,10 @@
     if (!s.appearance) s.appearance = { mode: 'dark', font: { source: 'url', url: DEFAULT_FONT_URL, family: DEFAULT_FONT_FAMILY }, artwork: '', dark: { accent: '#ffb46b', playBg: '', adminBg: '' }, light: { accent: '#b25a1f', playBg: '', adminBg: '' } };
     if (!s.appearance.artwork) s.appearance.artwork = '';
     if (!s.appearance.favicon) s.appearance.favicon = { icon64: '', icon128: '', icon300: '' };
+    if (!s.lowMemory) s.lowMemory = {};
+    ['sequentialImport', 'weakPasswordHash', 'limitGoMemory', 'ffmpegSingleThread', 'serialUploads', 'compactSqlite'].forEach(function (key) {
+      if (typeof s.lowMemory[key] !== 'boolean') s.lowMemory[key] = false;
+    });
     if (!s.timezone) s.timezone = 'UTC';
     state.settings = s;
   }
@@ -2130,6 +2134,7 @@
           hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 }
         },
         aboutMarkdown: DEFAULT_ABOUT,
+        lowMemory: { sequentialImport: false, weakPasswordHash: false, limitGoMemory: false, ffmpegSingleThread: false, serialUploads: false, compactSqlite: false },
         storages: [
           { id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }
         ],
@@ -2341,6 +2346,7 @@
       playUnlocked: false,
       playCount: 0,
       listenersCount: 0,
+      lowMemory: { active: false, memoryLimitBytes: 0 },
       transfers: [],
       transfersSummary: { pending: 0, running: 0, failed: 0, done: 0 },
       transfersPaused: false,
@@ -2370,6 +2376,7 @@
           hidden: { bgAlpha: 0.34, alpha: 0.55, scale: 0.88, offsetY: 12 }
         },
         aboutMarkdown: DEFAULT_ABOUT,
+        lowMemory: { sequentialImport: false, weakPasswordHash: false, limitGoMemory: false, ffmpegSingleThread: false, serialUploads: false, compactSqlite: false },
         storages: [{ id: 'local', name: '', type: 'local', builtin: true, endpoint: '', bucket: '', region: '', accessKey: '', secretKey: '', url: '', username: '', password: '' }],
         appearance: {
           mode: 'dark',
@@ -5577,6 +5584,7 @@
     var tabs = [
       ['appearance', tr('settings.m001')],
       ['transcode', tr('settings.m003')],
+      ['lowMemory', tr('settings.m266')],
       ['account', tr('settings.m005')],
       ['about', tr('settings.m006')]
     ];
@@ -5897,6 +5905,27 @@
 
   function transcodeSection() {
     return '<div class="card settings-section">' + transcodeSettingsBlocks() + '</div>';
+  }
+
+  function lowMemorySection() {
+    var s = state.settings;
+    var lm = s.lowMemory || {};
+    var active = !!(state.lowMemory && state.lowMemory.active);
+    var locked = active ? ' disabled' : '';
+    function row(key, title, desc, timing) {
+      return '<div class="set-field"><div class="info"><b>' + tr(title) + '</b><span>' + tr(desc) + '</span>' +
+        (timing ? '<span class="hint">' + tr(timing) + '</span>' : '') + '</div>' +
+        '<label class="switch"><input type="checkbox" data-setting="lowMemory.' + key + '"' + (lm[key] ? ' checked' : '') + locked + '><span class="track"></span></label></div>';
+    }
+    return '<div class="card settings-section">' +
+      (active ? '<div class="hint" style="margin-bottom:12px">' + tr('settings.m267') + '</div>' : '') +
+      row('sequentialImport', 'settings.m268', 'settings.m269', '') +
+      row('weakPasswordHash', 'settings.m270', 'settings.m271', 'settings.m274') +
+      row('limitGoMemory', 'settings.m272', 'settings.m273', 'settings.m274') +
+      row('ffmpegSingleThread', 'settings.m275', 'settings.m276', 'settings.m277') +
+      row('serialUploads', 'settings.m278', 'settings.m279', 'settings.m280') +
+      row('compactSqlite', 'settings.m281', 'settings.m282', 'settings.m274') +
+      '</div>';
   }
 
   function storageTypeLabel(type) {
@@ -6445,6 +6474,7 @@
       settingsTabBar();
     var section = '';
     if (ui.settingsTab === 'transcode') section = transcodeSection();
+    else if (ui.settingsTab === 'lowMemory') section = lowMemorySection();
     else if (ui.settingsTab === 'account') section = accountSection();
     else if (ui.settingsTab === 'about') section = aboutSection();
     else section = appearanceSection();
@@ -6538,6 +6568,15 @@
         restoreModalStack();
       }
       if (cb) cb(true);
+      return;
+    }
+    if (a === 'upload-toggle-pause') {
+      if (ui.upload) {
+        ui.upload.paused = !ui.upload.paused;
+        var pauseBtn = el;
+        if (pauseBtn) pauseBtn.textContent = ui.upload.paused ? tr('import.m106') : tr('import.m105');
+        setUploadSummary(ui.upload.paused ? tr('import.m107') : tr('import.m108'));
+      }
       return;
     }
     if (a === 'close-drawer') { toggleDrawer(false); return; }
@@ -7437,6 +7476,7 @@
   async function refreshSettingsOnly() {
     var res = await api('/api/admin/settings');
     adaptSettings(res.settings || {});
+    state.lowMemory = res.lowMemory || { active: false, memoryLimitBytes: 0 };
     applyAppearance();
   }
 
@@ -7456,6 +7496,7 @@
     state.adminListeners = adaptListeners(results[4].listeners || []);
     state.listenersCount = state.adminListeners.length;
     adaptSettings(results[5].settings || {});
+    state.lowMemory = results[5].lowMemory || state.lowMemory || { active: false, memoryLimitBytes: 0 };
     await refreshPlaylists();
     if (!state.dirs.some(function (d) { return d.id === ui.libraryDir; })) {
       ui.libraryDir = state.dirs[0] ? state.dirs[0].id : '';
@@ -7532,6 +7573,14 @@
       playPasswordOn: !!s.playPasswordOn, autoShuffle: !!s.autoShuffle,
       shuffleResetOnQueueChange: s.shuffleResetOnQueueChange !== false, shuffleAfter: Math.max(0, Math.min(9999, Number(s.shuffleAfter) || 0)),
       keepOriginal: !!s.keepOriginal, keepOriginalStorage: s.keepOriginalStorage || 'local',
+      lowMemory: {
+        sequentialImport: !!(s.lowMemory || {}).sequentialImport,
+        weakPasswordHash: !!(s.lowMemory || {}).weakPasswordHash,
+        limitGoMemory: !!(s.lowMemory || {}).limitGoMemory,
+        ffmpegSingleThread: !!(s.lowMemory || {}).ffmpegSingleThread,
+        serialUploads: !!(s.lowMemory || {}).serialUploads,
+        compactSqlite: !!(s.lowMemory || {}).compactSqlite
+      },
       displayOrder: s.displayOrder, libraryColumns: s.libraryColumns, originalsColumns: s.originalsColumns,
       motion: s.motion !== false, showAdmin: s.showAdmin !== false,
       idleWakePx: s.idleWakePx, sidebarWidth: s.sidebarWidth, dock: s.dock,
@@ -7598,6 +7647,16 @@
       if (key === 'playPassword') {
         savePlayPassword(t.value);
         t.value = '';
+        return;
+      }
+      if (key === 'lowMemory.weakPasswordHash' && t.checked) {
+        confirmBox(tr('settings.m270'), tr('settings.m283'), tr('settings.m284'), false, function (ok) {
+          if (!ok) {
+            t.checked = false;
+            settingsPathSet(key, false);
+          }
+          scheduleSettingsSave();
+        });
         return;
       }
       if ($('#veil-root .veil') && modalContains(t)) return;
@@ -8662,8 +8721,8 @@
         '<div class="upload-meter"><div class="bar"><i data-upload-bar style="width:0%"></i></div><b data-upload-pct>0%</b></div></div>';
     }).join('');
     return modalHead(tr('import.m043'), tr('import.m044', { n: run.items.length })) +
-      '<div class="modal-body"><div class="upload-list">' + rows + '</div></div>' +
-      '<div class="modal-foot"><span class="dim" id="upload-summary">' + tr('import.m045') + '</span><span class="grow"></span><button class="btn" data-action="modal-close">' + tr('modal.m001') + '</button></div>';
+      '<div class="modal-body"><div class="upload-list">' + rows + '</div><p class="hint">' + tr('import.m104') + '</p></div>' +
+      '<div class="modal-foot"><span class="dim" id="upload-summary">' + tr('import.m045') + '</span><span class="grow"></span><button class="btn" data-action="upload-toggle-pause">' + tr('import.m105') + '</button><button class="btn" data-action="modal-close">' + tr('modal.m001') + '</button></div>';
   }
 
   function updateUploadRow(run, idx) {
@@ -8685,7 +8744,40 @@
     if (el) el.textContent = text;
   }
 
+  var CHUNK_SIZE = 4 * 1024 * 1024;
+  var CHUNK_THRESHOLD = 8 * 1024 * 1024;
+  var UPLOAD_SESSION_KEY = 'tmr.upload.sessions';
+
+  function uploadFingerprint(file) {
+    return file.name + ':' + file.size + ':' + (Number(file.lastModified) || 0);
+  }
+
+  function readUploadSessions() {
+    try { return JSON.parse(localStorage.getItem(UPLOAD_SESSION_KEY) || '{}') || {}; } catch (e) { return {}; }
+  }
+
+  function storeUploadSession(fingerprint, session) {
+    var all = readUploadSessions();
+    all[fingerprint] = { id: session.id, sizeBytes: session.sizeBytes, expiresAt: session.expiresAt };
+    try { localStorage.setItem(UPLOAD_SESSION_KEY, JSON.stringify(all)); } catch (e) { /* 配额不足时忽略 */ }
+  }
+
+  function dropUploadSession(fingerprint) {
+    var all = readUploadSessions();
+    delete all[fingerprint];
+    try { localStorage.setItem(UPLOAD_SESSION_KEY, JSON.stringify(all)); } catch (e) { /* 忽略 */ }
+  }
+
+  function sleep(ms) {
+    return new Promise(function (resolve) { setTimeout(resolve, ms); });
+  }
+
   function uploadOne(file, item, run) {
+    if (file.size >= CHUNK_THRESHOLD) return uploadChunked(file, item, run);
+    return uploadSingle(file, item, run);
+  }
+
+  function uploadSingle(file, item, run) {
     return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
       xhr.open('POST', '/api/admin/upload');
@@ -8703,15 +8795,9 @@
           resolve(data);
           return;
         }
-        var code = data && data.error ? data.error.code : '';
-        var msg = data && data.error ? data.error.message : tr('import.m052');
-        if (code && isEnglish()) {
-          var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
-          if (translated) msg = translated;
-        }
-        var err = new Error(msg);
+        var err = new Error(apiErrorMessage(data, tr('import.m052')));
         err.status = xhr.status;
-        err.code = code;
+        err.code = data && data.error ? data.error.code : '';
         reject(err);
       };
       xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
@@ -8721,19 +8807,101 @@
     });
   }
 
+  function uploadChunkRequest(session, index, blob, item, run, basePct) {
+    return new Promise(function (resolve, reject) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('PUT', '/api/admin/upload/session/' + encodeURIComponent(session.id) + '/chunk?index=' + index);
+      xhr.setRequestHeader('X-TMR-CSRF', '1');
+      xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+      xhr.upload.onprogress = function (e) {
+        if (!e.lengthComputable || !e.total) return;
+        item.progress = basePct + (e.loaded / e.total) * (100 / session.totalChunks);
+        updateUploadRow(run, item.index);
+      };
+      xhr.onload = function () {
+        var data = null;
+        try { data = JSON.parse(xhr.responseText || ''); } catch (e) { /* 空响应 */ }
+        if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
+        var err = new Error(apiErrorMessage(data, tr('import.m052')));
+        err.status = xhr.status;
+        err.code = data && data.error ? data.error.code : '';
+        reject(err);
+      };
+      xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
+      xhr.send(blob);
+    });
+  }
+
+  async function uploadChunked(file, item, run) {
+    var fingerprint = uploadFingerprint(file);
+    var session = null;
+    var saved = readUploadSessions()[fingerprint];
+    if (saved && saved.id) {
+      try {
+        session = await api('/api/admin/upload/session/' + encodeURIComponent(saved.id));
+      } catch (e) {
+        if (e.status === 404 || e.status === 410 || e.status === 400) dropUploadSession(fingerprint);
+        else throw e;
+      }
+    }
+    if (!session || Number(session.sizeBytes) !== file.size) {
+      session = await api('/api/admin/upload/session', {
+        method: 'POST',
+        body: { fileName: file.name, sizeBytes: file.size, chunkSize: CHUNK_SIZE, fingerprint: fingerprint }
+      });
+      storeUploadSession(fingerprint, session);
+    }
+    var received = {};
+    (session.received || []).forEach(function (index) { received[index] = true; });
+    var total = Number(session.totalChunks) || 0;
+    if (!total) throw new Error(tr('import.m052'));
+    for (var index = 0; index < total; index++) {
+      while (run.paused && ui.upload === run) await sleep(200);
+      if (ui.upload !== run) throw new Error(tr('import.m047'));
+      if (received[index]) { item.progress = (index + 1) / total * 100; continue; }
+      var start = index * Number(session.chunkSize);
+      var end = Math.min(start + Number(session.chunkSize), file.size);
+      var blob = file.slice(start, end);
+      var basePct = index / total * 100;
+      var lastError = null;
+      var done = false;
+      for (var attempt = 0; attempt < 3; attempt++) {
+        try {
+          await uploadChunkRequest(session, index, blob, item, run, basePct);
+          done = true;
+          break;
+        } catch (e) {
+          lastError = e;
+          if (e.status === 401 || e.status === 404 || e.status === 410) throw e;
+          if (attempt < 2) await sleep(1000 * Math.pow(2, attempt));
+        }
+      }
+      if (!done) throw lastError || new Error(tr('import.m052'));
+      received[index] = true;
+      item.progress = (index + 1) / total * 100;
+      updateUploadRow(run, item.index);
+    }
+    var result = await api('/api/admin/upload/session/' + encodeURIComponent(session.id) + '/complete', { method: 'POST', body: {} });
+    dropUploadSession(fingerprint);
+    item.progress = 100;
+    return result;
+  }
+
   async function startUpload(files, targetDir) {
     var run = {
       items: files.map(function (file, idx) {
         return { file: file, index: idx, progress: 0, status: 'waiting', error: '' };
       }),
       done: 0,
-      failed: 0
+      failed: 0,
+      paused: false
     };
     var unauthorized = false;
     var uploaded = [];
     ui.upload = run;
     openModal(uploadProgressHTML(run), true);
     for (var i = 0; i < run.items.length; i++) {
+      while (run.paused && ui.upload === run) await sleep(200);
       if (ui.upload !== run) break;
       var item = run.items[i];
       item.status = 'uploading';
@@ -9521,6 +9689,7 @@
       state.loggedIn = !!data.authenticated;
       state.admin.username = data.username || '';
       adaptSettings(data.settings || {});
+      state.lowMemory = data.lowMemory || { active: false, memoryLimitBytes: 0 };
       applyAppearance();
       state.booted = true;
       var r = routeName();
