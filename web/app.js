@@ -5918,14 +5918,15 @@
         '<label class="switch"><input type="checkbox" data-setting="lowMemory.' + key + '"' + (lm[key] ? ' checked' : '') + locked + '><span class="track"></span></label></div>';
     }
     return '<div class="card settings-section">' +
-      (active ? '<div class="hint" style="margin-bottom:12px">' + tr('settings.m267') + '</div>' : '') +
+      '<div class="set-block"><h3>' + icon('server') + tr('settings.m266') + '</h3>' +
+      (active ? '<p class="desc">' + tr('settings.m267') + '</p>' : '') +
       row('sequentialImport', 'settings.m268', 'settings.m269', '') +
       row('weakPasswordHash', 'settings.m270', 'settings.m271', 'settings.m274') +
       row('limitGoMemory', 'settings.m272', 'settings.m273', 'settings.m274') +
       row('ffmpegSingleThread', 'settings.m275', 'settings.m276', 'settings.m277') +
       row('serialUploads', 'settings.m278', 'settings.m279', 'settings.m280') +
       row('compactSqlite', 'settings.m281', 'settings.m282', 'settings.m274') +
-      '</div>';
+      '</div></div>';
   }
 
   function storageTypeLabel(type) {
