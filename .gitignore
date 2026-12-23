@@ -3,6 +3,7 @@
 !/internal/auth/
 !/internal/catalog/
 !/internal/config/
+!/internal/instance/
 !/internal/library/
 !/internal/lowmem/
 !/internal/maintenance/
