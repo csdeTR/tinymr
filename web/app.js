@@ -3140,8 +3140,8 @@
       closeModal();
       return;
     }
-    if (ui.upload && !ui.upload.finished) {
-      var run = ui.upload;
+    var run = topModal && topModal._tmrUpload;
+    if (run && run === ui.upload && !run.finished) {
       confirmBox(tr('import.m251'), tr('import.m252'), tr('import.m253'), true, function (ok) {
         if (ok) cancelUpload(run);
       });
@@ -9212,6 +9212,8 @@
     var uploaded = [];
     ui.upload = run;
     openModal(uploadProgressHTML(run), true);
+    var uploadModal = $('#veil-root .modal');
+    if (uploadModal) uploadModal._tmrUpload = run;
     for (var i = 0; i < run.items.length; i++) {
       while (run.paused && ui.upload === run) await sleep(200);
       if (ui.upload !== run) break;
