@@ -3135,6 +3135,11 @@
   function requestCloseModal() {
     var layers = activeModalLayers();
     if (!layers.length) return;
+    var topModal = layers[layers.length - 1].querySelector('.modal');
+    if (topModal && topModal._tmrConfirmCb) {
+      closeModal();
+      return;
+    }
     if (ui.upload && !ui.upload.finished) {
       var run = ui.upload;
       confirmBox(tr('import.m251'), tr('import.m252'), tr('import.m253'), true, function (ok) {
@@ -3142,7 +3147,7 @@
       });
       return;
     }
-    var modal = layers[layers.length - 1].querySelector('.modal');
+    var modal = topModal;
     if (!modal) { closeModal(); return; }
     if (modal.hasAttribute('data-discard-confirm')) {
       closeDiscardConfirm();
@@ -3159,12 +3164,16 @@
   }
   function confirmBox(title, desc, label, danger, cb) {
     var inner = modalHead(title, desc) +
-      '<div class="modal-foot"><button class="btn" data-action="modal-close">' + tr('modal.m002') + '</button><button class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" data-action="confirm-ok">' + esc(label) + '</button></div>';
+      '<div class="modal-foot"><button class="btn" data-action="confirm-cancel">' + tr('modal.m002') + '</button><button class="btn ' + (danger ? 'btn-danger' : 'btn-primary') + '" data-action="confirm-ok">' + esc(label) + '</button></div>';
     if (activeModalLayers().length) pushModal(inner, false, { confirm: true });
     else openModal(inner);
     var layers = activeModalLayers();
     var modal = layers.length ? layers[layers.length - 1].querySelector('.modal') : null;
-    if (modal) modal._tmrConfirmCb = cb;
+    if (modal) {
+      var close = modal.querySelector('.modal-head [data-action="modal-close"]');
+      if (close) close.setAttribute('data-action', 'confirm-cancel');
+      modal._tmrConfirmCb = cb;
+    }
   }
 
   /* ---------- 外观与字体 ---------- */
@@ -6583,6 +6592,10 @@
       var underModal = underLayers.length ? underLayers[underLayers.length - 1].querySelector('.modal') : null;
       ui.modalReturnFocus = null;
       if (underModal && underModal._tmrOnDiscard) underModal._tmrOnDiscard();
+      closeModal();
+      return;
+    }
+    if (a === 'confirm-cancel') {
       closeModal();
       return;
     }
