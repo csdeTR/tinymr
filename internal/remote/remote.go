@@ -3,6 +3,7 @@ package remote
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
@@ -92,10 +93,12 @@ func NewWithOptions(st settings.Storage, opts Options) (Client, error) {
 	}
 }
 
-func PutVerified(ctx context.Context, client Client, key string, body io.Reader, size int64, contentType string) error {
-	if err := client.Put(ctx, key, body, size, contentType); err != nil {
-		return err
+func PutVerified(ctx context.Context, client Client, key string, body io.Reader, size int64, contentType string) (string, error) {
+	sourceHash := sha256.New()
+	if err := client.Put(ctx, key, io.TeeReader(body, sourceHash), size, contentType); err != nil {
+		return "", err
 	}
+	sourceSHA := hex.EncodeToString(sourceHash.Sum(nil))
 	var object Object
 	var err error
 	for attempt := 0; attempt < 2; attempt++ {
@@ -105,16 +108,61 @@ func PutVerified(ctx context.Context, client Client, key string, body io.Reader,
 		}
 	}
 	if err != nil {
-		cleanup := context.WithoutCancel(ctx)
-		_ = client.Delete(cleanup, key)
-		return fmt.Errorf("verify upload: %w", err)
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("verify upload: %w", err)
 	}
 	if size >= 0 && object.Size != size {
-		cleanup := context.WithoutCancel(ctx)
-		_ = client.Delete(cleanup, key)
-		return fmt.Errorf("upload size mismatch: got %d, want %d", object.Size, size)
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("upload size mismatch: got %d, want %d", object.Size, size)
 	}
-	return nil
+	remoteBody, _, err := client.Get(ctx, key)
+	if err != nil {
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("read back upload: %w", err)
+	}
+	remoteHash := sha256.New()
+	readLimit := int64(1<<63 - 1)
+	if size >= 0 {
+		readLimit = size + 1
+	}
+	copied, copyErr := io.Copy(remoteHash, io.LimitReader(remoteBody, readLimit))
+	closeErr := remoteBody.Close()
+	if copyErr != nil {
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("read back upload: %w", copyErr)
+	}
+	if closeErr != nil {
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("read back upload: %w", closeErr)
+	}
+	if size >= 0 && copied != size {
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("upload readback size mismatch: got %d, want %d", copied, size)
+	}
+	remoteSHA := hex.EncodeToString(remoteHash.Sum(nil))
+	if remoteSHA != sourceSHA {
+		cleanupRemoteObject(ctx, client, key)
+		return "", fmt.Errorf("upload checksum mismatch: got %s, want %s", remoteSHA, sourceSHA)
+	}
+	return sourceSHA, nil
+}
+
+func cleanupRemoteObject(ctx context.Context, client Client, key string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+	_ = client.Delete(cleanupCtx, key)
+}
+
+func AttemptBudget(sizeBytes int64) time.Duration {
+	budget := 2*time.Minute + time.Duration(sizeBytes/(1<<20))*time.Second
+	if budget > 6*time.Hour {
+		return 6 * time.Hour
+	}
+	return budget
+}
+
+func WithAttemptDeadline(ctx context.Context, sizeBytes int64) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, AttemptBudget(sizeBytes))
 }
 
 func newHTTPTransport(responseHeaderTimeout time.Duration) (*http.Transport, error) {

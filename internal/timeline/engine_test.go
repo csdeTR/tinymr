@@ -55,6 +55,45 @@ func setupEngine(t *testing.T, cacheMode string, cacheSeconds int) (*Engine, *ca
 	return e, cat, st, &now
 }
 
+func TestTransitionFailureDoesNotAdvance(t *testing.T) {
+	ctx := context.Background()
+	e, _, st, clock := setupEngine(t, "deferred", 60)
+	if _, err := e.AppendTracks(ctx, []string{"a", "b"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Play(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.DB.ExecContext(ctx, `CREATE TRIGGER fail_history BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT, 'fail'); END`); err != nil {
+		t.Fatal(err)
+	}
+	*clock = clock.Add(13 * time.Second)
+	status, err := e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "a" || len(status.Queue) != 1 || status.Queue[0].TrackID != "b" {
+		t.Fatalf("failed transition advanced state: %+v", status)
+	}
+	history, err := e.History(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 0 {
+		t.Fatalf("history after failed transition: %+v", history)
+	}
+	if _, err := st.DB.ExecContext(ctx, `DROP TRIGGER fail_history`); err != nil {
+		t.Fatal(err)
+	}
+	status, err = e.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status.Current.TrackID != "b" || len(status.Queue) != 1 || status.Queue[0].TrackID != "a" {
+		t.Fatalf("retry after failure: %+v", status)
+	}
+}
+
 func TestPlaybackTransitionsPauseStop(t *testing.T) {
 	ctx := context.Background()
 	e, _, st, clock := setupEngine(t, "deferred", 60)
@@ -211,6 +250,9 @@ func TestShuffleIntervalResetAndQueueChangeToggle(t *testing.T) {
 	if err := settings.Save(ctx, st.DB, cfg); err != nil {
 		t.Fatal(err)
 	}
+	if err := e.ReloadSettings(ctx); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := e.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
 		t.Fatal(err)
 	}
@@ -267,6 +309,9 @@ func TestShuffleIntervalResetAndQueueChangeToggle(t *testing.T) {
 	}
 	cfg.ShuffleResetOnQueueChange = true
 	if err := settings.Save(ctx, st.DB, cfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.ReloadSettings(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := e.AppendTracks(ctx, []string{"b"}); err != nil {

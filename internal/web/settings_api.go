@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/auth"
@@ -29,9 +30,11 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &raw) {
 			return
 		}
-		if _, ok := raw["storages"]; ok {
-			writeError(w, http.StatusBadRequest, "storages_managed_separately", "存储配置请使用存储接口单独保存。")
-			return
+		for key := range raw {
+			if strings.EqualFold(key, "storages") {
+				writeError(w, http.StatusBadRequest, "storages_managed_separately", "存储配置请使用存储接口单独保存。")
+				return
+			}
 		}
 		body, err := json.Marshal(raw)
 		if err != nil {
@@ -77,6 +80,9 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Commit(); err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
 			return
+		}
+		if err := s.engine.ReloadSettings(ctx); err != nil {
+			slog.Warn("reload settings cache", "error", err)
 		}
 		if disabledPassword {
 			s.listeners.clear()
@@ -146,8 +152,8 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 		if !decodeJSON(w, r, &body) {
 			return
 		}
-		if len(body.Password) < 4 || len(body.Password) > 256 {
-			writeError(w, http.StatusBadRequest, "invalid_password", "收听密码长度需为 4 至 256 个字符。")
+		if len(body.Password) < 1 || len(body.Password) > 256 {
+			writeError(w, http.StatusBadRequest, "invalid_password", "收听密码长度需为 1 至 256 个字符。")
 			return
 		}
 		hash, err := auth.HashPasswordWithParams(body.Password, s.passwordParams)
@@ -180,6 +186,9 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存收听密码失败。", err.Error())
 			return
 		}
+		if err := s.engine.ReloadSettings(ctx); err != nil {
+			slog.Warn("reload settings cache", "error", err)
+		}
 		s.listeners.clear()
 		s.presence.Clear()
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
@@ -207,6 +216,9 @@ func (s *Server) handlePlayPassword(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Commit(); err != nil {
 			writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存设置失败。", err.Error())
 			return
+		}
+		if err := s.engine.ReloadSettings(ctx); err != nil {
+			slog.Warn("reload settings cache", "error", err)
 		}
 		s.listeners.clear()
 		s.presence.Clear()

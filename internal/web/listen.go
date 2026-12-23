@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"net/http"
-	"strings"
 	"sync"
 	"time"
 
@@ -129,6 +128,10 @@ func (s *Server) handleListenAuth(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取访问设置失败。", err.Error())
 		return
 	}
+	if !required && s.presence.IPBlocked(clientIP(r, s.cfg.TrustProxy), time.Now()) {
+		writeError(w, http.StatusUnauthorized, "listener_disconnected", "该听众已被断开。")
+		return
+	}
 	if required && (hash == "" || !auth.VerifyPassword(hash, body.Password)) {
 		writeError(w, http.StatusUnauthorized, "invalid_password", "收听密码错误。")
 		return
@@ -143,7 +146,7 @@ func (s *Server) handleListenAuth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusTooManyRequests, "listener_limit", "听众凭证数量已达上限，请稍后再试。")
 		return
 	}
-	setListenCookie(w, token, expires)
+	setListenCookie(w, token, expires, s.cookieSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -164,11 +167,11 @@ func (s *Server) ensureListenToken(w http.ResponseWriter, r *http.Request) (stri
 	if !s.listeners.add(hash, expires.UnixMilli()) {
 		return "", false
 	}
-	setListenCookie(w, token, expires)
+	setListenCookie(w, token, expires, s.cookieSecure(r))
 	return hash, true
 }
 
-func setListenCookie(w http.ResponseWriter, token string, expires time.Time) {
+func setListenCookie(w http.ResponseWriter, token string, expires time.Time, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     listenCookie,
 		Value:    token,
@@ -176,6 +179,7 @@ func setListenCookie(w http.ResponseWriter, token string, expires time.Time) {
 		Expires:  expires,
 		MaxAge:   int(sessionTTL / time.Second),
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -189,7 +193,7 @@ func (s *Server) handleNow(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "listen_password", "请先输入收听密码。")
 		return
 	}
-	status, err := s.engine.Status(r.Context())
+	status, err := s.engine.StatusLite(r.Context())
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放状态失败。", err.Error())
 		return
@@ -237,6 +241,10 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取访问设置失败。", err.Error())
 		return
 	}
+	if !required && s.presence.IPBlocked(clientIP(r, s.cfg.TrustProxy), now) {
+		writeError(w, http.StatusUnauthorized, "listener_disconnected", "该听众已被断开。")
+		return
+	}
 	if required {
 		if hash == "" || !s.listeners.valid(hash, now.UnixMilli()) {
 			writeError(w, http.StatusUnauthorized, "listen_password", "请先输入收听密码。")
@@ -250,7 +258,7 @@ func (s *Server) handleListenPing(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	listener := s.presence.Touch(hash, body.TabID, clientIP(r, s.cfg.TrustProxy), r.UserAgent(), body.Mode, now)
-	status, err := s.engine.Status(r.Context())
+	status, err := s.engine.StatusLite(r.Context())
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取播放状态失败。", err.Error())
 		return
@@ -276,13 +284,15 @@ func (s *Server) handleListeners(w http.ResponseWriter, r *http.Request, parts [
 		return
 	}
 	if len(parts) == 2 && parts[1] == "disconnect" && r.Method == http.MethodPost {
-		key, ok := s.presence.Disconnect(parts[0], time.Now())
+		now := time.Now()
+		hash, ip, ok := s.presence.Disconnect(parts[0], now)
 		if !ok {
 			writeError(w, http.StatusNotFound, "not_found", "听众不存在。")
 			return
 		}
-		if hash, _, found := strings.Cut(key, ":"); found {
-			s.listeners.remove(hash)
+		s.listeners.remove(hash)
+		if required, _, _ := s.listenRequired(r.Context()); !required {
+			s.presence.BlockIP(ip, now, 30*time.Minute)
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 		return

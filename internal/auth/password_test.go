@@ -65,8 +65,11 @@ func TestNewToken(t *testing.T) {
 }
 
 func TestValidateCredentials(t *testing.T) {
-	if err := ValidatePassword("short"); err == nil {
-		t.Fatal("short password accepted")
+	if err := ValidatePassword(""); err == nil {
+		t.Fatal("empty password accepted")
+	}
+	if err := ValidatePassword("a"); err != nil {
+		t.Fatal(err)
 	}
 	if err := ValidatePassword("long enough"); err != nil {
 		t.Fatal(err)

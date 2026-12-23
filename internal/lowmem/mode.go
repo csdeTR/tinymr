@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime/debug"
 	"strconv"
 	"strings"
@@ -31,15 +32,21 @@ type Decision struct {
 }
 
 type Paths struct {
-	CgroupV2 string
-	CgroupV1 string
-	Meminfo  string
+	CgroupV2       string
+	CgroupV1       string
+	Meminfo        string
+	ProcSelfCgroup string
+	CgroupV2Root   string
+	CgroupV1Root   string
 }
 
 var DefaultPaths = Paths{
-	CgroupV2: "/sys/fs/cgroup/memory.max",
-	CgroupV1: "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-	Meminfo:  "/proc/meminfo",
+	CgroupV2:       "/sys/fs/cgroup/memory.max",
+	CgroupV1:       "/sys/fs/cgroup/memory/memory.limit_in_bytes",
+	Meminfo:        "/proc/meminfo",
+	ProcSelfCgroup: "/proc/self/cgroup",
+	CgroupV2Root:   "/sys/fs/cgroup",
+	CgroupV1Root:   "/sys/fs/cgroup/memory",
 }
 
 type ResolveInput struct {
@@ -73,6 +80,7 @@ func DetectMemoryLimit() (uint64, bool) {
 
 func DetectMemoryLimitAt(paths Paths) (uint64, bool) {
 	var values []uint64
+	values = append(values, detectCgroupLimits(paths)...)
 	if value, ok := readLimitFile(paths.CgroupV2); ok {
 		values = append(values, value)
 	}
@@ -92,6 +100,60 @@ func DetectMemoryLimitAt(paths Paths) (uint64, bool) {
 		}
 	}
 	return smallest, true
+}
+
+func detectCgroupLimits(paths Paths) []uint64 {
+	if paths.ProcSelfCgroup == "" {
+		return nil
+	}
+	data, err := os.ReadFile(paths.ProcSelfCgroup)
+	if err != nil {
+		return nil
+	}
+	var v2Path, v1Path string
+	for _, line := range strings.Split(string(data), "\n") {
+		parts := strings.SplitN(line, ":", 3)
+		if len(parts) != 3 || parts[2] == "" {
+			continue
+		}
+		if parts[0] == "0" && parts[1] == "" {
+			v2Path = parts[2]
+			continue
+		}
+		for _, controller := range strings.Split(parts[1], ",") {
+			if controller == "memory" {
+				v1Path = parts[2]
+			}
+		}
+	}
+	var values []uint64
+	if v2Path != "" && paths.CgroupV2Root != "" {
+		root := filepath.Clean(paths.CgroupV2Root)
+		current := filepath.Clean(filepath.Join(root, strings.TrimPrefix(v2Path, "/")))
+		for strings.HasPrefix(current, root) {
+			if value, ok := readLimitFile(filepath.Join(current, "memory.max")); ok {
+				values = append(values, value)
+			}
+			if current == root {
+				break
+			}
+			current = filepath.Dir(current)
+		}
+	}
+	if v1Path != "" && paths.CgroupV1Root != "" {
+		root := filepath.Clean(paths.CgroupV1Root)
+		current := filepath.Clean(filepath.Join(root, strings.TrimPrefix(v1Path, "/")))
+		for strings.HasPrefix(current, root) {
+			if value, ok := readLimitFile(filepath.Join(current, "memory.limit_in_bytes")); ok {
+				values = append(values, value)
+			}
+			if current == root {
+				break
+			}
+			current = filepath.Dir(current)
+		}
+	}
+	return values
 }
 
 func readLimitFile(path string) (uint64, bool) {

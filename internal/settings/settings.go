@@ -420,6 +420,34 @@ func (s Settings) Validate() error {
 	if !oneOf(s.Appearance.Mode, "dark", "light", "system") {
 		return errors.New("invalid appearance mode")
 	}
+	font := s.Appearance.Font
+	if !oneOf(font.Source, "", "url", "local", "system") {
+		return errors.New("invalid font source")
+	}
+	if font.URL != "" && !validCSSURL(font.URL, false) {
+		return errors.New("invalid font url")
+	}
+	if font.DataURL != "" && !strings.HasPrefix(font.DataURL, "data:font/") && !strings.HasPrefix(font.DataURL, "data:application/font") {
+		return errors.New("invalid font data")
+	}
+	if font.Family != "" && !validFontFamily(font.Family) {
+		return errors.New("invalid font family")
+	}
+	for name, color := range map[string]string{
+		"dark accent": s.Appearance.Dark.Accent, "light accent": s.Appearance.Light.Accent,
+	} {
+		if color != "" && !validHexColor(color) {
+			return fmt.Errorf("invalid %s color", name)
+		}
+	}
+	for name, raw := range map[string]string{
+		"dark play background": s.Appearance.Dark.PlayBg, "light play background": s.Appearance.Light.PlayBg,
+		"dark admin background": s.Appearance.Dark.AdminBg, "light admin background": s.Appearance.Light.AdminBg,
+	} {
+		if raw != "" && !validCSSURL(raw, true) {
+			return fmt.Errorf("invalid %s", name)
+		}
+	}
 	for _, icon := range []string{s.Appearance.Favicon.Icon64, s.Appearance.Favicon.Icon128, s.Appearance.Favicon.Icon300} {
 		if icon != "" && !strings.HasPrefix(icon, "/media/icon/") {
 			return errors.New("invalid favicon url")
@@ -476,6 +504,63 @@ func (s Settings) Validate() error {
 		return errors.New("keep_original_storage does not exist")
 	}
 	return nil
+}
+
+func validCSSURL(raw string, imageOnly bool) bool {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return true
+	}
+	if strings.ContainsAny(raw, "\r\n\t\\\"'{}<>") {
+		return false
+	}
+	lower := strings.ToLower(raw)
+	if strings.HasPrefix(lower, "javascript:") || strings.HasPrefix(lower, "vbscript:") {
+		return false
+	}
+	if strings.HasPrefix(lower, "data:") {
+		if imageOnly {
+			return strings.HasPrefix(lower, "data:image/")
+		}
+		return strings.HasPrefix(lower, "data:font/") || strings.HasPrefix(lower, "data:application/font")
+	}
+	if strings.ContainsAny(raw, "();") {
+		return false
+	}
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		return true
+	}
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return u.Scheme == "http" || u.Scheme == "https"
+}
+
+func validFontFamily(family string) bool {
+	if len(family) > 128 {
+		return false
+	}
+	if strings.ContainsAny(family, "\r\n\t\\\"'(){};<>") {
+		return false
+	}
+	lower := strings.ToLower(family)
+	return !strings.Contains(lower, "javascript:") && !strings.Contains(lower, "expression(")
+}
+
+func validHexColor(value string) bool {
+	if len(value) != 4 && len(value) != 5 && len(value) != 7 && len(value) != 9 {
+		return false
+	}
+	if value[0] != '#' {
+		return false
+	}
+	for _, r := range value[1:] {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return false
+		}
+	}
+	return true
 }
 
 func validStorageID(id string) bool {

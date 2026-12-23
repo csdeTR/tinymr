@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,18 +15,22 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
 	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/auth"
 	"github.com/csdeTR/tinymr/internal/config"
+	"github.com/csdeTR/tinymr/internal/instance"
 	"github.com/csdeTR/tinymr/internal/lowmem"
 	"github.com/csdeTR/tinymr/internal/maintenance"
 	"github.com/csdeTR/tinymr/internal/settings"
 	"github.com/csdeTR/tinymr/internal/store"
 	"github.com/csdeTR/tinymr/internal/web"
 )
+
+var version = "1.0.3"
 
 type exitError struct {
 	code int
@@ -54,6 +59,7 @@ func run() error {
 	resetAccess := fs.Bool("reset-access", false, "reset admin credentials to admin/admin123")
 	lowMemory := fs.Bool("low-memory", false, "force low-memory mode")
 	noLowMemory := fs.Bool("no-low-memory", false, "force standard mode")
+	healthcheck := fs.Bool("healthcheck", false, "check the configured listen address and exit")
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			printUsage(os.Stdout)
@@ -88,6 +94,9 @@ func run() error {
 		return err
 	}
 	slog.SetDefault(slog.New(newLogHandler(parseLevel(cfg.LogLevel))))
+	if *healthcheck {
+		return runHealthcheck(cfg)
+	}
 
 	maintenanceCommand := *reset || *resetAccess
 	decision, err := resolveRuntimeMode(lowSet, *lowMemory, noLowSet, *noLowMemory, maintenanceCommand)
@@ -100,13 +109,28 @@ func run() error {
 		lowmem.Apply(memoryLimit)
 	}
 
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	signals := make(chan os.Signal, 2)
+	signal.Notify(signals, syscall.SIGINT, syscall.SIGTERM)
+	defer signal.Stop(signals)
+	go func() {
+		<-signals
+		cancel()
+		<-signals
+		slog.Warn("second signal, exiting immediately")
+		os.Exit(1)
+	}()
 
 	if maintenanceCommand {
 		if err := cfg.EnsureDirs(); err != nil {
 			return err
 		}
+		lock, err := instance.Acquire(cfg.DataDir)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		if err := maintenance.CheckStopped(ctx, cfg); err != nil {
 			return err
 		}
@@ -131,6 +155,19 @@ func run() error {
 
 	if err := cfg.EnsureDirs(); err != nil {
 		return err
+	}
+	lock, err := instance.Acquire(cfg.DataDir)
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+
+	toolStatus := web.ProbeTools(ctx, cfg.FFmpeg, cfg.FFprobe)
+	for _, name := range []string{"ffmpeg", "ffprobe"} {
+		status, _ := toolStatus[name].(map[string]any)
+		if ok, _ := status["ok"].(bool); !ok {
+			slog.Warn("media tool unavailable", "tool", name, "path", status["path"], "error", status["error"])
+		}
 	}
 
 	st, stored, err := openRuntimeStore(ctx, cfg.DBPath(), lowMode)
@@ -161,6 +198,8 @@ func run() error {
 		MemoryLimitBytes: decision.MemoryBytes,
 		AuthParams:       passwordParams,
 		FreeOSMemory:     eff.LimitGoMemory,
+		ToolStatus:       toolStatus,
+		Version:          version,
 	})
 	if lowMode {
 		slog.Info("low-memory mode enabled",
@@ -200,13 +239,31 @@ func run() error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		slog.Warn("http shutdown timed out", "error", err)
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancelShutdown()
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			if err := server.Shutdown(shutdownCtx); err != nil {
+				slog.Warn("http shutdown timed out", "error", err)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			srv.Close()
+		}()
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-shutdownCtx.Done():
+		slog.Warn("shutdown budget exhausted, closing remaining connections")
 		_ = server.Close()
 	}
-	srv.Close()
 	slog.Info("tinymr stopped")
 	return nil
 }
@@ -252,6 +309,37 @@ func runReset(ctx context.Context, cfg config.Config, st *store.Store) error {
 	return nil
 }
 
+func runHealthcheck(cfg config.Config) error {
+	host, port, err := net.SplitHostPort(cfg.Listen)
+	if err != nil {
+		return fmt.Errorf("parse listen address: %w", err)
+	}
+	switch host {
+	case "", "0.0.0.0":
+		host = "127.0.0.1"
+	case "::":
+		host = "::1"
+	}
+	url := "http://" + net.JoinHostPort(host, port) + "/api/health"
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("healthcheck %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	var body struct {
+		OK  bool   `json:"ok"`
+		App string `json:"app"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		return fmt.Errorf("healthcheck %s: invalid response: %w", url, err)
+	}
+	if resp.StatusCode != http.StatusOK || !body.OK || body.App != "tinymr" {
+		return fmt.Errorf("healthcheck %s: status %d, app %q", url, resp.StatusCode, body.App)
+	}
+	return nil
+}
+
 func runResetAccess(ctx context.Context, st *store.Store, params auth.Params) error {
 	reader := bufio.NewReader(os.Stdin)
 	fmt.Println("该操作会把管理员重置为 admin/admin123，清除收听密码并注销所有管理会话，其他数据保留。")
@@ -285,6 +373,8 @@ func printUsage(w io.Writer) {
 	fmt.Fprintln(w, "\tforce low-memory mode")
 	fmt.Fprintln(w, "  -no-low-memory")
 	fmt.Fprintln(w, "\tforce standard mode")
+	fmt.Fprintln(w, "  -healthcheck")
+	fmt.Fprintln(w, "\tcheck the configured listen address and exit")
 	fmt.Fprintln(w, "  -h, --help, help")
 	fmt.Fprintln(w, "\tshow this help")
 }

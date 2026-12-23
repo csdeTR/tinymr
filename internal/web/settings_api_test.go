@@ -374,3 +374,27 @@ func jsonRequest(method, path string, body []byte, cookie *http.Cookie) *http.Re
 	}
 	return req
 }
+
+func TestSettingsRejectsStorageKeyCaseInsensitive(t *testing.T) {
+	srv := newTestServer(t)
+	admin := setupAdmin(t, srv)
+	for _, key := range []string{"storages", "Storages", "STORAGES"} {
+		body, _ := json.Marshal(map[string]any{key: []any{}})
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, jsonRequest("PATCH", "/api/admin/settings", body, admin))
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s status=%d body=%s", key, rec.Code, rec.Body.String())
+		}
+		var payload struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatal(err)
+		}
+		if payload.Error.Code != "storages_managed_separately" {
+			t.Fatalf("%s error code=%q", key, payload.Error.Code)
+		}
+	}
+}

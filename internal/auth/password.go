@@ -115,8 +115,8 @@ func TokenHash(token string) string {
 }
 
 func ValidatePassword(password string) error {
-	if len(password) < 8 {
-		return errors.New("password must be at least 8 characters")
+	if len(password) < 1 {
+		return errors.New("password must be at least 1 character")
 	}
 	if len(password) > 256 {
 		return errors.New("password must be at most 256 characters")

@@ -49,7 +49,7 @@ func TestUploadSessionLifecycle(t *testing.T) {
 	if err != nil || usage != 10<<20 || count != 1 {
 		t.Fatalf("usage=%d count=%d err=%v", usage, count, err)
 	}
-	if err := st.MarkUploadSessionCompleting(ctx, session.ID, now); err != nil {
+	if err := st.MarkUploadSessionCompleting(ctx, session.ID, "final.mp3", now); err != nil {
 		t.Fatal(err)
 	}
 	if err := st.FinishUploadSession(ctx, session.ID, "final.mp3", now); err != nil {
@@ -67,6 +67,41 @@ func TestUploadSessionLifecycle(t *testing.T) {
 	}
 	if _, err := st.UploadSession(ctx, session.ID); !IsUploadSessionMissing(err) {
 		t.Fatalf("deleted session error = %v", err)
+	}
+}
+
+func TestUploadSessionFingerprintUniqueWhileActive(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	now := time.Now().UnixMilli()
+	makeSession := func(id, state string) UploadSession {
+		return UploadSession{
+			ID: id, Fingerprint: "same:10:1", FileName: "same.mp3", SizeBytes: 1 << 20,
+			ChunkSize: 4 << 20, TotalChunks: 1, ReceivedBitmap: make([]byte, 1),
+			State: state, CreatedAt: now, UpdatedAt: now, ExpiresAt: now + 60000,
+		}
+	}
+	if err := st.CreateUploadSession(ctx, makeSession("first", "open")); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateUploadSession(ctx, makeSession("duplicate", "open")); err == nil {
+		t.Fatal("duplicate active fingerprint accepted")
+	}
+	if err := st.MarkUploadSessionCompleting(ctx, "first", "final.mp3", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateUploadSession(ctx, makeSession("completing-duplicate", "open")); err == nil {
+		t.Fatal("duplicate completing fingerprint accepted")
+	}
+	if err := st.FinishUploadSession(ctx, "first", "final.mp3", now); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateUploadSession(ctx, makeSession("after-done", "open")); err != nil {
+		t.Fatalf("fingerprint after done rejected: %v", err)
 	}
 }
 

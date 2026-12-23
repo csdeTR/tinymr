@@ -30,6 +30,10 @@ func (s *Server) handleFactoryReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if !s.reauthLimiter.Allow(clientIP(r, s.cfg.TrustProxy)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "验证过于频繁，请稍后再试。")
+		return
+	}
 	_, hash, err := s.store.AdminCredentials(ctx)
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取账号失败。", err.Error())

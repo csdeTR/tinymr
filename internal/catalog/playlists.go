@@ -424,27 +424,14 @@ func (c *Catalog) ReorderPlaylistItems(ctx context.Context, playlistID int64, it
 }
 
 func renumberPlaylist(ctx context.Context, tx *sql.Tx, playlistID int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position`, playlistID)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for position, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET position = ? WHERE id = ?`, position, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, `
+		WITH ranked AS (
+			SELECT id, ROW_NUMBER() OVER (ORDER BY position, id) - 1 AS new_position
+			FROM playlist_items
+			WHERE playlist_id = ?
+		)
+		UPDATE playlist_items
+		SET position = (SELECT new_position FROM ranked WHERE ranked.id = playlist_items.id)
+		WHERE playlist_id = ?`, playlistID, playlistID)
+	return err
 }

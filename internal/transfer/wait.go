@@ -5,11 +5,17 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"github.com/csdeTR/tinymr/internal/remote"
 )
 
 func (q *Queue) WaitAttempt(ctx context.Context, transferID int64) (AttemptResult, error) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+	var sizeBytes int64
+	if err := q.cfg.Store.DB.QueryRowContext(ctx,
+		`SELECT size_bytes FROM original_transfers WHERE id = ?`, transferID).Scan(&sizeBytes); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return AttemptResult{}, err
+	}
+	deadline := time.Now().Add(6 * remote.AttemptBudget(sizeBytes))
 	for {
 		var state string
 		var retries int
@@ -44,10 +50,19 @@ func (q *Queue) WaitAttempt(ctx context.Context, transferID int64) (AttemptResul
 				return result, nil
 			}
 		}
+		wait := time.Until(deadline)
+		if wait <= 0 {
+			result.Outcome = AttemptPermanent
+			result.LastError = "远端传输等待超时"
+			return result, nil
+		}
+		if wait > 250*time.Millisecond {
+			wait = 250 * time.Millisecond
+		}
 		select {
 		case <-ctx.Done():
 			return result, ctx.Err()
-		case <-ticker.C:
+		case <-time.After(wait):
 		}
 	}
 }

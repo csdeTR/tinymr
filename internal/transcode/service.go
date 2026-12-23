@@ -134,12 +134,25 @@ func (s *Service) SetResourceGate(gate *lowmem.Gate) {
 }
 
 func (s *Service) withResource(ctx context.Context, fn func() error) error {
+	if s.gate == nil {
+		return fn()
+	}
 	release, err := s.gate.Acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
 	return fn()
+}
+
+func probeFileGated(ctx context.Context, s *Service, path string) (probeResult, error) {
+	var probe probeResult
+	err := s.withResource(ctx, func() error {
+		var probeErr error
+		probe, probeErr = probeFile(ctx, s.cfg.FFprobe, path)
+		return probeErr
+	})
+	return probe, err
 }
 
 func (s *Service) SetAudioReplacedHook(hook func(string)) {
@@ -206,7 +219,7 @@ func (s *Service) Stop() {
 	if done != nil {
 		select {
 		case <-done:
-		case <-time.After(20 * time.Second):
+		case <-time.After(15 * time.Second):
 		}
 	}
 }
@@ -216,14 +229,22 @@ func (s *Service) recover(ctx context.Context) error {
 		WHERE status IN (?, ?)`, StatusPending, time.Now().UnixMilli(), StatusProbing, StatusTranscoding); err != nil {
 		return err
 	}
+	if err := s.recoverFSJobs(ctx); err != nil {
+		return err
+	}
+	if err := s.recoverIngested(ctx); err != nil {
+		return err
+	}
+	if err := s.recoverLegacyTmp(ctx); err != nil {
+		slog.Warn("recover legacy tmp files", "error", err)
+	}
 	tmp := filepath.Join(s.cfg.DataDir, "tmp")
 	entries, err := os.ReadDir(tmp)
 	if err == nil {
 		for _, entry := range entries {
-			if entry.Name() == "transfers" || entry.Name() == "orig" || entry.Name() == "upload-sessions" {
-				continue
+			if entry.IsDir() && catalogIDLike(entry.Name()) {
+				_ = os.RemoveAll(filepath.Join(tmp, entry.Name()))
 			}
-			_ = os.RemoveAll(filepath.Join(tmp, entry.Name()))
 		}
 	}
 	var pending int
@@ -1023,6 +1044,23 @@ func (s *Service) process(ctx context.Context, job Job) {
 	var existing catalog.Track
 	var cleanupInput func()
 	inputPath := job.SourcePath
+	ingestOriginal := ""
+	ingestCommitted := false
+	if !isRetranscode {
+		ingestOriginal = job.SourcePath
+		staged, err := s.stageIngested(ctx, job.ID, job.SourcePath)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		job.SourcePath = staged
+		inputPath = staged
+		defer func() {
+			if !ingestCommitted {
+				s.restoreIngested(ctx, job.ID, ingestOriginal, staged)
+			}
+		}()
+	}
 	if isRetranscode {
 		existing, err = s.catalog.Track(ctx, job.TrackID)
 		if err != nil {
@@ -1093,7 +1131,16 @@ func (s *Service) process(ctx context.Context, job Job) {
 	var libraryRel string
 	if isRetranscode {
 		dirID = existing.DirID
-		libraryRel = existing.LibraryPath
+		dirPath, err := s.catalog.DirPath(ctx, dirID)
+		if err != nil {
+			s.fail(ctx, job, err)
+			return
+		}
+		nextVersion := existing.AudioVersion + 1
+		if nextVersion < 2 {
+			nextVersion = 2
+		}
+		libraryRel = filepath.ToSlash(filepath.Join(dirPath, trackID+"-v"+strconv.FormatInt(nextVersion, 10)))
 	} else {
 		if job.DirID != nil {
 			dirID = *job.DirID
@@ -1236,7 +1283,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if ext == "" {
 			ext = filepath.Ext(inputPath)
 		}
-		dest := filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
+		dest := filepath.Join(s.cfg.DataDir, "originals", trackID, "original-"+catalog.NewID()+ext)
 		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 			s.fail(ctx, job, err)
 			return
@@ -1267,18 +1314,27 @@ func (s *Service) process(ctx context.Context, job Job) {
 		s.fail(ctx, job, err)
 		return
 	}
-	var backup string
+	var jobID int64
 	if isRetranscode {
-		backup = filepath.Join(tmpRoot, "old-"+trackID+"-"+strconv.FormatInt(time.Now().UnixNano(), 10))
-		if err := os.Rename(libraryDir, backup); err != nil {
+		oldLibraryDir := filepath.Join(s.cfg.DataDir, "library", filepath.FromSlash(existing.LibraryPath))
+		var err error
+		jobID, err = s.createFSJob(ctx, fsJobRetranscode, retranscodeJobPayload{
+			TrackID: trackID, From: tmpDir, To: libraryDir,
+			OldRel: existing.LibraryPath, ToRel: libraryRel, OldPath: oldLibraryDir,
+			Canonical: func() string {
+				if canonicalCreated {
+					return originalPath
+				}
+				return ""
+			}(),
+		})
+		if err != nil {
 			s.fail(ctx, job, err)
 			return
 		}
 	}
 	if err := os.Rename(tmpDir, libraryDir); err != nil {
-		if backup != "" {
-			_ = os.Rename(backup, libraryDir)
-		}
+		s.finishFSJob(ctx, jobID)
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
 			s.removeOriginalDir(trackID, originalPath)
 		}
@@ -1287,9 +1343,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 	}
 	if ctx.Err() != nil {
 		_ = os.RemoveAll(libraryDir)
-		if backup != "" {
-			_ = os.Rename(backup, libraryDir)
-		}
+		s.finishFSJob(ctx, jobID)
 		if originalPath != "" && (!isRetranscode || canonicalCreated) {
 			s.removeOriginalDir(trackID, originalPath)
 		}
@@ -1339,9 +1393,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if playheadErr != nil || err != nil || current > 0 || latest.OriginalPath != existing.OriginalPath ||
 			latest.OriginalStorage != existing.OriginalStorage || latest.SourceSHA256 != existing.SourceSHA256 {
 			_ = os.RemoveAll(libraryDir)
-			if backup != "" {
-				_ = os.Rename(backup, libraryDir)
-			}
+			s.finishFSJob(ctx, jobID)
 			if canonicalCreated {
 				s.removeOriginalDir(trackID, originalPath)
 			}
@@ -1357,7 +1409,14 @@ func (s *Service) process(ctx context.Context, job Job) {
 			}
 			return
 		}
-		replace := func() error { return s.catalog.ReplaceTrackAudio(ctx, track) }
+		oldLibraryDir := filepath.Join(s.cfg.DataDir, "library", filepath.FromSlash(existing.LibraryPath))
+		replace := func() error {
+			var deletes []string
+			if existing.LibraryPath != libraryRel {
+				deletes = append(deletes, oldLibraryDir)
+			}
+			return s.catalog.ReplaceTrackAudioWithDeletes(ctx, track, deletes)
+		}
 		var replaceErr error
 		if s.cacheGuard != nil {
 			replaceErr = s.cacheGuard.ReplaceAudioIfOutsideCacheWindow(ctx, job.TrackID, replace)
@@ -1369,9 +1428,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		}
 		if replaceErr != nil {
 			_ = os.RemoveAll(libraryDir)
-			if backup != "" {
-				_ = os.Rename(backup, libraryDir)
-			}
+			s.finishFSJob(ctx, jobID)
 			if canonicalCreated {
 				s.removeOriginalDir(trackID, originalPath)
 			}
@@ -1381,7 +1438,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 		if s.audioDone != nil {
 			s.audioDone(job.TrackID)
 		}
-		_ = os.RemoveAll(backup)
+		s.finishFSJob(ctx, jobID)
 	} else {
 		track.DirID = dirID
 		track.Title = probe.Title
@@ -1395,6 +1452,7 @@ func (s *Service) process(ctx context.Context, job Job) {
 			s.fail(ctx, job, err)
 			return
 		}
+		ingestCommitted = true
 		_ = os.Remove(job.SourcePath)
 	}
 

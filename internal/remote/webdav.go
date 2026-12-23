@@ -130,7 +130,7 @@ func (c *webdavClient) Test(ctx context.Context) error {
 	}
 	key := probeKey()
 	probe := []byte("tinymr")
-	if err := PutVerified(ctx, c, key, bytes.NewReader(probe), int64(len(probe)), "text/plain"); err != nil {
+	if _, err := PutVerified(ctx, c, key, bytes.NewReader(probe), int64(len(probe)), "text/plain"); err != nil {
 		return c.testWriteError(err)
 	}
 	cleanup := context.WithoutCancel(ctx)

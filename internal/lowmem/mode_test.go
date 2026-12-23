@@ -46,8 +46,34 @@ func TestDetectMemoryLimitIgnoresMaxAndUnlimited(t *testing.T) {
 }
 
 func TestDetectMemoryLimitUnknown(t *testing.T) {
-	if _, ok := DetectMemoryLimitAt(Paths{"/does/not/exist", "/does/not/exist", "/does/not/exist"}); ok {
+	if _, ok := DetectMemoryLimitAt(Paths{CgroupV2: "/does/not/exist", CgroupV1: "/does/not/exist", Meminfo: "/does/not/exist"}); ok {
 		t.Fatal("unknown paths should return unknown")
+	}
+}
+
+func TestDetectMemoryLimitFromOwnCgroupAncestors(t *testing.T) {
+	root := t.TempDir()
+	scope := filepath.Join(root, "user.slice", "scope")
+	if err := os.MkdirAll(scope, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writePath := func(path, value string) {
+		if err := os.WriteFile(path, []byte(value+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writePath(filepath.Join(root, "memory.max"), "max")
+	writePath(filepath.Join(root, "user.slice", "memory.max"), "134217728")
+	writePath(filepath.Join(scope, "memory.max"), "67108864")
+	proc := filepath.Join(t.TempDir(), "cgroup")
+	writePath(proc, "0::/user.slice/scope")
+	meminfo := writeTemp(t, "meminfo", "MemTotal: 16777216 kB\n")
+	got, ok := DetectMemoryLimitAt(Paths{
+		CgroupV2: filepath.Join(root, "missing"), CgroupV1: filepath.Join(root, "missing"),
+		Meminfo: meminfo, ProcSelfCgroup: proc, CgroupV2Root: root,
+	})
+	if !ok || got != 64<<20 {
+		t.Fatalf("got %d ok=%v, want 64MiB", got, ok)
 	}
 }
 

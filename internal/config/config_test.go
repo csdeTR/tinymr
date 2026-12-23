@@ -38,6 +38,38 @@ func TestLoadEnvironmentOverride(t *testing.T) {
 	}
 }
 
+func TestLoadCorrectsExistingConfigPermissions(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("permissions are not enforced on windows")
+	}
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("existing config mode = %o, want 600", info.Mode().Perm())
+	}
+}
+
+func TestLoadRejectsInvalidEnvironmentValues(t *testing.T) {
+	t.Setenv("TINYMR_MAX_UPLOAD_MB", "large")
+	if _, err := Load(filepath.Join(t.TempDir(), "config.json")); err == nil {
+		t.Fatal("invalid TINYMR_MAX_UPLOAD_MB accepted")
+	}
+	t.Setenv("TINYMR_MAX_UPLOAD_MB", "")
+	t.Setenv("TINYMR_TRUST_PROXY", "sometimes")
+	if _, err := Load(filepath.Join(t.TempDir(), "config.json")); err == nil {
+		t.Fatal("invalid TINYMR_TRUST_PROXY accepted")
+	}
+}
+
 func TestLoadWithBaseResolvesRelativeDataDir(t *testing.T) {
 	base := t.TempDir()
 	path := filepath.Join(base, "data", "config.json")

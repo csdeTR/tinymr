@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/csdeTR/tinymr/internal/config"
@@ -91,8 +92,11 @@ func TestLowMemoryHealthAndBootstrap(t *testing.T) {
 		t.Fatal("health lowMemory = false")
 	}
 	admin := setupAdmin(t, srv)
+	srv.version = "1.0.3-test"
 	rec = getJSON(t, srv, "/api/bootstrap", admin)
 	var boot struct {
+		Version   string `json:"version"`
+		Arch      string `json:"arch"`
 		LowMemory struct {
 			Active           bool   `json:"active"`
 			MemoryLimitBytes uint64 `json:"memoryLimitBytes"`
@@ -103,5 +107,8 @@ func TestLowMemoryHealthAndBootstrap(t *testing.T) {
 	}
 	if !boot.LowMemory.Active || boot.LowMemory.MemoryLimitBytes != 64<<20 {
 		t.Fatalf("bootstrap lowMemory = %+v", boot.LowMemory)
+	}
+	if boot.Version != "1.0.3-test" || boot.Arch != runtime.GOARCH {
+		t.Fatalf("bootstrap version=%q arch=%q", boot.Version, boot.Arch)
 	}
 }

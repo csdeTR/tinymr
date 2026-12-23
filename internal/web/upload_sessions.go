@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"errors"
@@ -137,17 +138,6 @@ func (s *Server) createUploadSession(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ctx := r.Context()
-	if existing, err := s.store.UploadSessionByFingerprint(ctx, fingerprint); err == nil {
-		if existing.ExpiresAt > time.Now().UnixMilli() && existing.SizeBytes == body.SizeBytes && existing.ChunkSize == chunkSize {
-			_ = s.store.TouchUploadSession(ctx, existing.ID, time.Now().UnixMilli(), time.Now().Add(uploadSessionTTL).UnixMilli())
-			s.writeUploadSession(w, existing)
-			return
-		}
-		s.removeUploadSession(existing.ID)
-	} else if !errors.Is(err, store.ErrUploadSessionNotFound) {
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取上传会话失败。", err.Error())
-		return
-	}
 	cfg, err := settings.Load(ctx, s.store.DB)
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取设置失败。", err.Error())
@@ -157,41 +147,11 @@ func (s *Server) createUploadSession(w http.ResponseWriter, r *http.Request) {
 	if cfg.EffectiveLowMemory(s.lowMemory).SerialUploads {
 		limit = uploadSessionsLow
 	}
-	usageBytes, usageCount, err := s.store.UploadSessionUsage(ctx)
-	if err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取上传配额失败。", err.Error())
-		return
-	}
-	if usageCount >= limit {
-		writeError(w, http.StatusTooManyRequests, "too_many_upload_sessions", "同时存在的上传会话过多，请稍后重试。")
-		return
-	}
-	if usageBytes+body.SizeBytes > uploadSessionQuota {
-		writeError(w, http.StatusTooManyRequests, "upload_quota_exceeded", "上传暂存空间配额不足。")
-		return
-	}
 	id, err := newUploadSessionID()
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建上传会话失败。", err.Error())
 		return
 	}
-	dir := s.uploadSessionDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建上传目录失败。", err.Error())
-		return
-	}
-	file, err := os.OpenFile(s.uploadSessionPath(id), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
-	if err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建上传文件失败。", err.Error())
-		return
-	}
-	if err := file.Truncate(body.SizeBytes); err != nil {
-		_ = file.Close()
-		_ = os.Remove(s.uploadSessionPath(id))
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "初始化上传文件失败。", err.Error())
-		return
-	}
-	_ = file.Close()
 	totalChunks := int((body.SizeBytes + chunkSize - 1) / chunkSize)
 	now := time.Now().UnixMilli()
 	session := store.UploadSession{
@@ -208,11 +168,93 @@ func (s *Server) createUploadSession(w http.ResponseWriter, r *http.Request) {
 		UpdatedAt:      now,
 		ExpiresAt:      time.Now().Add(uploadSessionTTL).UnixMilli(),
 	}
-	if err := s.store.CreateUploadSession(ctx, session); err != nil {
-		_ = os.Remove(s.uploadSessionPath(id))
+	var existing *store.UploadSession
+	staleID := ""
+	limitErr := errors.New("upload session limit")
+	quotaErr := errors.New("upload quota")
+	err = s.store.WithTx(ctx, func(tx *sql.Tx) error {
+		var found store.UploadSession
+		err := tx.QueryRowContext(ctx, `SELECT id, fingerprint, file_name, size_bytes, chunk_size, total_chunks,
+			received_bitmap, received_chunks, received_bytes, expected_sha256, state, final_name, created_at, updated_at, expires_at
+			FROM upload_sessions WHERE fingerprint = ? AND state IN ('open', 'completing')
+			ORDER BY updated_at DESC LIMIT 1`, fingerprint).Scan(
+			&found.ID, &found.Fingerprint, &found.FileName, &found.SizeBytes, &found.ChunkSize,
+			&found.TotalChunks, &found.ReceivedBitmap, &found.ReceivedChunks, &found.ReceivedBytes,
+			&found.ExpectedSHA256, &found.State, &found.FinalName, &found.CreatedAt, &found.UpdatedAt, &found.ExpiresAt)
+		if err == nil {
+			if found.ExpiresAt > now && found.SizeBytes == body.SizeBytes && found.ChunkSize == chunkSize {
+				existing = &found
+				_, err = tx.ExecContext(ctx, `UPDATE upload_sessions SET updated_at = ?, expires_at = ? WHERE id = ?`,
+					now, time.Now().Add(uploadSessionTTL).UnixMilli(), found.ID)
+				return err
+			}
+			staleID = found.ID
+			if _, err := tx.ExecContext(ctx, `DELETE FROM upload_sessions WHERE id = ?`, found.ID); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		var usageBytes int64
+		var usageCount int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(SUM(size_bytes), 0), COUNT(*) FROM upload_sessions
+			WHERE state IN ('open', 'completing')`).Scan(&usageBytes, &usageCount); err != nil {
+			return err
+		}
+		if usageCount >= limit {
+			return limitErr
+		}
+		if usageBytes+body.SizeBytes > uploadSessionQuota {
+			return quotaErr
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO upload_sessions
+			(id, fingerprint, file_name, size_bytes, chunk_size, total_chunks, received_bitmap,
+			 received_chunks, received_bytes, expected_sha256, state, final_name, created_at, updated_at, expires_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			session.ID, session.Fingerprint, session.FileName, session.SizeBytes, session.ChunkSize,
+			session.TotalChunks, session.ReceivedBitmap, session.ReceivedChunks, session.ReceivedBytes,
+			session.ExpectedSHA256, session.State, session.FinalName, session.CreatedAt, session.UpdatedAt, session.ExpiresAt)
+		return err
+	})
+	if errors.Is(err, limitErr) {
+		writeError(w, http.StatusTooManyRequests, "too_many_upload_sessions", "同时存在的上传会话过多，请稍后重试。")
+		return
+	}
+	if errors.Is(err, quotaErr) {
+		writeError(w, http.StatusTooManyRequests, "upload_quota_exceeded", "上传暂存空间配额不足。")
+		return
+	}
+	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存上传会话失败。", err.Error())
 		return
 	}
+	if staleID != "" {
+		_ = os.Remove(s.uploadSessionPath(staleID))
+	}
+	if existing != nil {
+		s.writeUploadSession(w, *existing)
+		return
+	}
+	dir := s.uploadSessionDir()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		_ = s.store.DeleteUploadSession(ctx, id)
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建上传目录失败。", err.Error())
+		return
+	}
+	file, err := os.OpenFile(s.uploadSessionPath(id), os.O_CREATE|os.O_EXCL|os.O_RDWR, 0o644)
+	if err != nil {
+		_ = s.store.DeleteUploadSession(ctx, id)
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建上传文件失败。", err.Error())
+		return
+	}
+	if err := file.Truncate(body.SizeBytes); err != nil {
+		_ = file.Close()
+		_ = os.Remove(s.uploadSessionPath(id))
+		_ = s.store.DeleteUploadSession(ctx, id)
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "初始化上传文件失败。", err.Error())
+		return
+	}
+	_ = file.Close()
 	s.writeUploadSession(w, session)
 }
 
@@ -254,9 +296,8 @@ func (s *Server) putUploadChunk(w http.ResponseWriter, r *http.Request, id strin
 		writeError(w, http.StatusBadRequest, "upload_chunk_out_of_range", "分片序号无效。")
 		return
 	}
-	lock := s.uploadSessionLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockUploadSession(id)
+	defer unlock()
 	ctx := r.Context()
 	session, err := s.store.UploadSession(ctx, id)
 	if err != nil {
@@ -298,10 +339,15 @@ func (s *Server) putUploadChunk(w http.ResponseWriter, r *http.Request, id strin
 		return
 	}
 	buf := make([]byte, multipartCopyBuffer)
-	written, copyErr := io.CopyBuffer(file, io.LimitReader(r.Body, expected+1), buf)
+	written, copyErr := io.CopyBuffer(file, io.LimitReader(r.Body, expected), buf)
 	_ = file.Close()
 	if copyErr != nil {
 		writeMultipartError(w, copyErr)
+		return
+	}
+	var extra [1]byte
+	if n, _ := r.Body.Read(extra[:]); n > 0 {
+		writeError(w, http.StatusRequestEntityTooLarge, "upload_chunk_size_mismatch", "分片超出允许大小。")
 		return
 	}
 	if written != expected {
@@ -325,9 +371,8 @@ func (s *Server) completeUploadSession(w http.ResponseWriter, r *http.Request, i
 		writeError(w, http.StatusNotFound, "upload_session_not_found", "上传会话不存在。")
 		return
 	}
-	lock := s.uploadSessionLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockUploadSession(id)
+	defer unlock()
 	ctx := r.Context()
 	session, err := s.store.UploadSession(ctx, id)
 	if err != nil {
@@ -342,6 +387,30 @@ func (s *Server) completeUploadSession(w http.ResponseWriter, r *http.Request, i
 		s.removeUploadSession(id)
 		writeError(w, http.StatusNotFound, "upload_session_expired", "上传会话已过期。")
 		return
+	}
+	if session.State == "done" {
+		writeJSON(w, http.StatusOK, map[string]any{"uploaded": []string{session.FinalName}, "sha256": session.ExpectedSHA256})
+		return
+	}
+	if session.State == "completing" {
+		target := filepath.Join(s.cfg.DataDir, "incoming", session.FinalName)
+		if info, err := os.Stat(target); err == nil && info.Size() == session.SizeBytes {
+			if err := s.store.FinishUploadSession(ctx, id, session.FinalName, time.Now().UnixMilli()); err != nil {
+				writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存上传记录失败。", err.Error())
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{"uploaded": []string{session.FinalName}, "sha256": session.ExpectedSHA256})
+			return
+		}
+		if _, err := os.Stat(s.uploadSessionPath(id)); err != nil {
+			writeError(w, http.StatusConflict, "invalid_upload_session", "上传会话当前不可完成。")
+			return
+		}
+		if err := s.store.ReopenUploadSession(ctx, id, time.Now().UnixMilli()); err != nil {
+			writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新上传状态失败。", err.Error())
+			return
+		}
+		session.State = "open"
 	}
 	if session.State != "open" {
 		writeError(w, http.StatusConflict, "invalid_upload_session", "上传会话当前不可完成。")
@@ -377,13 +446,8 @@ func (s *Server) completeUploadSession(w http.ResponseWriter, r *http.Request, i
 		writeError(w, http.StatusBadRequest, "checksum_mismatch", "文件校验失败，请重新上传。")
 		return
 	}
-	if err := s.store.MarkUploadSessionCompleting(ctx, id, time.Now().UnixMilli()); err != nil {
-		writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新上传状态失败。", err.Error())
-		return
-	}
 	incoming := filepath.Join(s.cfg.DataDir, "incoming")
 	if err := os.MkdirAll(incoming, 0o755); err != nil {
-		_ = s.store.ReopenUploadSession(ctx, id, time.Now().UnixMilli())
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建收件目录失败。", err.Error())
 		return
 	}
@@ -393,12 +457,18 @@ func (s *Server) completeUploadSession(w http.ResponseWriter, r *http.Request, i
 		target = uniqueTarget(incoming, finalName)
 		finalName = filepath.Base(target)
 	}
+	if err := s.store.MarkUploadSessionCompleting(ctx, id, finalName, time.Now().UnixMilli()); err != nil {
+		writeErrorDetail(w, http.StatusInternalServerError, "internal", "更新上传状态失败。", err.Error())
+		return
+	}
 	if err := os.Rename(path, target); err != nil {
 		_ = s.store.ReopenUploadSession(ctx, id, time.Now().UnixMilli())
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存上传文件失败。", err.Error())
 		return
 	}
 	if err := s.store.FinishUploadSession(ctx, id, finalName, time.Now().UnixMilli()); err != nil {
+		_ = os.Rename(target, path)
+		_ = s.store.ReopenUploadSession(ctx, id, time.Now().UnixMilli())
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "保存上传记录失败。", err.Error())
 		return
 	}
@@ -410,9 +480,8 @@ func (s *Server) deleteUploadSession(w http.ResponseWriter, r *http.Request, id 
 		writeError(w, http.StatusNotFound, "upload_session_not_found", "上传会话不存在。")
 		return
 	}
-	lock := s.uploadSessionLock(id)
-	lock.Lock()
-	defer lock.Unlock()
+	unlock := s.lockUploadSession(id)
+	defer unlock()
 	s.removeUploadSession(id)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
@@ -448,9 +517,27 @@ func (s *Server) uploadSessionPath(id string) string {
 	return filepath.Join(s.uploadSessionDir(), id+".part")
 }
 
-func (s *Server) uploadSessionLock(id string) *sync.Mutex {
-	value, _ := s.uploadLocks.LoadOrStore(id, &sync.Mutex{})
-	return value.(*sync.Mutex)
+type uploadSessionMutex struct {
+	mu   sync.Mutex
+	refs int
+}
+
+func (s *Server) lockUploadSession(id string) func() {
+	value, _ := s.uploadLocks.LoadOrStore(id, &uploadSessionMutex{})
+	mutex := value.(*uploadSessionMutex)
+	s.uploadLocksMu.Lock()
+	mutex.refs++
+	s.uploadLocksMu.Unlock()
+	mutex.mu.Lock()
+	return func() {
+		mutex.mu.Unlock()
+		s.uploadLocksMu.Lock()
+		mutex.refs--
+		if mutex.refs == 0 {
+			s.uploadLocks.Delete(id)
+		}
+		s.uploadLocksMu.Unlock()
+	}
 }
 
 func (s *Server) removeUploadSession(id string) {
@@ -475,6 +562,8 @@ func (s *Server) startUploadSessionSweeper(ctx context.Context) {
 }
 
 func (s *Server) cleanupUploadSessions(ctx context.Context) {
+	s.uploadSweepMu.Lock()
+	defer s.uploadSweepMu.Unlock()
 	dir := s.uploadSessionDir()
 	_ = os.MkdirAll(dir, 0o755)
 	sessions, err := s.store.ListUploadSessions(ctx)
@@ -483,23 +572,44 @@ func (s *Server) cleanupUploadSessions(ctx context.Context) {
 	}
 	now := time.Now().UnixMilli()
 	keep := map[string]bool{}
-	for _, session := range sessions {
+	incoming := filepath.Join(s.cfg.DataDir, "incoming")
+	for _, listed := range sessions {
+		unlock := s.lockUploadSession(listed.ID)
+		session, err := s.store.UploadSession(ctx, listed.ID)
+		if err != nil {
+			unlock()
+			if errors.Is(err, store.ErrUploadSessionNotFound) {
+				continue
+			}
+			return
+		}
 		path := s.uploadSessionPath(session.ID)
 		_, statErr := os.Stat(path)
-		if session.ExpiresAt <= now || (session.State != "done" && os.IsNotExist(statErr)) {
-			if session.State != "done" {
-				_ = os.Remove(path)
+		switch session.State {
+		case "completing":
+			target := filepath.Join(incoming, session.FinalName)
+			info, targetErr := os.Stat(target)
+			if targetErr == nil && info.Size() == session.SizeBytes {
+				_ = s.store.FinishUploadSession(ctx, session.ID, session.FinalName, now)
+			} else if statErr == nil {
+				_ = s.store.ReopenUploadSession(ctx, session.ID, now)
+				keep[session.ID] = true
+			} else {
+				_ = s.store.DeleteUploadSession(ctx, session.ID)
 			}
-			_ = s.store.DeleteUploadSession(ctx, session.ID)
-			continue
+		case "done":
+			if session.ExpiresAt <= now {
+				_ = s.store.DeleteUploadSession(ctx, session.ID)
+			}
+		default:
+			if session.ExpiresAt <= now || os.IsNotExist(statErr) {
+				_ = os.Remove(path)
+				_ = s.store.DeleteUploadSession(ctx, session.ID)
+			} else if statErr == nil {
+				keep[session.ID] = true
+			}
 		}
-		if session.State == "completing" {
-			_ = s.store.ReopenUploadSession(ctx, session.ID, now)
-			session.State = "open"
-		}
-		if session.State == "open" && statErr == nil {
-			keep[session.ID] = true
-		}
+		unlock()
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {

@@ -268,7 +268,7 @@ CREATE TABLE pending_remote_deletes (
 );
 ```
 
-迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。迁移 0005 新增媒体时间轴，0006 增加播放列表显示字段，0007 增加转码任务与曲目的远端状态，0008 增加目录系统标记，0009 新增待清理远端删除记录表，0010 新增远端传输队列表，0011 重建 `import_jobs` 以移除远端状态列，0012 新增待删除存储配置表，0013 为传输类型加入 `move`，0014 重建 `original_transfers` 把成功完成的记录保留为 `done`，0015 为曲目增加 `audio_version`（默认 1，重转码自增）用于分片地址版本化，0016 新增浏览器分片上传会话表。迁移 0007 的远端列保留在曲目表中，任务列表通过曲目关联展示。新列均带默认值，可对现有数据库原地执行。
+迁移 0003 重建 `playlist_items` 以移除旧唯一约束，保留主键、字段与排序索引。迁移 0004 重建 `import_jobs`，把 `dir_id` 外键改为 `ON DELETE SET NULL`，保留状态索引与目录索引。迁移 0005 新增媒体时间轴，0006 增加播放列表显示字段，0007 增加转码任务与曲目的远端状态，0008 增加目录系统标记，0009 新增待清理远端删除记录表，0010 新增远端传输队列表，0011 重建 `import_jobs` 以移除远端状态列，0012 新增待删除存储配置表，0013 为传输类型加入 `move`，0014 重建 `original_transfers` 把成功完成的记录保留为 `done`，0015 为曲目增加 `audio_version`（默认 1，重转码自增）用于分片地址版本化，0016 新增浏览器分片上传会话表，0017 新增文件操作日志 `fs_jobs` 与待删除文件表，并补充队列、历史与上传会话查询索引。迁移 0007 的远端列保留在曲目表中，任务列表通过曲目关联展示。新列均带默认值，可对现有数据库原地执行；程序启动时若数据库迁移版本高于当前二进制支持的版本会拒绝启动。
 
 `settings` 至少包含：默认比特率、缓存流时长（60 到 600，默认 180，开启扩展后放宽到 3600）、缓存流可用方式（延迟可用默认，或立即可用）、播放页密码开关、播放页密码哈希、管理员用户名与密码哈希、自动打乱开关、增删队列时是否重置打乱进度（默认开启）、打乱间隔（0 到 9999，0 表示跟随当前队列长度）、是否保存原始文件、原始文件存放存储、存储列表（始终含本机存储）、品牌名、顶部显示顺序（四种）、资料库行与列显示（作曲家、专辑、比特率、时长、添加时间，默认全开）、底栏设置、侧栏宽度、外观模式与深色及浅色两套主题色和背景、字体来源与配置、全局专辑图片、界面语言、服务端时区（IANA 名称，默认 UTC）、界面动画开关、页面信息 Markdown、是否显示管理入口、指针移动唤醒阈值（100 到 2000，默认 500）与低占用六项开关。低占用开关存于 `lowMemory`，包括 `sequentialImport`、`weakPasswordHash`、`limitGoMemory`、`ffmpegSingleThread`、`serialUploads` 与 `compactSqlite`，默认全部关闭；低占用模式下接口按全开返回并忽略写入，但保留用户为将来标准模式保存的偏好。播放列表的显示字段单独存于 `playlists` 表。资料库列设置存于 `libraryColumns`，格式版本为 3；作曲家、专辑、比特率、时长与添加时间默认开启，原始文件存储默认关闭。
 
@@ -619,19 +619,19 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 ```
 
 - 二进制定位自身所在目录时优先解析符号链接，默认数据目录为 `<二进制目录>/data`，默认配置为其中的 `config.json`。`-config`、`TINYMR_CONFIG` 可覆盖配置路径；配置中的相对 `data_dir` 与环境变量给出的相对路径以二进制目录为基准。配置优先级保持默认值 < JSON < 环境变量，配置不存在时自动生成。
-- 命令行参数由二进制直接解析：`-config`、`-h`/`--help`/`help`、`--reset`、`--reset-access`、`-low-memory`、`-no-low-memory`。帮助退出 0，未知参数与互斥的重置参数退出 2；`--reset` 与 `--reset-access` 调用 `maintenance.CheckStopped`，在服务运行或监听端口被占用时拒绝执行，服务停止后完成交互确认，不自动重启。模式冲突、非法环境变量与非交互环境内存不足未指定模式时退出 78。
+- 命令行参数由二进制直接解析：`-config`、`-h`/`--help`/`help`、`--reset`、`--reset-access`、`-low-memory`、`-no-low-memory`、`-healthcheck`。帮助退出 0，未知参数与互斥的重置参数退出 2；`--reset` 与 `--reset-access` 调用 `maintenance.CheckStopped`，在服务运行或监听端口被占用时拒绝执行，服务停止后完成交互确认，不自动重启。模式冲突、非法环境变量与非交互环境内存不足未指定模式时退出 78。数据目录通过 `tinymr.lock` 实例锁避免同一目录被两个进程同时打开，第二个进程直接退出。`-healthcheck` 按配置监听地址访问 `/api/health` 并校验应用标识。
 - `internal/maintenance` 提供恢复出厂、重置管理员与停止状态检测。网页恢复出厂与 CLI 共用同一套实现；CLI 的 reset-access 写入 `admin/admin123` 的 Argon2id 哈希，清除收听密码并删除全部管理会话，其他数据保留。
-- 收到终止信号后先取消绑定到 `http.Server.BaseContext` 的根上下文，中断在途请求，再执行 8 秒 `Shutdown`；超时只记录警告并 `Close()`，随后关闭后台服务。关停超时不再作为致命错误退出，避免存储测试等慢请求拖住进程。
+- 收到第一个终止信号后先取消绑定到 `http.Server.BaseContext` 的根上下文，中断在途请求，同时并行停止转码、传输、时间线与播放事件服务；HTTP `Shutdown` 与后台关停共享 15 秒预算，超时只记录警告并 `Close()`。第二个终止信号立即退出进程。关停超时不再作为致命错误退出，避免存储测试等慢请求拖住进程。
 - `.build/` 加入 `.gitignore` 与 `.dockerignore`；不再提供 `start.sh` 与 `config.conf` 模板，本机配置由 `config.json` 与环境变量承担。
 
 - 依赖锁定：`go.mod` 记录上表全部版本，`go.sum` 一并提交，构建可复现。
 - Linux（Debian、Alpine）、Windows、macOS 交叉编译同一份代码。
-- Linux 为完整支持与测试目标。Windows 与 macOS 保证可编译、核心流程可用，文档注明未完整测试。
+- Linux 为完整支持目标。Docker 镜像发布 linux/amd64 与 linux/arm64；目前只有 linux/amd64 相关部分经过测试，arm64 镜像仅完成构建，未做运行验证，应用在 arm64 上会提示一次。Windows 与 macOS 保证可编译、核心流程可用，文档注明未完整测试。
 - macOS 最低 13 Ventura，这是 Go 1.27 的要求。
 - 默认监听 `0.0.0.0:6044`。
 - `/admin` 与 `/admin/` 直接返回前端入口，前端按默认页进入 `/admin/queue`，保证关闭底栏管理入口后仍可进入管理页。
-- 附 systemd 单元示例、Dockerfile 与 docker-compose.yml。运行镜像基于 Alpine 3.23，内装 ffmpeg，以 UID 10001 的非 root 用户运行，并提供 `/api/health` 健康检查。compose 为绑定 `./data`，默认以宿主 UID 与 GID 1000 运行，可通过环境变量覆盖；Docker 与 systemd 显式传入绝对数据目录与配置路径，容器内仍使用 `/data` 与 `/data/config.json`。
-- GitHub Release 为各平台预编译 zip：Linux、macOS、Windows 各含 amd64 与 arm64，共 6 个资产，文件名为 `tinymr-v<版本>-<os>-<arch>.zip`。zip 内放单个可执行文件与 `LICENSE`，Unix 统一命名 `tinymr`，Windows 命名为 `tinymr.exe`。workflow 使用 `CGO_ENABLED=0`、`-trimpath -ldflags="-s -w"` 交叉构建，移除旧源码运行时 zip；tag 推送同时更新镜像、创建或更新 Release 并覆盖同名平台资产，Release 正文取自附注 tag 注释；手动触发 workflow 只更新镜像。
+- 附 systemd 单元示例、Dockerfile 与 docker-compose.yml。运行镜像基于 Alpine 3.23，内装 ffmpeg，以 UID 10001 的非 root 用户运行，并提供 `tinymr -healthcheck` 健康检查。compose 为绑定 `./data`，默认以宿主 UID 与 GID 1000 运行，可通过环境变量覆盖；Docker 与 systemd 显式传入绝对数据目录与配置路径，容器内仍使用 `/data` 与 `/data/config.json`。镜像构建注入与 Release 相同的版本号。
+- GitHub Release 为各平台预编译 zip：Linux、macOS、Windows 各含 amd64 与 arm64，共 6 个资产，文件名为 `tinymr-v<版本>-<os>-<arch>.zip`。zip 内放单个可执行文件与 `LICENSE`，Unix 统一命名 `tinymr`，Windows 命名为 `tinymr.exe`。workflow 使用 `CGO_ENABLED=0`、`-trimpath -ldflags="-s -w"` 交叉构建并注入版本号，移除旧源码运行时 zip；tag 推送同时更新双架构镜像、创建或更新 Release 并覆盖同名平台资产，Release 正文取自附注 tag 注释；手动触发 workflow 只更新镜像，同样构建 amd64 与 arm64。
 - ffmpeg 最低 7.0，实际使用发行版自带版本，不锁定具体小版本。
 
 内存预算（512MB 机器）：
@@ -688,10 +688,10 @@ CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o tinymr ./cmd/tinymr
 
 ## 15 低占用模式
 
-低占用模式由启动期判定，不写入配置或数据库。优先级为命令行 `-low-memory` / `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。探测取 cgroup v2、cgroup v1 与 `/proc/meminfo` 的最小有效值；小于 128MiB 且输入为终端时询问，非终端且未显式指定时退出 78。维护命令绕过该拒绝逻辑。
+低占用模式由启动期判定，不写入配置或数据库。优先级为命令行 `-low-memory` / `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。探测取 `/proc/self/cgroup` 所指 cgroup 及其各级父目录、cgroup v2/v1 根文件与 `/proc/meminfo` 的有效值中的最小值；小于 128MiB 且输入为终端时询问，非终端且未显式指定时退出 78。维护命令绕过该拒绝逻辑。
 
 `internal/lowmem` 只承担与业务无关的启动逻辑：`mode.go` 负责探测、判定与 `debug.SetMemoryLimit`，`gate.go` 提供容量为 1 的共享资源闸门。闸门只包住 ffprobe、ffmpeg 与传输 worker 的实际上传段；逐条目导入等待传输结果时不持有闸门，避免死锁。转码服务在每个任务结束后按开关调用 `debug.FreeOSMemory`，ffmpeg 追加 `-threads 1`；传输队列低占用时降为 1 个 worker，S3 使用 8MiB 分片与单线程；SQLite 使用小缓存、关闭 mmap、临时表落盘并限制为 2 个连接。
 
 低占用六项开关全部强制开启：逐条目导入、弱密码哈希、限制 Go 内存、ffmpeg 单线程、串行上传与 SQLite 紧凑配置。标准模式可在设置页单独开启并持久化，其中弱哈希重启生效。低占用模式返回的设置值按全开处理，PATCH 不覆盖数据库中的标准模式偏好。密码哈希参数由 `auth.Params` 描述，默认 `m=64MiB,t=2,p=2`，弱参数 `m=16MiB,t=3,p=1`；验证时从哈希串解析参数，新旧哈希可共存。启动时审计管理员与收听密码哈希：若管理员旧哈希超出当前预算，交互式选择重设登录信息或关闭弱哈希，非交互退出 78；超预算的收听密码在低占用模式下自动关闭。
 
-浏览器上传采用 `MultipartReader` 流式落盘，素材与待替换原始文件同样不整包读入内存。前端以 8MiB 为阈值，大文件按 4MiB 分片，基于 `name:size:lastModified` 指纹在 localStorage 保存会话；服务端以 `upload_sessions` 表与 `tmp/upload-sessions/<id>.part` 稀疏文件保存进度，分片写入用会话锁串行化，位图保证重复分片幂等。会话 TTL 30 分钟滑动，配额 4GiB，并发上限标准 4、低占用 1；完成时校验分片齐全、文件大小与可选 SHA-256，再原子移入收件目录。
+浏览器上传采用 `MultipartReader` 流式落盘，素材与待替换原始文件同样不整包读入内存。前端以 8MiB 为阈值，大文件按 4MiB 分片，按 1MiB 增量计算 SHA-256，并以 `name:size:lastModified:SHA-256` 指纹在 localStorage 保存会话；关闭上传窗口视为取消，会中止请求并删除服务端会话与本地续传记录。服务端以 `upload_sessions` 表与 `tmp/upload-sessions/<id>.part` 稀疏文件保存进度，分片写入用会话锁串行化，位图保证重复分片幂等，活动会话指纹由部分唯一索引约束。会话 TTL 30 分钟滑动，配额 4GiB，并发上限标准 4、低占用 1；完成时校验分片齐全、文件大小与可选 SHA-256，再原子移入收件目录，重复完成返回既有结果。

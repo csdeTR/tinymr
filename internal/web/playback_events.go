@@ -62,10 +62,12 @@ func (h *playbackHub) NotifyStop() uint64 {
 	return h.stopSeq
 }
 
+const maxPlaybackSubscribers = 64
+
 func (h *playbackHub) Subscribe() (uint64, <-chan uint64, func(), bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	if h.closed {
+	if h.closed || len(h.subs) >= maxPlaybackSubscribers {
 		return h.stopSeq, nil, nil, false
 	}
 	h.nextID++

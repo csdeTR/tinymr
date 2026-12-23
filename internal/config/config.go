@@ -52,6 +52,9 @@ func LoadWithBase(path, baseDir string) (Config, error) {
 	data, err := os.ReadFile(path)
 	switch {
 	case err == nil:
+		if err := os.Chmod(path, 0o600); err != nil {
+			return Config{}, fmt.Errorf("restrict %s: %w", path, err)
+		}
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return Config{}, fmt.Errorf("parse %s: %w", path, err)
 		}
@@ -63,7 +66,9 @@ func LoadWithBase(path, baseDir string) (Config, error) {
 		return Config{}, fmt.Errorf("read %s: %w", path, err)
 	}
 
-	applyEnv(&cfg)
+	if err := applyEnv(&cfg); err != nil {
+		return Config{}, err
+	}
 	if baseDir != "" && !filepath.IsAbs(cfg.DataDir) {
 		cfg.DataDir = filepath.Clean(filepath.Join(baseDir, cfg.DataDir))
 	}
@@ -74,7 +79,8 @@ func LoadWithBase(path, baseDir string) (Config, error) {
 }
 
 func write(path string, cfg Config) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 	data, err := json.MarshalIndent(cfg, "", "  ")
@@ -82,13 +88,34 @@ func write(path string, cfg Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
+	tmp, err := os.CreateTemp(dir, ".config-*.json")
+	if err != nil {
+		return fmt.Errorf("create temporary config: %w", err)
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return fmt.Errorf("restrict temporary config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return fmt.Errorf("write temporary config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return fmt.Errorf("sync temporary config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temporary config: %w", err)
+	}
+	if err := os.Rename(tmpPath, path); err != nil {
+		return fmt.Errorf("replace %s: %w", path, err)
 	}
 	return nil
 }
 
-func applyEnv(cfg *Config) {
+func applyEnv(cfg *Config) error {
 	if v := strings.TrimSpace(os.Getenv("TINYMR_LISTEN")); v != "" {
 		cfg.Listen = v
 	}
@@ -105,13 +132,23 @@ func applyEnv(cfg *Config) {
 		cfg.LogLevel = v
 	}
 	if v := strings.TrimSpace(os.Getenv("TINYMR_MAX_UPLOAD_MB")); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			cfg.MaxUploadMB = n
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid TINYMR_MAX_UPLOAD_MB %q: must be an integer", v)
 		}
+		cfg.MaxUploadMB = n
 	}
 	if v := strings.TrimSpace(os.Getenv("TINYMR_TRUST_PROXY")); v != "" {
-		cfg.TrustProxy = v == "1" || strings.EqualFold(v, "true")
+		switch strings.ToLower(v) {
+		case "1", "true", "yes", "on":
+			cfg.TrustProxy = true
+		case "0", "false", "no", "off":
+			cfg.TrustProxy = false
+		default:
+			return fmt.Errorf("invalid TINYMR_TRUST_PROXY %q: use true or false", v)
+		}
 	}
+	return nil
 }
 
 func (c Config) Validate() error {

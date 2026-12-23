@@ -2,6 +2,7 @@ package web
 
 import (
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -9,6 +10,8 @@ import (
 const presenceTTL = 90 * time.Second
 
 const maxPresence = 20000
+
+const maxTabsPerListener = 8
 
 const presenceSweepInterval = 5 * time.Second
 
@@ -25,13 +28,15 @@ type Presence struct {
 	mu          sync.Mutex
 	byKey       map[string]*Listener
 	revoked     map[string]int64
+	blockedIPs  map[string]int64
 	lastCleanup int64
 }
 
 func NewPresence() *Presence {
 	return &Presence{
-		byKey:   make(map[string]*Listener),
-		revoked: make(map[string]int64),
+		byKey:      make(map[string]*Listener),
+		revoked:    make(map[string]int64),
+		blockedIPs: make(map[string]int64),
 	}
 }
 
@@ -64,7 +69,7 @@ func (p *Presence) Touch(hash, tabID, ip, userAgent, mode string, now time.Time)
 	key := presenceKey(hash, tabID)
 	listener, ok := p.byKey[key]
 	if !ok {
-		if len(p.byKey) >= maxPresence {
+		if len(p.byKey) >= maxPresence || p.tabCountLocked(hash) >= maxTabsPerListener {
 			return Listener{ID: listenerID(hash, tabID), IP: ip, UserAgent: userAgent, Mode: mode, JoinedAt: now.UnixMilli(), LastSeen: now.UnixMilli()}
 		}
 		listener = &Listener{ID: listenerID(hash, tabID), JoinedAt: now.UnixMilli()}
@@ -101,6 +106,17 @@ func (p *Presence) List(now time.Time) []Listener {
 	return out
 }
 
+func (p *Presence) tabCountLocked(hash string) int {
+	prefix := hash + ":"
+	count := 0
+	for key := range p.byKey {
+		if strings.HasPrefix(key, prefix) {
+			count++
+		}
+	}
+	return count
+}
+
 func (p *Presence) Leave(hash, tabID string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -112,17 +128,51 @@ func (p *Presence) Leave(hash, tabID string) bool {
 	return true
 }
 
-func (p *Presence) Disconnect(id string, now time.Time) (string, bool) {
+func (p *Presence) Disconnect(id string, now time.Time) (string, string, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for key, listener := range p.byKey {
-		if listener.ID == id {
-			delete(p.byKey, key)
-			p.revoked[key] = now.Add(24 * time.Hour).UnixMilli()
-			return key, true
+		if listener.ID != id {
+			continue
 		}
+		hash, _, _ := strings.Cut(key, ":")
+		prefix := hash + ":"
+		ip := listener.IP
+		for otherKey, other := range p.byKey {
+			if strings.HasPrefix(otherKey, prefix) {
+				delete(p.byKey, otherKey)
+				p.revoked[otherKey] = now.Add(24 * time.Hour).UnixMilli()
+				if ip == "" {
+					ip = other.IP
+				}
+			}
+		}
+		return hash, ip, true
 	}
-	return "", false
+	return "", "", false
+}
+
+func (p *Presence) BlockIP(ip string, now time.Time, duration time.Duration) {
+	if ip == "" {
+		return
+	}
+	p.mu.Lock()
+	p.blockedIPs[ip] = now.Add(duration).UnixMilli()
+	p.mu.Unlock()
+}
+
+func (p *Presence) IPBlocked(ip string, now time.Time) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	expires, ok := p.blockedIPs[ip]
+	if !ok {
+		return false
+	}
+	if expires <= now.UnixMilli() {
+		delete(p.blockedIPs, ip)
+		return false
+	}
+	return true
 }
 
 func (p *Presence) Revoked(hash, tabID string, now time.Time) bool {
@@ -161,6 +211,11 @@ func (p *Presence) cleanupLocked(now time.Time) {
 	for key, expires := range p.revoked {
 		if expires <= now.UnixMilli() {
 			delete(p.revoked, key)
+		}
+	}
+	for ip, expires := range p.blockedIPs {
+		if expires <= now.UnixMilli() {
+			delete(p.blockedIPs, ip)
 		}
 	}
 }

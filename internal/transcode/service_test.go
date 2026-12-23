@@ -2,6 +2,7 @@ package transcode
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -202,7 +203,127 @@ func TestFFmpegArgsSingleThread(t *testing.T) {
 	}
 }
 
-func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
+func TestRecoverOriginalCommitJobRollsBack(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "origjob1", DirID: dir.ID, Title: "t", DurationMS: 1000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 1,
+		Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		LibraryPath: "default/origjob1", OriginalPath: filepath.Join(dataDir, "originals", "origjob1", "old.mp3"),
+		CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	from := filepath.Join(dataDir, "tmp", "orig", "staging.mp3")
+	to := filepath.Join(dataDir, "originals", "origjob1", "new.mp3")
+	if err := os.MkdirAll(filepath.Dir(from), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(to, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(originalsJobPayload{TrackID: track.ID, From: from, To: to, OldPath: track.OriginalPath})
+	if _, err := st.CreateFSJob(ctx, fsJobOriginalCommit, "prepared", string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.recoverFSJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(from); err != nil {
+		t.Fatalf("staging was not restored: %v", err)
+	}
+	if _, err := os.Stat(to); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("target still exists: %v", err)
+	}
+	jobs, err := st.ListFSJobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("jobs after recovery = %+v", jobs)
+	}
+}
+
+func TestRecoverRetranscodeJobRemovesUncommittedDir(t *testing.T) {
+	ctx := context.Background()
+	dataDir := t.TempDir()
+	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	cat := catalog.New(st)
+	svc := New(Config{DataDir: dataDir}, st, cat)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "rtjob1", DirID: dir.ID, Title: "t", DurationMS: 1000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2, SegmentCount: 1,
+		Segments:    []catalog.Segment{{Name: "seg_00000.m4s", DurationMS: 1000}},
+		LibraryPath: "default/rtjob1", CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	toRel := "default/rtjob1-v2"
+	to := filepath.Join(dataDir, "library", filepath.FromSlash(toRel))
+	if err := os.MkdirAll(to, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(to, "index.m3u8"), []byte("#EXTM3U\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	canonical := filepath.Join(dataDir, "originals", track.ID, "original-new.mp3")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(canonical, []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(retranscodeJobPayload{
+		TrackID: track.ID, From: filepath.Join(dataDir, "tmp", "job"), To: to,
+		OldRel: track.LibraryPath, ToRel: toRel, Canonical: canonical,
+	})
+	if _, err := st.CreateFSJob(ctx, fsJobRetranscode, "prepared", string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.recoverFSJobs(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(to); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uncommitted retranscode dir still exists: %v", err)
+	}
+	if _, err := os.Stat(canonical); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("uncommitted canonical original still exists: %v", err)
+	}
+	jobs, err := st.ListFSJobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("jobs after recovery = %+v", jobs)
+	}
+}
+
+func TestRecoverKeepsTransferStagingAndUnknownDirs(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
 	st, err := store.Open(ctx, filepath.Join(dataDir, "tinymr.db"))
@@ -211,7 +332,7 @@ func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
 	}
 	t.Cleanup(func() { st.Close() })
 	svc := New(Config{DataDir: dataDir}, st, catalog.New(st))
-	for _, dir := range []string{"transfers", "orig", "upload-sessions", "junk"} {
+	for _, dir := range []string{"transfers", "orig", "upload-sessions", "junk", "trash"} {
 		path := filepath.Join(dataDir, "tmp", dir)
 		if err := os.MkdirAll(path, 0o700); err != nil {
 			t.Fatal(err)
@@ -223,13 +344,10 @@ func TestRecoverKeepsTransferAndStagingDirs(t *testing.T) {
 	if err := svc.recover(ctx); err != nil {
 		t.Fatal(err)
 	}
-	for _, dir := range []string{"transfers", "orig", "upload-sessions"} {
+	for _, dir := range []string{"transfers", "orig", "upload-sessions", "junk", "trash"} {
 		if _, err := os.Stat(filepath.Join(dataDir, "tmp", dir, "x")); err != nil {
 			t.Fatalf("%s was removed: %v", dir, err)
 		}
-	}
-	if _, err := os.Stat(filepath.Join(dataDir, "tmp", "junk")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("junk dir still exists: %v", err)
 	}
 }
 

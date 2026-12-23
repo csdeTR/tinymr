@@ -55,7 +55,7 @@ func (s *Store) UploadSessionByFingerprint(ctx context.Context, fingerprint stri
 	var session UploadSession
 	err := s.DB.QueryRowContext(ctx, `SELECT id, fingerprint, file_name, size_bytes, chunk_size, total_chunks,
 		received_bitmap, received_chunks, received_bytes, expected_sha256, state, final_name, created_at, updated_at, expires_at
-		FROM upload_sessions WHERE fingerprint = ? AND state = 'open'
+		FROM upload_sessions WHERE fingerprint = ? AND state IN ('open', 'completing')
 		ORDER BY updated_at DESC LIMIT 1`, fingerprint).Scan(
 		&session.ID, &session.Fingerprint, &session.FileName, &session.SizeBytes, &session.ChunkSize,
 		&session.TotalChunks, &session.ReceivedBitmap, &session.ReceivedChunks, &session.ReceivedBytes,
@@ -107,9 +107,9 @@ func (s *Store) UpdateUploadSessionChunk(ctx context.Context, id string, index i
 	return session, true, nil
 }
 
-func (s *Store) MarkUploadSessionCompleting(ctx context.Context, id string, now int64) error {
-	res, err := s.DB.ExecContext(ctx, `UPDATE upload_sessions SET state = 'completing', updated_at = ?
-		WHERE id = ? AND state = 'open'`, now, id)
+func (s *Store) MarkUploadSessionCompleting(ctx context.Context, id, finalName string, now int64) error {
+	res, err := s.DB.ExecContext(ctx, `UPDATE upload_sessions SET state = 'completing', final_name = ?, updated_at = ?
+		WHERE id = ? AND state = 'open'`, finalName, now, id)
 	if err != nil {
 		return err
 	}
@@ -127,7 +127,7 @@ func (s *Store) FinishUploadSession(ctx context.Context, id, finalName string, n
 }
 
 func (s *Store) ReopenUploadSession(ctx context.Context, id string, now int64) error {
-	_, err := s.DB.ExecContext(ctx, `UPDATE upload_sessions SET state = 'open', updated_at = ? WHERE id = ?`, now, id)
+	_, err := s.DB.ExecContext(ctx, `UPDATE upload_sessions SET state = 'open', final_name = '', updated_at = ? WHERE id = ?`, now, id)
 	return err
 }
 

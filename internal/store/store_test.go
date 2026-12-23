@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -29,7 +30,7 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	}
 	defer st.Close()
 
-	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items", "pending_remote_deletes", "original_transfers", "storage_retirements", "upload_sessions"} {
+	for _, table := range []string{"dirs", "tracks", "playlists", "playhead", "settings", "sessions", "import_jobs", "originals_staging", "timeline_items", "pending_remote_deletes", "original_transfers", "storage_retirements", "upload_sessions", "fs_jobs", "pending_file_deletes"} {
 		var name string
 		err := st.DB.QueryRowContext(ctx, `SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?`, table).Scan(&name)
 		if err != nil {
@@ -41,8 +42,8 @@ func TestOpenAppliesMigrationsIdempotently(t *testing.T) {
 	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&migrations); err != nil {
 		t.Fatal(err)
 	}
-	if migrations != 16 {
-		t.Fatalf("applied migrations = %d, want 16", migrations)
+	if migrations != 17 {
+		t.Fatalf("applied migrations = %d, want 17", migrations)
 	}
 	for _, col := range []struct{ table, name string }{
 		{"tracks", "remote_state"},
@@ -151,6 +152,99 @@ func TestSetupCreatesSystemDefaultDir(t *testing.T) {
 	}
 	if name != "default" || system != 1 {
 		t.Fatalf("default dir = %q system=%d", name, system)
+	}
+}
+
+func TestMigrateRejectsNewerSchema(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "newer.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES (999, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	err = Migrate(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), "newer than this build supports") {
+		t.Fatalf("Migrate error = %v, want newer schema rejection", err)
+	}
+}
+
+func TestWithTxCommitsAndRollsBack(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err := st.WithTx(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('tx_commit', '1')`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sentinel := fmt.Errorf("rollback")
+	if err := st.WithTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('tx_rollback', '1')`); err != nil {
+			return err
+		}
+		return sentinel
+	}); err != sentinel {
+		t.Fatalf("WithTx error = %v, want sentinel", err)
+	}
+	var committed, rolledBack int
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key = 'tx_commit'`).Scan(&committed); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.DB.QueryRowContext(ctx, `SELECT COUNT(*) FROM settings WHERE key = 'tx_rollback'`).Scan(&rolledBack); err != nil {
+		t.Fatal(err)
+	}
+	if committed != 1 || rolledBack != 0 {
+		t.Fatalf("committed=%d rolledBack=%d", committed, rolledBack)
+	}
+}
+
+func TestImmediateTransactionsSerializeWriters(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "tinymr.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	tx, err := st.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('tx_first', '1')`); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := st.DB.ExecContext(ctx, `INSERT INTO settings (key, value) VALUES ('tx_second', '1')`)
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("concurrent writer completed before the first transaction ended: %v", err)
+	case <-time.After(150 * time.Millisecond):
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("waiting writer failed: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waiting writer did not finish after commit")
 	}
 }
 

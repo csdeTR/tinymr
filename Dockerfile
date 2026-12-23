@@ -1,14 +1,21 @@
 ARG GOLANG_IMAGE=golang:1.27.4-alpine
 ARG ALPINE_IMAGE=alpine:3.23
 
-FROM ${GOLANG_IMAGE} AS build
+FROM --platform=$BUILDPLATFORM ${GOLANG_IMAGE} AS build
 ARG GOPROXY=https://goproxy.cn,direct
+ARG VERSION=""
+ARG TARGETOS
+ARG TARGETARCH
 ENV GOPROXY=${GOPROXY}
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
 COPY . .
-RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/tinymr ./cmd/tinymr
+RUN set -eux; \
+    version_flag=""; \
+    if [ -n "${VERSION}" ]; then version_flag="-X main.version=${VERSION}"; fi; \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -trimpath -ldflags="-s -w ${version_flag}" -o /out/tinymr ./cmd/tinymr
 
 FROM ${ALPINE_IMAGE}
 RUN apk add --no-cache ffmpeg ca-certificates tzdata \
@@ -27,5 +34,5 @@ VOLUME ["/data"]
 EXPOSE 6044
 STOPSIGNAL SIGTERM
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD wget -q -T 3 -O /dev/null "http://127.0.0.1:${TINYMR_LISTEN##*:}/api/health" || exit 1
+    CMD ["/usr/local/bin/tinymr", "-healthcheck"]
 ENTRYPOINT ["/usr/local/bin/tinymr"]

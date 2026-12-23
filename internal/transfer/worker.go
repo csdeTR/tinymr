@@ -2,7 +2,9 @@ package transfer
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -102,17 +104,13 @@ func (q *Queue) claim(ctx context.Context) (*Transfer, error) {
 
 func (q *Queue) execute(parent context.Context, transfer Transfer) {
 	runCtx, cancel := context.WithCancel(parent)
-	done := make(chan struct{})
 	q.runMu.Lock()
 	q.running[transfer.TrackID] = cancel
-	q.waiting[transfer.TrackID] = done
 	q.runMu.Unlock()
 	defer func() {
 		q.runMu.Lock()
 		delete(q.running, transfer.TrackID)
-		delete(q.waiting, transfer.TrackID)
 		q.runMu.Unlock()
-		close(done)
 		cancel()
 	}()
 	release, err := q.cfg.Gate.Acquire(runCtx)
@@ -120,7 +118,9 @@ func (q *Queue) execute(parent context.Context, transfer Transfer) {
 		q.finish(parent, transfer, err)
 		return
 	}
-	err = q.transfer(runCtx, transfer)
+	opCtx, cancelOp := remote.WithAttemptDeadline(runCtx, transfer.SizeBytes)
+	err = q.transfer(opCtx, transfer)
+	cancelOp()
 	release()
 	q.finish(parent, transfer, err)
 	if err == nil && (transfer.Kind == KindMigrate || transfer.Kind == KindMove) && transfer.SourceStorage != "local" {
@@ -211,7 +211,8 @@ func (q *Queue) moveToLocal(ctx context.Context, cfg settings.Settings, transfer
 		total:  size,
 		update: func(sent int64) { q.updateProgress(transfer.ID, sent) },
 	}
-	copied, copyErr := io.Copy(temp, reader)
+	sourceHash := sha256.New()
+	copied, copyErr := io.Copy(io.MultiWriter(temp, sourceHash), reader)
 	closeErr := temp.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
@@ -224,6 +225,11 @@ func (q *Queue) moveToLocal(ctx context.Context, cfg settings.Settings, transfer
 	if size >= 0 && copied != size {
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("download size mismatch: got %d, want %d", copied, size)
+	}
+	sourceSHA := hex.EncodeToString(sourceHash.Sum(nil))
+	if transfer.SourceSHA256 != "" && transfer.SourceSHA256 != sourceSHA {
+		_ = os.Remove(tempPath)
+		return permanent(fmt.Errorf("source checksum changed: got %s, want %s", sourceSHA, transfer.SourceSHA256))
 	}
 	rel := strings.TrimPrefix(filepath.ToSlash(transfer.TargetKey), "/")
 	if !strings.HasPrefix(rel, "originals/") {
@@ -243,11 +249,11 @@ func (q *Queue) moveToLocal(ctx context.Context, cfg settings.Settings, transfer
 		_ = os.Remove(tempPath)
 	}
 	now := time.Now().UnixMilli()
-	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET original_path = ?, original_key = '',
+	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET source_sha256 = ?, original_path = ?, original_key = '',
 		original_storage = 'local', remote_synced = 0, remote_state = '', remote_error = '',
 		original_size_bytes = ?, original_kept = 1, updated_at = ?
 		WHERE id = ? AND original_storage = ? AND original_key = ?`,
-		dest, copied, now, track.ID, transfer.SourceStorage, transfer.SourceKey)
+		sourceSHA, dest, copied, now, track.ID, transfer.SourceStorage, transfer.SourceKey)
 	if err != nil {
 		_ = os.Remove(dest)
 		return err
@@ -321,14 +327,19 @@ func (q *Queue) upload(ctx context.Context, client remote.Client, transfer Trans
 		total:  size,
 		update: func(sent int64) { q.updateProgress(transfer.ID, sent) },
 	}
-	if err := remote.PutVerified(ctx, client, transfer.TargetKey, reader, size, contentTypeFor(transfer.TargetKey)); err != nil {
+	sourceSHA, err := remote.PutVerified(ctx, client, transfer.TargetKey, reader, size, contentTypeFor(transfer.TargetKey))
+	if err != nil {
 		return err
 	}
+	if transfer.SourceSHA256 != "" && transfer.SourceSHA256 != sourceSHA {
+		q.deleteTargetObject(context.WithoutCancel(ctx), settings.Settings{}, transfer.TargetStorage, transfer.TargetKey)
+		return permanent(fmt.Errorf("source checksum changed: got %s, want %s", sourceSHA, transfer.SourceSHA256))
+	}
 	now := time.Now().UnixMilli()
-	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET original_path = '', original_key = ?, original_storage = ?,
+	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET source_sha256 = ?, original_path = '', original_key = ?, original_storage = ?,
 		remote_synced = 1, remote_state = 'done', remote_error = '', original_size_bytes = ?, updated_at = ?
 		WHERE id = ? AND original_path = ?`,
-		transfer.TargetKey, transfer.TargetStorage, size, now, track.ID, sourcePath)
+		sourceSHA, transfer.TargetKey, transfer.TargetStorage, size, now, track.ID, sourcePath)
 	if err != nil {
 		q.deleteTargetObject(context.WithoutCancel(ctx), settings.Settings{}, transfer.TargetStorage, transfer.TargetKey)
 		return err
@@ -379,7 +390,8 @@ func (q *Queue) migrate(ctx context.Context, cfg settings.Settings, targetClient
 		total:  size,
 		update: func(sent int64) { q.updateProgress(transfer.ID, sent) },
 	}
-	copied, copyErr := io.Copy(temp, reader)
+	sourceHash := sha256.New()
+	copied, copyErr := io.Copy(io.MultiWriter(temp, sourceHash), reader)
 	closeErr := temp.Close()
 	if copyErr != nil {
 		_ = os.Remove(tempPath)
@@ -393,6 +405,11 @@ func (q *Queue) migrate(ctx context.Context, cfg settings.Settings, targetClient
 		_ = os.Remove(tempPath)
 		return fmt.Errorf("download size mismatch: got %d, want %d", copied, size)
 	}
+	sourceSHA := hex.EncodeToString(sourceHash.Sum(nil))
+	if transfer.SourceSHA256 != "" && transfer.SourceSHA256 != sourceSHA {
+		_ = os.Remove(tempPath)
+		return permanent(fmt.Errorf("source checksum changed: got %s, want %s", sourceSHA, transfer.SourceSHA256))
+	}
 	file, err := os.Open(tempPath)
 	if err != nil {
 		_ = os.Remove(tempPath)
@@ -403,17 +420,22 @@ func (q *Queue) migrate(ctx context.Context, cfg settings.Settings, targetClient
 		total:  copied,
 		update: func(sent int64) { q.updateProgress(transfer.ID, sent) },
 	}
-	uploadErr := remote.PutVerified(ctx, targetClient, transfer.TargetKey, uploadReader, copied, contentTypeFor(transfer.TargetKey))
+	uploadedSHA, uploadErr := remote.PutVerified(ctx, targetClient, transfer.TargetKey, uploadReader, copied, contentTypeFor(transfer.TargetKey))
 	file.Close()
 	if uploadErr != nil {
 		_ = os.Remove(tempPath)
 		return uploadErr
 	}
+	if uploadedSHA != sourceSHA {
+		_ = os.Remove(tempPath)
+		q.deleteTargetObject(context.WithoutCancel(ctx), cfg, transfer.TargetStorage, transfer.TargetKey)
+		return fmt.Errorf("migration checksum mismatch: got %s, want %s", uploadedSHA, sourceSHA)
+	}
 	now := time.Now().UnixMilli()
-	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET original_path = '', original_key = ?, original_storage = ?,
+	res, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE tracks SET source_sha256 = ?, original_path = '', original_key = ?, original_storage = ?,
 		remote_synced = 1, remote_state = 'done', remote_error = '', original_size_bytes = ?, updated_at = ?
 		WHERE id = ? AND original_storage = ? AND original_key = ?`,
-		transfer.TargetKey, transfer.TargetStorage, copied, now, track.ID, transfer.SourceStorage, transfer.SourceKey)
+		sourceSHA, transfer.TargetKey, transfer.TargetStorage, copied, now, track.ID, transfer.SourceStorage, transfer.SourceKey)
 	_ = os.Remove(tempPath)
 	if err != nil {
 		q.deleteTargetObject(context.WithoutCancel(ctx), cfg, transfer.TargetStorage, transfer.TargetKey)
@@ -446,7 +468,7 @@ func (q *Queue) finish(parent context.Context, transfer Transfer, err error) {
 	var cancelled int
 	_ = q.cfg.Store.DB.QueryRowContext(ctx, `SELECT cancel_requested FROM original_transfers WHERE id = ?`, transfer.ID).Scan(&cancelled)
 	if cancelled != 0 || parent.Err() != nil {
-		_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'pending', started_at = 0,
+		_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET state = 'pending', cancel_requested = 1, started_at = 0,
 			transferred_bytes = 0, last_error = '', updated_at = ? WHERE id = ?`, now, transfer.ID)
 		return
 	}

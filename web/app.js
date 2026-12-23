@@ -125,9 +125,9 @@
   function apiErrorMessage(data, fallback) {
     var code = data && data.error ? data.error.code : '';
     var msg = data && data.error ? data.error.message : fallback;
-    if (code && window.TMR_I18N && window.TMR_I18N.currentLang() === 'en') {
-      var translated = window.TMR_I18N.packs.en && window.TMR_I18N.packs.en['err.' + code];
-      if (translated) msg = translated;
+    if (code && window.TMR_I18N) {
+      var pack = window.TMR_I18N.packs[window.TMR_I18N.currentLang()] || {};
+      if (pack['err.' + code]) msg = pack['err.' + code];
     }
     return msg;
   }
@@ -1974,7 +1974,19 @@
   function endMark() { return isEnglish() ? '.' : '。'; }
 
   function cssUrl(u) {
-    return 'url("' + String(u).replace(/"/g, '%22').replace(/\)/g, '%29') + '")';
+    var value = String(u).replace(/["'(){}<>\\\n\r]/g, function (c) {
+      return '%' + c.charCodeAt(0).toString(16).toUpperCase();
+    });
+    return 'url("' + value + '")';
+  }
+
+  function cssString(value) {
+    return String(value).replace(/[\\"'\n\r{};<>()]/g, '');
+  }
+
+  function revokeBlobUrl(url) {
+    if (!url || !/^blob:/i.test(url)) return;
+    try { URL.revokeObjectURL(url); } catch (e) { /* 忽略 */ }
   }
 
   function cssUrlAttr(u) {
@@ -2114,7 +2126,6 @@
         cacheExtended: false,
         cacheMode: 'deferred',
         playPasswordOn: false,
-        playPassword: 'listen',
         autoShuffle: true,
         shuffleResetOnQueueChange: true,
         shuffleAfter: 0,
@@ -3062,7 +3073,17 @@
     var veil = layers[layers.length - 1];
     var modal = veil.querySelector('.modal');
     var cb = modal && modal._tmrConfirmCb;
-    if (modal) modal._tmrConfirmCb = null;
+    var onClose = modal && modal._tmrOnClose;
+    if (modal) {
+      modal._tmrConfirmCb = null;
+      modal._tmrOnClose = null;
+    }
+    if (onClose) onClose();
+    if (modal && modal.getAttribute('data-edit-kind') === 'bg') {
+      revokeBlobUrl(ui.bgDraft);
+      ui.bgDraft = '';
+    }
+    $$('img', veil).forEach(function (img) { revokeBlobUrl(img.getAttribute('src')); });
     if (state.settings.motion === false) {
       veil.remove();
       restoreModalStack();
@@ -3114,6 +3135,13 @@
   function requestCloseModal() {
     var layers = activeModalLayers();
     if (!layers.length) return;
+    if (ui.upload && !ui.upload.finished) {
+      var run = ui.upload;
+      confirmBox(tr('import.m251'), tr('import.m252'), tr('import.m253'), true, function (ok) {
+        if (ok) cancelUpload(run);
+      });
+      return;
+    }
     var modal = layers[layers.length - 1].querySelector('.modal');
     if (!modal) { closeModal(); return; }
     if (modal.hasAttribute('data-discard-confirm')) {
@@ -3191,7 +3219,7 @@
 
     if (f.source === 'local' && f.dataUrl) {
       if (link) link.remove();
-      style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + (f.url || f.dataUrl).replace(/"/g, '%22') + '");font-display:swap;}';
+      style.textContent = '@font-face{font-family:"' + cssString(family) + '";src:' + cssUrl(f.url || f.dataUrl) + ';font-display:swap;}';
     } else if ((f.source === 'url' || f.source === 'mirror') && f.url) {
       if (/\.css($|\?)/i.test(f.url)) {
         style.textContent = '';
@@ -3204,14 +3232,14 @@
         link.href = f.url;
       } else {
         if (link) link.remove();
-        style.textContent = '@font-face{font-family:"' + family.replace(/"/g, '') + '";src:url("' + f.url.replace(/"/g, '%22') + '")' + fontFormat(f.url) + ';font-display:swap;}';
+        style.textContent = '@font-face{font-family:"' + cssString(family) + '";src:' + cssUrl(f.url) + fontFormat(f.url) + ';font-display:swap;}';
       }
     } else {
       if (link) link.remove();
       style.textContent = '';
     }
 
-    var stack = family ? '"' + family.replace(/"/g, '') + '", ' : '';
+    var stack = family ? '"' + cssString(family) + '", ' : '';
     document.documentElement.style.setProperty('--font-family', stack + 'ui-sans-serif, -apple-system, "Segoe UI", "Noto Sans SC", "PingFang SC", "Microsoft YaHei", sans-serif');
 
     if (!family) { ui.fontStatus = ''; updateFontStatus(); return; }
@@ -4145,7 +4173,7 @@
         setupSteps(step) +
         '<div class="field"><label for="sb">' + tr('auth.m028') + '</label><input class="input" id="sb" value="' + esc(acc.brand) + '"></div>' +
         '<div class="field"><label for="su">' + tr('auth.m029') + '</label><input class="input" id="su" value="' + esc(acc.username) + '"></div>' +
-        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" value="' + esc(acc.password) + '" placeholder="' + tr('auth.m031') + ' 8 ' + tr('auth.m032') + '"></div>' +
+        '<div class="field"><label for="sp">' + tr('auth.m030') + '</label><input class="input" id="sp" type="password" value="' + esc(acc.password) + '" placeholder="' + tr('auth.m031') + ' 1 ' + tr('auth.m032') + '"></div>' +
         '<div class="field"><label for="sp2">' + tr('auth.m033') + '</label><input class="input" id="sp2" type="password" value="' + esc(acc.password2) + '"></div>' +
         '<div class="field"><label for="stz">' + tr('settings.m264') + '</label><select class="select" id="stz" style="max-width:300px">' + timeZoneOptions(acc.timezone || browserTimeZone()) + '</select><span class="hint">' + tr('settings.m265') + '</span></div>' +
         '<div class="field"><label for="sabout">' + tr('auth.m034') + '</label><textarea class="input" id="sabout" rows="7" placeholder="' + tr('auth.m035') + ' Markdown">' + esc(acc.pageInfo) + '</textarea><span class="hint">' + tr('auth.m036') + '</span></div>' +
@@ -4197,7 +4225,7 @@
     var timezone = (($('#stz') || {}).value || '').trim() || browserTimeZone();
     var err = $('#se');
     if (!u) { err.textContent = tr('auth.m042'); return; }
-    if (p.length < 8) { err.textContent = tr('auth.m043') + ' 8 ' + tr('auth.m044'); return; }
+    if (!p || p.length < 1) { err.textContent = tr('auth.m043') + ' 1 ' + tr('auth.m044'); return; }
     if (p !== p2) { err.textContent = tr('auth.m045'); return; }
     ui.setupAccount = { brand: brand, username: u, password: p, password2: p2, pageInfo: about || state.settings.aboutMarkdown, timezone: timezone };
     state.brand = brand;
@@ -5814,7 +5842,7 @@
       '<button class="seg-btn' + (s.cacheMode === 'immediate' ? ' active' : '') + '" data-action="cache-mode-setting" data-mode="immediate">' + tr('settings.m082') + '</button>' +
       '</div><p class="hint">' + tr('settings.m083') + '</p></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m084') + '</b><span>' + tr('settings.m085') + '</span></div><label class="switch"><input type="checkbox" data-setting="playPasswordOn"' + (s.playPasswordOn ? ' checked' : '') + '><span class="track"></span></label></div>' +
-      '<div class="field"><label for="s-playpw">' + tr('settings.m086') + '</label><input class="input" id="s-playpw" value="' + esc(s.playPassword) + '" data-setting="playPassword"></div>' +
+      '<div class="field"><label for="s-playpw">' + tr('settings.m086') + '</label><input class="input" id="s-playpw" type="password" autocomplete="new-password" data-setting="playPassword"></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('settings.m087') + '</b><span>' + tr('settings.m088') + '</span></div><label class="switch"><input type="checkbox" data-setting="autoShuffle"' + (s.autoShuffle ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="set-field"><div class="info"><b>' + tr('queue.resetOnChange') + '</b><span>' + tr('queue.resetOnChangeHint') + '</span></div><label class="switch"><input type="checkbox" data-setting="shuffleResetOnQueueChange"' + (s.shuffleResetOnQueueChange !== false ? ' checked' : '') + '><span class="track"></span></label></div>' +
       '<div class="field"><label for="s-shuffle-after">' + tr('queue.shuffleAfter') + '</label><input class="input" id="s-shuffle-after" type="number" min="0" max="9999" value="' + (Number(s.shuffleAfter) || 0) + '" data-setting="shuffleAfter"><span class="hint">' + tr('queue.shuffleAfterHint') + '</span></div>' +
@@ -7026,6 +7054,7 @@
       var file = t.files[0];
       if (file.size > 16 * 1048576) { toast(tr('events.m024') + ' 16MB' + commaSep() + tr('events.m025')); return; }
       ui.bgFile = file;
+      revokeBlobUrl(ui.bgDraft);
       ui.bgDraft = URL.createObjectURL(file);
       renderBgModal();
       return;
@@ -7043,6 +7072,8 @@
       ui.artworkFile = artFile;
       var artPreview = $('#artwork-preview');
       if (artPreview) {
+        var artImg = artPreview.querySelector('img');
+        revokeBlobUrl(artImg && artImg.src);
         artPreview.classList.remove('favicon-empty');
         artPreview.innerHTML = '<img alt="">';
         artPreview.querySelector('img').src = URL.createObjectURL(artFile);
@@ -7050,12 +7081,19 @@
       return;
     }
     if (t.id.indexOf('favicon-') === 0 && t.files && t.files[0]) {
+      var favFile = t.files[0];
+      if (favFile.size > 2 * 1048576) {
+        t.value = '';
+        toast(tr('events.m024') + ' 2MB' + commaSep() + tr('events.m025'));
+        return;
+      }
       var size = t.id.split('-')[1];
       var preview = $('#favicon-preview-' + size);
       if (preview) {
+        revokeBlobUrl(preview.querySelector('img') && preview.querySelector('img').src);
         preview.classList.remove('favicon-empty');
         preview.innerHTML = '<img alt="">';
-        preview.querySelector('img').src = URL.createObjectURL(t.files[0]);
+        preview.querySelector('img').src = URL.createObjectURL(favFile);
       }
       return;
     }
@@ -7106,6 +7144,7 @@
     }
     if (t.hasAttribute('data-setting')) {
       var key = t.getAttribute('data-setting');
+      if (key === 'playPassword') return;
       var numeric = key === 'bitrate' || key === 'cacheSeconds' || key === 'sidebarWidth' || key === 'idleWakePx' || key === 'shuffleAfter';
       var val;
       if (t.type === 'checkbox') val = t.checked;
@@ -7291,7 +7330,7 @@
 
   /* ---------- 服务端数据层 ---------- */
 
-  var adminState = { prefetch: null, dirPaths: {}, lastQueue: 0, lastImport: 0, lastListeners: 0, lastTransfers: 0, transferActive: false, importSig: '', queueSig: '', settingsTimer: null, cleanup: [] };
+  var adminState = { prefetch: null, dirPaths: {}, lastQueue: 0, lastImport: 0, lastListeners: 0, lastTransfers: 0, transferActive: false, importSig: '', queueSig: '', settingsTimer: null, settingsSaving: false, settingsPending: false, settingsVersion: 0, settingsBaseline: null, cleanup: [] };
 
   function adaptDirs(list) {
     var byID = {};
@@ -7479,6 +7518,7 @@
     adaptSettings(res.settings || {});
     state.lowMemory = res.lowMemory || { active: false, memoryLimitBytes: 0 };
     applyAppearance();
+    adminState.settingsBaseline = settingsPayload();
   }
 
   async function refreshAdmin() {
@@ -7507,6 +7547,7 @@
     adminState.lastListeners = Date.now();
     adminState.queueSig = queueSignature();
     applyAppearance();
+    adminState.settingsBaseline = settingsPayload();
   }
 
   function queueSignature() {
@@ -7605,21 +7646,73 @@
     };
   }
 
+  function settingsDiff(next, base) {
+    if (!base || typeof next !== 'object' || next === null) return next;
+    var out = {};
+    Object.keys(next).forEach(function (key) {
+      var value = next[key];
+      var before = base[key];
+      if (value && typeof value === 'object' && !Array.isArray(value) && before && typeof before === 'object' && !Array.isArray(before)) {
+        var nested = settingsDiff(value, before);
+        if (nested && Object.keys(nested).length) out[key] = nested;
+      } else if (JSON.stringify(value) !== JSON.stringify(before)) {
+        out[key] = value;
+      }
+    });
+    return out;
+  }
+
   async function persistSettingsNow() {
     if (!state.loggedIn) return false;
+    if (adminState.settingsSaving) {
+      adminState.settingsPending = true;
+      while (adminState.settingsSaving) await sleep(25);
+    }
+    var payload = settingsPayload();
+    var diff = adminState.settingsBaseline ? settingsDiff(payload, adminState.settingsBaseline) : payload;
+    if (!Object.keys(diff).length) return true;
+    adminState.settingsSaving = true;
+    adminState.settingsPending = false;
+    var version = ++adminState.settingsVersion;
     try {
-      var res = await api('/api/admin/settings', { method: 'PATCH', body: settingsPayload() });
-      if (res && res.settings) {
-        adaptSettings(res.settings);
-        applyAppearance();
+      var res = await api('/api/admin/settings', { method: 'PATCH', body: diff });
+      adminState.settingsBaseline = payload;
+      if (version === adminState.settingsVersion && res && res.settings) {
+        if (!Object.keys(settingsDiff(settingsPayload(), payload)).length) {
+          adaptSettings(res.settings);
+          applyAppearance();
+        }
       }
       return true;
     } catch (e) {
       notifyError(e);
-      try { await refreshSettingsOnly(); } catch (e2) { /* 保持当前界面 */ }
-      if (routeName() === 'admin/settings') renderSettings();
+      if (version === adminState.settingsVersion) {
+        try { await refreshSettingsOnly(); } catch (e2) { /* 保持当前界面 */ }
+        if (routeName() === 'admin/settings') renderSettings();
+      }
       return false;
+    } finally {
+      adminState.settingsSaving = false;
+      if (adminState.settingsPending) {
+        adminState.settingsPending = false;
+        scheduleSettingsSave();
+      }
     }
+  }
+
+  function flushSettingsOnHide() {
+    if (!state.loggedIn || !adminState.settingsBaseline) return;
+    var diff = settingsDiff(settingsPayload(), adminState.settingsBaseline);
+    if (!Object.keys(diff).length) return;
+    try {
+      fetch('/api/admin/settings', {
+        method: 'PATCH',
+        credentials: 'same-origin',
+        keepalive: true,
+        headers: { 'Content-Type': 'application/json', 'X-TMR-CSRF': '1' },
+        body: JSON.stringify(diff)
+      });
+    } catch (e) { /* 页面隐藏时尽力保存 */ }
   }
 
   function scheduleSettingsSave() {
@@ -8572,6 +8665,7 @@
   }
 
   function openImportSettings() {
+    ui.importSettingsSnapshot = JSON.parse(JSON.stringify(state.settings));
     openModal(
       modalHead(tr('import.m098'), tr('import.m099')) +
       '<div class="modal-body">' + transcodeSettingsBlocks() + '</div>' +
@@ -8579,11 +8673,22 @@
       true,
       { draft: true }
     );
+    var modal = $('#veil-root .modal');
+    if (modal) {
+      modal._tmrOnDiscard = function () {
+        if (!ui.importSettingsSnapshot) return;
+        state.settings = ui.importSettingsSnapshot;
+        ui.importSettingsSnapshot = null;
+        save();
+        if (routeName() === 'admin/import') renderImport();
+      };
+    }
   }
 
   async function saveImportSettings() {
     var ok = await persistSettingsNow();
     if (!ok) return;
+    ui.importSettingsSnapshot = null;
     closeModal();
     toast(tr('import.m100'));
     if (routeName() === 'admin/import') renderImport();
@@ -8749,12 +8854,151 @@
   var CHUNK_THRESHOLD = 8 * 1024 * 1024;
   var UPLOAD_SESSION_KEY = 'tmr.upload.sessions';
 
-  function uploadFingerprint(file) {
-    return file.name + ':' + file.size + ':' + (Number(file.lastModified) || 0);
+  var SHA256_K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2
+  ]);
+
+  function sha256Rotate(x, n) { return (x >>> n) | (x << (32 - n)); }
+
+  function sha256New() {
+    return {
+      h: new Uint32Array([0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19]),
+      buf: new Uint8Array(64),
+      len: 0,
+      bytes: 0
+    };
+  }
+
+  function sha256Block(ctx, data, offset) {
+    var w = new Uint32Array(64);
+    var i;
+    for (i = 0; i < 16; i++) {
+      var p = offset + i * 4;
+      w[i] = ((data[p] << 24) | (data[p + 1] << 16) | (data[p + 2] << 8) | data[p + 3]) >>> 0;
+    }
+    for (i = 16; i < 64; i++) {
+      var x = w[i - 15];
+      var y = w[i - 2];
+      var s0 = (sha256Rotate(x, 7) ^ sha256Rotate(x, 18) ^ (x >>> 3)) >>> 0;
+      var s1 = (sha256Rotate(y, 17) ^ sha256Rotate(y, 19) ^ (y >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    var a = ctx.h[0], b = ctx.h[1], c = ctx.h[2], d = ctx.h[3];
+    var e = ctx.h[4], f = ctx.h[5], g = ctx.h[6], hh = ctx.h[7];
+    for (i = 0; i < 64; i++) {
+      var s1e = (sha256Rotate(e, 6) ^ sha256Rotate(e, 11) ^ sha256Rotate(e, 25)) >>> 0;
+      var ch = ((e & f) ^ (~e & g)) >>> 0;
+      var t1 = (hh + s1e + ch + SHA256_K[i] + w[i]) >>> 0;
+      var s0a = (sha256Rotate(a, 2) ^ sha256Rotate(a, 13) ^ sha256Rotate(a, 22)) >>> 0;
+      var maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      var t2 = (s0a + maj) >>> 0;
+      hh = g;
+      g = f;
+      f = e;
+      e = (d + t1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (t1 + t2) >>> 0;
+    }
+    ctx.h[0] = (ctx.h[0] + a) >>> 0;
+    ctx.h[1] = (ctx.h[1] + b) >>> 0;
+    ctx.h[2] = (ctx.h[2] + c) >>> 0;
+    ctx.h[3] = (ctx.h[3] + d) >>> 0;
+    ctx.h[4] = (ctx.h[4] + e) >>> 0;
+    ctx.h[5] = (ctx.h[5] + f) >>> 0;
+    ctx.h[6] = (ctx.h[6] + g) >>> 0;
+    ctx.h[7] = (ctx.h[7] + hh) >>> 0;
+  }
+
+  function sha256Update(ctx, data) {
+    ctx.bytes += data.length;
+    var offset = 0;
+    if (ctx.len) {
+      var take = Math.min(64 - ctx.len, data.length);
+      ctx.buf.set(data.subarray(0, take), ctx.len);
+      ctx.len += take;
+      offset += take;
+      if (ctx.len === 64) {
+        sha256Block(ctx, ctx.buf, 0);
+        ctx.len = 0;
+      }
+    }
+    while (offset + 64 <= data.length) {
+      sha256Block(ctx, data, offset);
+      offset += 64;
+    }
+    if (offset < data.length) {
+      ctx.buf.set(data.subarray(offset), 0);
+      ctx.len = data.length - offset;
+    }
+  }
+
+  function sha256Final(ctx) {
+    var bitHi = Math.floor(ctx.bytes / 0x20000000);
+    var bitLo = (ctx.bytes << 3) >>> 0;
+    var pad = new Uint8Array(ctx.len < 56 ? 64 : 128);
+    pad.set(ctx.buf.subarray(0, ctx.len));
+    pad[ctx.len] = 0x80;
+    var end = pad.length;
+    pad[end - 8] = (bitHi >>> 24) & 255;
+    pad[end - 7] = (bitHi >>> 16) & 255;
+    pad[end - 6] = (bitHi >>> 8) & 255;
+    pad[end - 5] = bitHi & 255;
+    pad[end - 4] = (bitLo >>> 24) & 255;
+    pad[end - 3] = (bitLo >>> 16) & 255;
+    pad[end - 2] = (bitLo >>> 8) & 255;
+    pad[end - 1] = bitLo & 255;
+    sha256Block(ctx, pad, 0);
+    if (pad.length === 128) sha256Block(ctx, pad, 64);
+    var out = '';
+    for (var i = 0; i < 8; i++) out += ('00000000' + ctx.h[i].toString(16)).slice(-8);
+    return out;
+  }
+
+  async function fileSHA256(file, run) {
+    var ctx = sha256New();
+    var step = 1048576;
+    for (var offset = 0; offset < file.size; offset += step) {
+      if (run && run.cancelled) {
+        var abortErr = new Error(tr('import.m047'));
+        abortErr.aborted = true;
+        throw abortErr;
+      }
+      var chunk = await file.slice(offset, Math.min(offset + step, file.size)).arrayBuffer();
+      sha256Update(ctx, new Uint8Array(chunk));
+      await new Promise(function (resolve) { setTimeout(resolve, 0); });
+    }
+    return sha256Final(ctx);
+  }
+
+  function uploadFingerprint(file, sha) {
+    return file.name + ':' + file.size + ':' + (Number(file.lastModified) || 0) + ':' + sha;
   }
 
   function readUploadSessions() {
-    try { return JSON.parse(localStorage.getItem(UPLOAD_SESSION_KEY) || '{}') || {}; } catch (e) { return {}; }
+    try {
+      var all = JSON.parse(localStorage.getItem(UPLOAD_SESSION_KEY) || '{}') || {};
+      var now = Date.now();
+      var kept = [];
+      Object.keys(all).forEach(function (key) {
+        var item = all[key];
+        if (item && item.id && Number(item.expiresAt) > now) kept.push([key, item]);
+      });
+      kept.sort(function (a, b) { return Number(b[1].expiresAt) - Number(a[1].expiresAt); });
+      if (kept.length > 100) kept = kept.slice(0, 100);
+      var out = {};
+      kept.forEach(function (pair) { out[pair[0]] = pair[1]; });
+      localStorage.setItem(UPLOAD_SESSION_KEY, JSON.stringify(out));
+      return out;
+    } catch (e) { return {}; }
   }
 
   function storeUploadSession(fingerprint, session) {
@@ -8781,6 +9025,7 @@
   function uploadSingle(file, item, run) {
     return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
+      run.xhr = xhr;
       xhr.open('POST', '/api/admin/upload');
       xhr.setRequestHeader('X-TMR-CSRF', '1');
       xhr.upload.onprogress = function (e) {
@@ -8789,6 +9034,7 @@
         updateUploadRow(run, item.index);
       };
       xhr.onload = function () {
+        if (run.xhr === xhr) run.xhr = null;
         var data = null;
         try { data = JSON.parse(xhr.responseText || ''); } catch (e) { /* 空响应 */ }
         if (xhr.status >= 200 && xhr.status < 300) {
@@ -8801,7 +9047,16 @@
         err.code = data && data.error ? data.error.code : '';
         reject(err);
       };
-      xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
+      xhr.onerror = function () {
+        if (run.xhr === xhr) run.xhr = null;
+        reject(new Error(tr('import.m052')));
+      };
+      xhr.onabort = function () {
+        if (run.xhr === xhr) run.xhr = null;
+        var err = new Error(tr('import.m047'));
+        err.aborted = true;
+        reject(err);
+      };
       var form = new FormData();
       form.append('file', file, file.name);
       xhr.send(form);
@@ -8811,6 +9066,7 @@
   function uploadChunkRequest(session, index, blob, item, run, basePct) {
     return new Promise(function (resolve, reject) {
       var xhr = new XMLHttpRequest();
+      run.xhr = xhr;
       xhr.open('PUT', '/api/admin/upload/session/' + encodeURIComponent(session.id) + '/chunk?index=' + index);
       xhr.setRequestHeader('X-TMR-CSRF', '1');
       xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -8820,6 +9076,7 @@
         updateUploadRow(run, item.index);
       };
       xhr.onload = function () {
+        if (run.xhr === xhr) run.xhr = null;
         var data = null;
         try { data = JSON.parse(xhr.responseText || ''); } catch (e) { /* 空响应 */ }
         if (xhr.status >= 200 && xhr.status < 300) { resolve(data); return; }
@@ -8828,30 +9085,47 @@
         err.code = data && data.error ? data.error.code : '';
         reject(err);
       };
-      xhr.onerror = function () { reject(new Error(tr('import.m052'))); };
+      xhr.onerror = function () {
+        if (run.xhr === xhr) run.xhr = null;
+        reject(new Error(tr('import.m052')));
+      };
+      xhr.onabort = function () {
+        if (run.xhr === xhr) run.xhr = null;
+        var err = new Error(tr('import.m047'));
+        err.aborted = true;
+        reject(err);
+      };
       xhr.send(blob);
     });
   }
 
   async function uploadChunked(file, item, run) {
-    var fingerprint = uploadFingerprint(file);
+    var sha = await fileSHA256(file, run);
+    if (run.cancelled || ui.upload !== run) {
+      var stopErr = new Error(tr('import.m047'));
+      stopErr.aborted = true;
+      throw stopErr;
+    }
+    var fingerprint = uploadFingerprint(file, sha);
     var session = null;
     var saved = readUploadSessions()[fingerprint];
     if (saved && saved.id) {
       try {
         session = await api('/api/admin/upload/session/' + encodeURIComponent(saved.id));
       } catch (e) {
-        if (e.status === 404 || e.status === 410 || e.status === 400) dropUploadSession(fingerprint);
+        if (e.status === 404 || e.status === 409 || e.status === 410 || e.status === 400) dropUploadSession(fingerprint);
         else throw e;
       }
     }
     if (!session || Number(session.sizeBytes) !== file.size) {
       session = await api('/api/admin/upload/session', {
         method: 'POST',
-        body: { fileName: file.name, sizeBytes: file.size, chunkSize: CHUNK_SIZE, fingerprint: fingerprint }
+        body: { fileName: file.name, sizeBytes: file.size, chunkSize: CHUNK_SIZE, fingerprint: fingerprint, sha256: sha }
       });
       storeUploadSession(fingerprint, session);
     }
+    run.sessions[session.id] = true;
+    run.fingerprints[fingerprint] = true;
     var received = {};
     (session.received || []).forEach(function (index) { received[index] = true; });
     var total = Number(session.totalChunks) || 0;
@@ -8884,8 +9158,27 @@
     }
     var result = await api('/api/admin/upload/session/' + encodeURIComponent(session.id) + '/complete', { method: 'POST', body: {} });
     dropUploadSession(fingerprint);
+    delete run.sessions[session.id];
+    delete run.fingerprints[fingerprint];
     item.progress = 100;
     return result;
+  }
+
+  function cancelUpload(run) {
+    if (!run || run.finished) return;
+    run.finished = true;
+    run.cancelled = true;
+    if (run.xhr) {
+      try { run.xhr.abort(); } catch (e) { /* 忽略 */ }
+      run.xhr = null;
+    }
+    Object.keys(run.sessions || {}).forEach(function (id) {
+      api('/api/admin/upload/session/' + encodeURIComponent(id), { method: 'DELETE' }).catch(function () {});
+    });
+    Object.keys(run.fingerprints || {}).forEach(function (fingerprint) { dropUploadSession(fingerprint); });
+    if (ui.upload === run) ui.upload = null;
+    closeModal();
+    toast(tr('import.m254'));
   }
 
   async function startUpload(files, targetDir) {
@@ -8895,7 +9188,12 @@
       }),
       done: 0,
       failed: 0,
-      paused: false
+      paused: false,
+      finished: false,
+      cancelled: false,
+      sessions: {},
+      fingerprints: {},
+      xhr: null
     };
     var unauthorized = false;
     var uploaded = [];
@@ -8927,7 +9225,9 @@
       }
       updateUploadRow(run, i);
     }
-    if (unauthorized) return;
+    run.finished = true;
+    if (run.cancelled) return;
+    if (unauthorized) { ui.upload = null; return; }
     var summary = tr('import.m051', { done: run.done, failed: run.failed });
     setUploadSummary(summary);
     toast(summary);
@@ -9661,6 +9961,7 @@
         var uploaded = await uploadAsset('bg-' + scheme, ui.bgFile);
         value = uploaded.url;
         ui.bgFile = null;
+        revokeBlobUrl(ui.bgDraft);
         ui.bgDraft = value;
       } catch (e) { notifyError(e); return; }
     } else {
@@ -9682,6 +9983,26 @@
   applyAppearance();
   bindPlayIdle();
 
+  function maybeShowArm64Notice() {
+    if (state.serverArch !== 'arm64') return;
+    var key = 'tmr.arm64Notice.v1';
+    try { if (localStorage.getItem(key)) return; } catch (e) { return; }
+    setTimeout(function () {
+      if (activeModalLayers().length) return;
+      openModal(
+        modalHead(tr('notice.m001'), '') +
+        '<div class="modal-body"><p>' + tr('notice.m002') + '</p><p><a href="https://github.com/csdeTR/tinymr/issues" target="_blank" rel="noopener">github.com/csdeTR/tinymr/issues</a></p></div>' +
+        '<div class="modal-foot"><button class="btn btn-primary" data-action="modal-close">' + tr('notice.m003') + '</button></div>'
+      );
+      var modal = $('#veil-root .modal');
+      if (modal) {
+        modal._tmrOnClose = function () {
+          try { localStorage.setItem(key, '1'); } catch (e) { /* 忽略 */ }
+        };
+      }
+    }, 500);
+  }
+
   async function boot() {
     cacheHandleBoot();
     try {
@@ -9691,8 +10012,12 @@
       state.admin.username = data.username || '';
       adaptSettings(data.settings || {});
       state.lowMemory = data.lowMemory || { active: false, memoryLimitBytes: 0 };
+      state.serverVersion = data.version || APP_VERSION;
+      state.serverArch = data.arch || '';
+      adminState.settingsBaseline = settingsPayload();
       applyAppearance();
       state.booted = true;
+      maybeShowArm64Notice();
       var r = routeName();
       if (!data.setup) {
         if (r !== 'admin/setup') { navigate('/admin/setup'); return; }
@@ -9759,6 +10084,7 @@
   window.addEventListener('pagehide', function (e) {
     cancelCacheClear();
     resetCacheRetry();
+    flushSettingsOnHide();
     releasePlayOwner();
     if (e.persisted) {
       playTabs.restore = true;

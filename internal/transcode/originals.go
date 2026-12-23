@@ -127,7 +127,7 @@ func (s *Service) PrepareOriginal(ctx context.Context, trackID string, src io.Re
 	if err := tmp.Close(); err != nil {
 		return OriginalPreparation{}, err
 	}
-	probe, err := probeFile(ctx, s.cfg.FFprobe, tmpPath)
+	probe, err := probeFileGated(ctx, s, tmpPath)
 	if err != nil {
 		return OriginalPreparation{}, err
 	}
@@ -197,21 +197,18 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 		return catalog.Track{}, err
 	}
 	ext := strings.ToLower(filepath.Ext(staging.OriginalName))
-	target := filepath.Join(s.cfg.DataDir, "originals", trackID, "original"+ext)
+	target := filepath.Join(s.cfg.DataDir, "originals", trackID, "original-"+token+ext)
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return catalog.Track{}, err
 	}
-	backup := ""
-	if _, err := os.Stat(target); err == nil {
-		backup = filepath.Join(s.cfg.DataDir, "tmp", "orig-backup-"+catalog.NewID())
-		if err := os.Rename(target, backup); err != nil {
-			return catalog.Track{}, err
-		}
+	jobID, err := s.createFSJob(ctx, fsJobOriginalCommit, originalsJobPayload{
+		TrackID: trackID, From: staging.Path, To: target, OldPath: track.OriginalPath,
+	})
+	if err != nil {
+		return catalog.Track{}, err
 	}
 	if err := os.Rename(staging.Path, target); err != nil {
-		if backup != "" {
-			_ = os.Rename(backup, target)
-		}
+		s.finishFSJob(ctx, jobID)
 		return catalog.Track{}, err
 	}
 	updated := track
@@ -229,21 +226,16 @@ func (s *Service) CommitOriginal(ctx context.Context, trackID, token string) (ca
 		updated.RemoteState = "pending"
 	}
 	if err := s.catalog.UpdateOriginal(ctx, updated); err != nil {
-		_ = os.Remove(target)
-		if backup != "" {
-			_ = os.Rename(backup, target)
-		}
+		_ = os.Rename(target, staging.Path)
 		return catalog.Track{}, err
 	}
 	committed = true
-	if backup != "" {
-		_ = os.Remove(backup)
-	}
 	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM originals_staging WHERE token = ?`, token)
 	_ = os.Remove(staging.Path)
 	if track.OriginalPath != "" && track.OriginalPath != target {
-		_ = os.Remove(track.OriginalPath)
+		_ = s.store.QueueFileDelete(ctx, track.OriginalPath)
 	}
+	s.finishFSJob(ctx, jobID)
 
 	oldStorageID := track.OriginalStorage
 	oldKey := track.OriginalKey
@@ -336,7 +328,10 @@ func (s *Service) RemoveOriginal(ctx context.Context, trackID string) (string, e
 		s.transfers.RemoveTrack(context.WithoutCancel(ctx), trackID)
 	}
 	if oldPath != "" {
-		_ = os.Remove(oldPath)
+		_ = s.store.QueueFileDelete(ctx, oldPath)
+		if err := os.Remove(oldPath); err == nil {
+			_ = s.store.ClearPendingFileDelete(ctx, oldPath)
+		}
 		if dir := catalog.OriginalDir(s.cfg.DataDir, trackID, oldPath); dir != "" {
 			_ = os.Remove(dir)
 		}
@@ -367,10 +362,6 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 	if err != nil {
 		return 0, nil, err
 	}
-	objects, err := client.List(ctx, "originals/")
-	if err != nil {
-		return 0, nil, err
-	}
 	type sourceTrack struct {
 		id    string
 		title string
@@ -392,6 +383,39 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 	}
 	if err := rows.Close(); err != nil {
 		return 0, nil, err
+	}
+	pendingKeys := make(map[string]bool)
+	pendingRows, err := s.store.DB.QueryContext(ctx, `SELECT id, object_key FROM pending_remote_deletes WHERE storage_id = ?`, storageID)
+	if err != nil {
+		return 0, nil, err
+	}
+	type pendingRow struct {
+		id  int64
+		key string
+	}
+	var pending []pendingRow
+	for pendingRows.Next() {
+		var item pendingRow
+		if err := pendingRows.Scan(&item.id, &item.key); err != nil {
+			pendingRows.Close()
+			return 0, nil, err
+		}
+		pending = append(pending, item)
+		if item.key != "" {
+			pendingKeys[item.key] = true
+		}
+	}
+	if err := pendingRows.Close(); err != nil {
+		return 0, nil, err
+	}
+	keys := make(map[string]bool)
+	for _, item := range tracks {
+		if item.key != "" {
+			keys[item.key] = true
+		}
+	}
+	for key := range pendingKeys {
+		keys[key] = true
 	}
 	ids := make([]string, 0, len(tracks))
 	for _, item := range tracks {
@@ -420,29 +444,47 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 	}
 	deleted := make(map[string]bool)
 	var failures []string
-	for _, object := range objects {
+	for key := range keys {
+		if strings.HasSuffix(key, "/") {
+			opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			objects, listErr := client.List(opCtx, key)
+			cancel()
+			if listErr != nil {
+				failures = append(failures, key+"："+listErr.Error())
+				continue
+			}
+			prefixOK := true
+			for _, object := range objects {
+				opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+				err := client.Delete(opCtx, object.Key)
+				cancel()
+				if err != nil && !errors.Is(err, remote.ErrNotFound) {
+					failures = append(failures, object.Key+"："+err.Error())
+					prefixOK = false
+				}
+			}
+			if prefixOK {
+				deleted[key] = true
+			}
+			continue
+		}
 		opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
-		err := client.Delete(opCtx, object.Key)
+		err := client.Delete(opCtx, key)
 		cancel()
 		if err == nil || errors.Is(err, remote.ErrNotFound) {
-			deleted[object.Key] = true
+			deleted[key] = true
 		} else {
-			failures = append(failures, object.Key+"："+err.Error())
+			failures = append(failures, key+"："+err.Error())
 		}
 	}
 	purged := 0
 	for _, item := range tracks {
-		if item.key != "" && !deleted[item.key] {
-			failed := false
-			for _, message := range failures {
-				if strings.HasPrefix(message, item.key+"：") {
-					failed = true
-					break
-				}
-			}
-			if failed {
-				continue
-			}
+		if item.key == "" {
+			failures = append(failures, item.title+"：无法确定远端对象键，已保留")
+			continue
+		}
+		if !deleted[item.key] {
+			continue
 		}
 		if _, err := s.store.DB.ExecContext(ctx, `UPDATE tracks SET source_sha256 = '', original_path = '',
 			original_storage = 'local', original_key = '', original_name = '', original_size_bytes = 0,
@@ -453,13 +495,17 @@ func (s *Service) PurgeOriginalStorage(ctx context.Context, storageID string) (i
 		processed[item.id] = true
 		purged++
 	}
+	for _, item := range pending {
+		if item.key == "" || deleted[item.key] {
+			_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM pending_remote_deletes WHERE id = ?`, item.id)
+		}
+	}
 	if held {
 		for _, id := range ids {
 			s.transfers.RemoveTrack(context.WithoutCancel(ctx), id)
 		}
 		settled = true
 	}
-	_, _ = s.store.DB.ExecContext(ctx, `DELETE FROM pending_remote_deletes WHERE storage_id = ?`, storageID)
 	return purged, failures, nil
 }
 
@@ -531,7 +577,7 @@ func (s *Service) OriginalMetadata(ctx context.Context, trackID string) (Metadat
 		return Metadata{}, err
 	}
 	defer cleanup()
-	probe, err := probeFile(ctx, s.cfg.FFprobe, path)
+	probe, err := probeFileGated(ctx, s, path)
 	if err != nil {
 		return Metadata{}, err
 	}

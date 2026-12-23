@@ -184,6 +184,27 @@ func TestOriginMismatchRejected(t *testing.T) {
 	}
 }
 
+func TestOriginUsesForwardedHostAndSecureCookie(t *testing.T) {
+	srv := newTestServer(t)
+	srv.cfg.TrustProxy = true
+	raw := []byte(`{"username":"admin","password":"tinyradio","language":"zh-CN"}`)
+	req := httptest.NewRequest(http.MethodPost, "/api/admin/setup", bytes.NewReader(raw))
+	req.Host = "127.0.0.1:6044"
+	req.Header.Set("X-TMR-CSRF", "1")
+	req.Header.Set("Origin", "https://radio.example")
+	req.Header.Set("X-Forwarded-Host", "radio.example")
+	req.Header.Set("X-Forwarded-Proto", "https")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d body=%s", rec.Code, rec.Body.String())
+	}
+	cookies := rec.Result().Cookies()
+	if len(cookies) == 0 || !cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("cookies = %+v", cookies)
+	}
+}
+
 func TestClientIPUsesLastForwardedHop(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.RemoteAddr = "10.0.0.1:1234"

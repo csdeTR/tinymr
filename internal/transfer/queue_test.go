@@ -467,7 +467,7 @@ func TestStartupRecoveryResetsRunning(t *testing.T) {
 	if err := env.store.DB.QueryRow(`SELECT state, attempts FROM original_transfers WHERE track_id = 't6'`).Scan(&state, &attempts); err != nil {
 		t.Fatal(err)
 	}
-	if state != "pending" || attempts != 0 {
+	if state != "pending" || attempts != 3 {
 		t.Fatalf("state=%s attempts=%d", state, attempts)
 	}
 }

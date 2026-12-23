@@ -6,13 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"time"
 
-	"github.com/csdeTR/tinymr/internal/apptime"
 	"github.com/csdeTR/tinymr/internal/catalog"
 	"github.com/csdeTR/tinymr/internal/remote"
 	"github.com/csdeTR/tinymr/internal/settings"
@@ -111,25 +111,43 @@ func (m *Manager) deleteTracks(ctx context.Context, tracks []catalog.Track, dirI
 		tracks = reloaded
 	}
 	pending := m.collectRemoteDeletes(ctx, tracks)
-	trashRoot := filepath.Join(m.dataDir, "tmp", "trash", apptime.Now().Format("20060102-150405")+"-"+catalog.NewID()[:8])
-	staged, err := m.stageTrackFiles(tracks, trashRoot)
+	filePaths := m.trackFilePaths(tracks)
+	playheadCleared, pendingIDs, err := m.deleteRows(ctx, tracks, dirIDs, pending, filePaths)
 	if err != nil {
 		if m.transfers != nil {
 			m.transfers.Release(context.WithoutCancel(ctx), ids)
 		}
 		return 0, false, err
 	}
-	playheadCleared, pendingIDs, err := m.deleteRows(ctx, tracks, dirIDs, pending)
-	if err != nil {
-		m.rollbackStaged(staged)
-		if m.transfers != nil {
-			m.transfers.Release(context.WithoutCancel(ctx), ids)
-		}
-		return 0, false, err
+	if err := m.processPendingFileDeletes(context.WithoutCancel(ctx)); err != nil {
+		slog.Warn("delete track files", "error", err)
 	}
 	m.attemptRemoteDeletes(context.WithoutCancel(ctx), pending, pendingIDs)
-	_ = os.RemoveAll(trashRoot)
 	return len(tracks), playheadCleared, nil
+}
+
+func (m *Manager) trackFilePaths(tracks []catalog.Track) []string {
+	seen := make(map[string]bool)
+	var paths []string
+	add := func(path string) {
+		if path == "" || seen[path] {
+			return
+		}
+		seen[path] = true
+		paths = append(paths, path)
+	}
+	for _, track := range tracks {
+		add(filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath)))
+		if track.OriginalPath == "" {
+			continue
+		}
+		if dir := catalog.OriginalDir(m.dataDir, track.ID, track.OriginalPath); dir != "" {
+			add(dir)
+		} else {
+			add(track.OriginalPath)
+		}
+	}
+	return paths
 }
 
 func (m *Manager) collectRemoteDeletes(ctx context.Context, tracks []catalog.Track) []pendingRemote {
@@ -308,7 +326,7 @@ func (m *Manager) rollbackStaged(staged []movedPath) {
 	}
 }
 
-func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs []int64, pending []pendingRemote) (bool, []int64, error) {
+func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs []int64, pending []pendingRemote, filePaths []string) (bool, []int64, error) {
 	tx, err := m.store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, nil, err
@@ -363,6 +381,11 @@ func (m *Manager) deleteRows(ctx context.Context, tracks []catalog.Track, dirIDs
 	pendingIDs, err := insertPendingRemoteDeletes(ctx, tx, pending)
 	if err != nil {
 		return false, nil, err
+	}
+	for _, path := range filePaths {
+		if err := store.QueueFileDeleteTx(ctx, tx, path); err != nil {
+			return false, nil, err
+		}
 	}
 	if err := clearImportJobDirRefs(ctx, tx, dirIDs); err != nil {
 		return false, nil, err
@@ -424,29 +447,16 @@ func playlistIDs(ctx context.Context, tx *sql.Tx, trackIDs []string) ([]int64, e
 }
 
 func renumberPlaylist(ctx context.Context, tx *sql.Tx, playlistID int64) error {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM playlist_items WHERE playlist_id = ? ORDER BY position`, playlistID)
-	if err != nil {
-		return err
-	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
-			return err
-		}
-		ids = append(ids, id)
-	}
-	rows.Close()
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	for position, id := range ids {
-		if _, err := tx.ExecContext(ctx, `UPDATE playlist_items SET position = ? WHERE id = ?`, position, id); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := tx.ExecContext(ctx, `
+		WITH ranked AS (
+			SELECT id, ROW_NUMBER() OVER (ORDER BY position, id) - 1 AS new_position
+			FROM playlist_items
+			WHERE playlist_id = ?
+		)
+		UPDATE playlist_items
+		SET position = (SELECT new_position FROM ranked WHERE ranked.id = playlist_items.id)
+		WHERE playlist_id = ?`, playlistID, playlistID)
+	return err
 }
 
 func (m *Manager) MoveTracks(ctx context.Context, ids []string, targetDirID int64) (int, error) {
@@ -479,6 +489,16 @@ func (m *Manager) MoveTracks(ctx context.Context, ids []string, targetDirID int6
 	if len(moves) == 0 {
 		return 0, nil
 	}
+	jobPayload := fsJobPayload{}
+	for _, item := range moves {
+		jobPayload.Tracks = append(jobPayload.Tracks, fsJobTrack{
+			ID: item.track.ID, From: item.from, To: item.to, ToRel: item.rel,
+		})
+	}
+	jobID, err := m.createMoveJob(ctx, fsJobMoveTracks, jobPayload)
+	if err != nil {
+		return 0, err
+	}
 	moved := 0
 	for _, item := range moves {
 		if err := os.MkdirAll(filepath.Dir(item.to), 0o755); err != nil {
@@ -509,6 +529,7 @@ func (m *Manager) MoveTracks(ctx context.Context, ids []string, targetDirID int6
 		m.rollbackMoves(moves)
 		return 0, err
 	}
+	m.finishMoveJob(ctx, jobID)
 	return len(moves), nil
 }
 
@@ -687,24 +708,8 @@ func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *
 	}
 	oldPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(oldPath))
 	newPhysical := filepath.Join(m.dataDir, "library", filepath.FromSlash(newPath))
-	renamed := false
-	if _, statErr := os.Stat(oldPhysical); statErr == nil {
-		if _, err := os.Stat(newPhysical); err == nil {
-			return catalog.Dir{}, false, ErrDirTargetExists
-		}
-		if err := os.MkdirAll(filepath.Dir(newPhysical), 0o755); err != nil {
-			return catalog.Dir{}, false, err
-		}
-		if err := os.Rename(oldPhysical, newPhysical); err != nil {
-			return catalog.Dir{}, false, err
-		}
-		renamed = true
-	}
-	allTracks, err := m.catalog.AllTracks(ctx)
+	allTracks, err := m.catalog.AllTracksLite(ctx)
 	if err != nil {
-		if renamed {
-			_ = os.Rename(newPhysical, oldPhysical)
-		}
 		return catalog.Dir{}, false, err
 	}
 	prefix := oldPath + "/"
@@ -714,6 +719,31 @@ func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *
 			track.LibraryPath = newPath + strings.TrimPrefix(track.LibraryPath, oldPath)
 			changed = append(changed, track)
 		}
+	}
+	renamed := false
+	jobID := int64(0)
+	if _, statErr := os.Stat(oldPhysical); statErr == nil {
+		if _, err := os.Stat(newPhysical); err == nil {
+			return catalog.Dir{}, false, ErrDirTargetExists
+		}
+		payload := fsJobPayload{Dirs: []fsJobDir{{ID: id, From: oldPhysical, To: newPhysical, NewName: name, ParentID: parentID}}}
+		for _, track := range changed {
+			oldRel := oldPath + strings.TrimPrefix(track.LibraryPath, newPath)
+			from := filepath.Join(m.dataDir, "library", filepath.FromSlash(oldRel))
+			to := filepath.Join(m.dataDir, "library", filepath.FromSlash(track.LibraryPath))
+			payload.Tracks = append(payload.Tracks, fsJobTrack{ID: track.ID, From: from, To: to, ToRel: track.LibraryPath})
+		}
+		jobID, err = m.createMoveJob(ctx, fsJobMoveDir, payload)
+		if err != nil {
+			return catalog.Dir{}, false, err
+		}
+		if err := os.MkdirAll(filepath.Dir(newPhysical), 0o755); err != nil {
+			return catalog.Dir{}, false, err
+		}
+		if err := os.Rename(oldPhysical, newPhysical); err != nil {
+			return catalog.Dir{}, false, err
+		}
+		renamed = true
 	}
 	tx, err := m.store.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -751,6 +781,7 @@ func (m *Manager) MoveDir(ctx context.Context, id int64, name string, parentID *
 		}
 		return catalog.Dir{}, false, err
 	}
+	m.finishMoveJob(ctx, jobID)
 	updated, err := m.catalog.Dir(ctx, id)
 	if err != nil {
 		return catalog.Dir{}, false, err
@@ -792,7 +823,7 @@ func (m *Manager) DeleteDir(ctx context.Context, id int64, mode string, targetID
 	for i, item := range subtreeDirs {
 		dirIDs[i] = item.ID
 	}
-	allTracks, err := m.catalog.AllTracks(ctx)
+	allTracks, err := m.catalog.AllTracksLite(ctx)
 	if err != nil {
 		return 0, false, err
 	}
@@ -807,7 +838,7 @@ func (m *Manager) DeleteDir(ctx context.Context, id int64, mode string, targetID
 		if err != nil {
 			return 0, false, err
 		}
-		_ = os.RemoveAll(filepath.Join(m.dataDir, "library", filepath.FromSlash(dir.Path)))
+		m.queueDirDelete(ctx, dir.Path)
 		return deleted, playhead, nil
 	}
 
@@ -825,8 +856,19 @@ func (m *Manager) DeleteDir(ctx context.Context, id int64, mode string, targetID
 	if err != nil {
 		return 0, false, err
 	}
-	_ = os.RemoveAll(filepath.Join(m.dataDir, "library", filepath.FromSlash(dir.Path)))
+	m.queueDirDelete(ctx, dir.Path)
 	return moved, playhead, nil
+}
+
+func (m *Manager) queueDirDelete(ctx context.Context, rel string) {
+	path := filepath.Join(m.dataDir, "library", filepath.FromSlash(rel))
+	if err := m.store.QueueFileDelete(ctx, path); err != nil {
+		slog.Warn("queue directory delete", "path", path, "error", err)
+		return
+	}
+	if err := m.processPendingFileDeletes(ctx); err != nil {
+		slog.Warn("delete directory", "path", path, "error", err)
+	}
 }
 
 func (m *Manager) mergeInto(ctx context.Context, tracks []catalog.Track, target catalog.Dir, dirIDs []int64) (int, bool, error) {
@@ -865,6 +907,20 @@ func (m *Manager) mergeInto(ctx context.Context, tracks []catalog.Track, target 
 		}
 		pending = append(pending, pendingMove{track: track, newRel: newRel})
 	}
+	payload := fsJobPayload{}
+	for _, item := range pending {
+		payload.Tracks = append(payload.Tracks, fsJobTrack{
+			ID:    item.track.ID,
+			From:  filepath.Join(m.dataDir, "library", filepath.FromSlash(item.track.LibraryPath)),
+			To:    filepath.Join(m.dataDir, "library", filepath.FromSlash(item.newRel)),
+			ToRel: item.newRel,
+		})
+	}
+	jobID, err := m.createMoveJob(ctx, fsJobMergeDir, payload)
+	if err != nil {
+		rollback()
+		return 0, false, err
+	}
 	tx, err := m.store.DB.BeginTx(ctx, nil)
 	if err != nil {
 		rollback()
@@ -893,6 +949,7 @@ func (m *Manager) mergeInto(ctx context.Context, tracks []catalog.Track, target 
 		rollback()
 		return 0, false, err
 	}
+	m.finishMoveJob(ctx, jobID)
 	return len(tracks), m.hasCurrent(ctx, tracks), nil
 }
 

@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -83,6 +84,8 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"authenticated": authenticated,
 		"username":      username,
 		"settings":      settings.Public(cfg),
+		"version":       s.version,
+		"arch":          runtime.GOARCH,
 		"lowMemory": map[string]any{
 			"active":           s.lowMemory,
 			"memoryLimitBytes": s.memoryLimitBytes,
@@ -214,7 +217,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := auth.ValidatePassword(req.Password); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 8 至 256 个字符。")
+		writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 1 至 256 个字符。")
 		return
 	}
 	cfg := settings.DefaultForLanguage(req.Language)
@@ -286,7 +289,7 @@ func (s *Server) handleSetup(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建会话失败。", err.Error())
 		return
 	}
-	setAdminCookie(w, token)
+	setAdminCookie(w, token, s.cookieSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"username": req.Username})
 }
 
@@ -387,7 +390,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "创建会话失败。", err.Error())
 		return
 	}
-	setAdminCookie(w, token)
+	_ = s.store.DeleteOtherSessions(ctx, auth.TokenHash(token))
+	setAdminCookie(w, token, s.cookieSecure(r))
 	writeJSON(w, http.StatusOK, map[string]any{"username": username})
 }
 
@@ -435,6 +439,10 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	ctx := r.Context()
+	if !s.reauthLimiter.Allow(clientIP(r, s.cfg.TrustProxy)) {
+		writeError(w, http.StatusTooManyRequests, "rate_limited", "验证过于频繁，请稍后再试。")
+		return
+	}
 	username, hash, err := s.store.AdminCredentials(ctx)
 	if err != nil {
 		writeErrorDetail(w, http.StatusInternalServerError, "internal", "读取账号失败。", err.Error())
@@ -457,7 +465,7 @@ func (s *Server) handleAccount(w http.ResponseWriter, r *http.Request) {
 	newHash := ""
 	if req.Password != "" {
 		if err := auth.ValidatePassword(req.Password); err != nil {
-			writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 8 至 256 个字符。")
+			writeError(w, http.StatusBadRequest, "invalid_password", "密码长度需为 1 至 256 个字符。")
 			return
 		}
 		newHash, err = auth.HashPasswordWithParams(req.Password, s.passwordParams)
@@ -516,13 +524,21 @@ func (s *Server) requireAdmin(w http.ResponseWriter, r *http.Request) (store.Ses
 	return session, hash, true
 }
 
-func setAdminCookie(w http.ResponseWriter, token string) {
+func (s *Server) cookieSecure(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return s.cfg.TrustProxy && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+}
+
+func setAdminCookie(w http.ResponseWriter, token string, secure bool) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     adminCookie,
 		Value:    token,
 		Path:     "/",
 		MaxAge:   int(sessionTTL / time.Second),
 		HttpOnly: true,
+		Secure:   secure,
 		SameSite: http.SameSiteLaxMode,
 	})
 }
@@ -548,7 +564,13 @@ func (s *Server) checkCSRF(w http.ResponseWriter, r *http.Request) bool {
 	}
 	if origin := r.Header.Get("Origin"); origin != "" {
 		u, err := url.Parse(origin)
-		if err != nil || !strings.EqualFold(u.Host, r.Host) {
+		expectedHost := r.Host
+		if s.cfg.TrustProxy {
+			if forwarded := strings.TrimSpace(r.Header.Get("X-Forwarded-Host")); forwarded != "" {
+				expectedHost = forwarded
+			}
+		}
+		if err != nil || !strings.EqualFold(u.Host, expectedHost) {
 			writeError(w, http.StatusForbidden, "origin_mismatch", "请求来源不被允许。")
 			return false
 		}

@@ -13,6 +13,27 @@ import (
 	"github.com/csdeTR/tinymr/internal/catalog"
 )
 
+func TestPlaybackHubSubscriberCap(t *testing.T) {
+	hub := newPlaybackHub()
+	var cancels []func()
+	for i := 0; i < maxPlaybackSubscribers; i++ {
+		_, _, cancel, ok := hub.Subscribe()
+		if !ok {
+			t.Fatalf("subscribe %d rejected", i)
+		}
+		cancels = append(cancels, cancel)
+	}
+	if _, _, _, ok := hub.Subscribe(); ok {
+		t.Fatal("subscriber cap not enforced")
+	}
+	cancels[0]()
+	if _, _, cancel, ok := hub.Subscribe(); !ok {
+		t.Fatal("subscribe after release rejected")
+	} else {
+		cancel()
+	}
+}
+
 func TestPlaybackHubBroadcastAndClose(t *testing.T) {
 	hub := newPlaybackHub()
 	seq, ch, cancel, ok := hub.Subscribe()

@@ -130,6 +130,9 @@ func TestCacheHistoryCoverage600And3600Seconds(t *testing.T) {
 			if err := settings.Save(ctx, e.db, cfg); err != nil {
 				t.Fatal(err)
 			}
+			if err := e.ReloadSettings(ctx); err != nil {
+				t.Fatal(err)
+			}
 		}
 		if _, err := e.AppendTracks(ctx, []string{"a", "b", "c"}); err != nil {
 			t.Fatal(err)

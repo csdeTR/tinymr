@@ -49,7 +49,6 @@ type Queue struct {
 
 	runMu   sync.Mutex
 	running map[string]context.CancelFunc
-	waiting map[string]chan struct{}
 }
 
 func New(cfg Config) *Queue {
@@ -69,7 +68,6 @@ func New(cfg Config) *Queue {
 		cfg:     cfg,
 		notify:  make(chan struct{}, 1),
 		running: make(map[string]context.CancelFunc),
-		waiting: make(map[string]chan struct{}),
 	}
 }
 
@@ -250,7 +248,7 @@ func (q *Queue) Notify() {
 func (q *Queue) recover(ctx context.Context) error {
 	now := time.Now().UnixMilli()
 	if _, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers
-		SET state = 'pending', attempts = 0, next_attempt_at = 0, started_at = 0,
+		SET state = 'pending', next_attempt_at = 0, started_at = 0,
 			cancel_requested = 0, transferred_bytes = 0, updated_at = ?
 		WHERE state = 'running'`, now); err != nil {
 		return err
@@ -903,31 +901,34 @@ func (q *Queue) Hold(ctx context.Context, trackIDs []string) error {
 		return err
 	}
 	q.runMu.Lock()
-	var waits []chan struct{}
 	for _, id := range ids {
 		if cancel := q.running[id]; cancel != nil {
 			cancel()
 		}
-		if done := q.waiting[id]; done != nil {
-			waits = append(waits, done)
-		}
 	}
 	q.runMu.Unlock()
-	if len(waits) == 0 {
-		return nil
-	}
-	timer := time.NewTimer(holdTimeout)
-	defer timer.Stop()
-	for _, done := range waits {
-		select {
-		case <-done:
-		case <-timer.C:
+	deadline := time.Now().Add(holdTimeout)
+	for {
+		var running int
+		query := `SELECT COUNT(*) FROM original_transfers WHERE state = 'running' AND track_id IN (` + placeholders(len(ids)) + `)`
+		if err := q.cfg.Store.DB.QueryRowContext(ctx, query, stringArgs(ids)...).Scan(&running); err != nil {
+			return err
+		}
+		if running == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
 			return errors.New("timed out waiting for transfer to stop")
+		}
+		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
 		}
 	}
-	return nil
+	_, err := q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers SET cancel_requested = 1, updated_at = ?
+		WHERE state IN ('pending', 'running') AND track_id IN (`+placeholders(len(ids))+`)`, args...)
+	return err
 }
 
 func (q *Queue) Release(ctx context.Context, trackIDs []string) {
@@ -942,7 +943,7 @@ func (q *Queue) Release(ctx context.Context, trackIDs []string) {
 		args = append(args, id)
 	}
 	_, _ = q.cfg.Store.DB.ExecContext(ctx, `UPDATE original_transfers
-		SET state = 'pending', cancel_requested = 0, next_attempt_at = 0, attempts = 0, updated_at = ?
+		SET state = 'pending', cancel_requested = 0, next_attempt_at = 0, updated_at = ?
 		WHERE state = 'pending' AND track_id IN (`+placeholders(len(ids))+`)`, args...)
 	q.Notify()
 }

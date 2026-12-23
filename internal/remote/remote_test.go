@@ -3,6 +3,8 @@ package remote
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/xml"
 	"errors"
 	"fmt"
@@ -20,10 +22,11 @@ import (
 )
 
 type fakeDAV struct {
-	mu       sync.Mutex
-	objects  map[string][]byte
-	mkcol    int
-	failHead bool
+	mu          sync.Mutex
+	objects     map[string][]byte
+	mkcol       int
+	failHead    bool
+	corruptRead bool
 }
 
 func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -79,6 +82,10 @@ func (f *fakeDAV) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		if f.corruptRead && len(body) > 0 {
+			body = append([]byte(nil), body...)
+			body[len(body)-1] ^= 0xff
+		}
 		w.Header().Set("Content-Length", fmt.Sprint(len(body)))
 		w.WriteHeader(http.StatusOK)
 		w.Write(body)
@@ -107,6 +114,50 @@ func xmlEscape(s string) string {
 	var b bytes.Buffer
 	xml.EscapeText(&b, []byte(s))
 	return b.String()
+}
+
+func TestAttemptBudgetBounds(t *testing.T) {
+	if got := AttemptBudget(0); got != 2*time.Minute {
+		t.Fatalf("empty budget = %v", got)
+	}
+	if got := AttemptBudget(10 << 20); got != 2*time.Minute+10*time.Second {
+		t.Fatalf("10MiB budget = %v", got)
+	}
+	if got := AttemptBudget(1 << 40); got != 6*time.Hour {
+		t.Fatalf("large budget = %v", got)
+	}
+}
+
+func TestPutVerifiedReadsBackAndRejectsCorruption(t *testing.T) {
+	fake := &fakeDAV{objects: map[string][]byte{}}
+	srv := httptest.NewServer(fake)
+	defer srv.Close()
+	client, err := New(settings.Storage{ID: "dav", Type: "webdav", URL: srv.URL + "/dav/", Username: "u", Password: "p"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	payload := []byte("verified bytes")
+	sum := sha256.Sum256(payload)
+	got, err := PutVerified(ctx, client, "originals/t1/a.mp3", bytes.NewReader(payload), int64(len(payload)), "audio/mpeg")
+	if err != nil {
+		t.Fatalf("put verified: %v", err)
+	}
+	if got != hex.EncodeToString(sum[:]) {
+		t.Fatalf("sha = %q", got)
+	}
+	fake.mu.Lock()
+	fake.corruptRead = true
+	fake.mu.Unlock()
+	if _, err := PutVerified(ctx, client, "originals/t1/b.mp3", bytes.NewReader(payload), int64(len(payload)), "audio/mpeg"); err == nil {
+		t.Fatal("corrupted readback accepted")
+	}
+	fake.mu.Lock()
+	_, exists := fake.objects["originals/t1/b.mp3"]
+	fake.mu.Unlock()
+	if exists {
+		t.Fatal("corrupted target was not deleted")
+	}
 }
 
 func TestWebDAVRoundTrip(t *testing.T) {

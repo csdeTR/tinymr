@@ -51,7 +51,7 @@
 ./tinymr
 ```
 
-首次启动会在二进制所在目录生成 `data/config.json` 与 `data/` 数据目录，默认监听 `0.0.0.0:6044`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。可用参数包括 `-h`/`--help`、`-config`、`--reset`、`--reset-access`、`-low-memory` 与 `-no-low-memory`，配置优先级为默认值、JSON、`TINYMR_*` 环境变量，详见 [部署与运维](docs/operations.md)。小内存主机可在首次启动前设置 `TINYMR_LOW_MEMORY=1` 或追加 `-low-memory`。
+首次启动会在二进制所在目录生成 `data/config.json` 与 `data/` 数据目录，默认监听 `0.0.0.0:6044`。浏览器打开 `http://127.0.0.1:6044/`，管理页为 `/admin`，按页面提示完成初始化。可用参数包括 `-h`/`--help`、`-config`、`--reset`、`--reset-access`、`-low-memory`、`-no-low-memory` 与 `-healthcheck`，配置优先级为默认值、JSON、`TINYMR_*` 环境变量，详见 [部署与运维](docs/operations.md)。小内存主机可在首次启动前设置 `TINYMR_LOW_MEMORY=1` 或追加 `-low-memory`。
 
 也可以从源码构建后运行：
 
@@ -74,7 +74,7 @@ docker compose up -d
 
 地址取自 `main` 分支最新一次已推送的提交，本地提交不会生效。
 
-上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。服务端时区在初始化或管理页设置，不通过容器环境变量配置。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 会构建并发布镜像、创建包含各平台预编译二进制 zip 的 Release；手动触发 workflow 只更新镜像。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口与目录权限见部署文档。
+上方命令把 `docker-compose-runner.yml` 下载为 `docker-compose.yml`。默认映射 `6044:6044`，以 UID 与 GID 1000 运行，数据保存在 `./data`；宿主 UID 不同或端口冲突时编辑下载后的文件。服务端时区在初始化或管理页设置，不通过容器环境变量配置。镜像基于 Alpine 3.23，包含 ffmpeg 与 ffprobe，以非 root 用户运行。Docker 镜像提供 linux/amd64 与 linux/arm64；目前只有 linux/amd64 相关部分经过测试，arm64 镜像仅完成构建，未做运行验证。应用在 arm64 上会提示一次。仓库中的 `docker-compose.yml` 用于源码构建；上方下载的运行用 compose 直接从 GHCR 拉取镜像，默认镜像为 `ghcr.nju.edu.cn/csdetr/tinymr:latest`。推送 `v*` tag 会构建并发布双架构镜像、创建包含各平台预编译二进制 zip 的 Release；手动触发 workflow 只更新镜像。构建时基础镜像或 Go 模块代理不可达，可通过环境变量切换，端口与目录权限见部署文档。
 
 ## 文档
 

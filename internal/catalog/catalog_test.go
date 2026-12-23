@@ -328,3 +328,41 @@ func TestDeleteSystemDirRejected(t *testing.T) {
 		t.Fatalf("delete system dir = %v", err)
 	}
 }
+
+func TestAllTracksLiteSkipsSegments(t *testing.T) {
+	ctx := context.Background()
+	cat, _ := newCatalog(t)
+	dir, err := cat.CreateDir(ctx, nil, "lite")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := catalog.Track{
+		ID: "lite-1", DirID: dir.ID, Title: "Song", DurationMS: 8000, Bitrate: 128,
+		SampleRate: 48000, Channels: 2,
+		Segments: []catalog.Segment{
+			{Name: "seg_00000.m4s", DurationMS: 4000},
+			{Name: "seg_00001.m4s", DurationMS: 4000},
+		},
+		SegmentCount: 2, LibraryPath: "lite/lite-1", CreatedAt: 1, UpdatedAt: 1,
+	}
+	if err := cat.CreateTrack(ctx, track); err != nil {
+		t.Fatal(err)
+	}
+	lite, err := cat.AllTracksLite(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lite) != 1 || lite[0].ID != track.ID || lite[0].SegmentCount != 2 {
+		t.Fatalf("lite tracks = %+v", lite)
+	}
+	if len(lite[0].Segments) != 0 {
+		t.Fatalf("lite segments = %+v", lite[0].Segments)
+	}
+	full, err := cat.Track(ctx, track.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(full.Segments) != 2 {
+		t.Fatalf("full segments = %+v", full.Segments)
+	}
+}

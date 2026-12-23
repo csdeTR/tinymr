@@ -2,6 +2,7 @@ package library
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -464,5 +465,121 @@ func TestDeleteSystemDirRejected(t *testing.T) {
 	}
 	if _, _, err := manager.DeleteDir(ctx, dir.ID, "delete", nil); !errors.Is(err, catalog.ErrSystemDir) {
 		t.Fatalf("delete system dir = %v", err)
+	}
+}
+
+func TestRecoverMoveJobRollsBackUncommittedRenames(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "recover1")
+	from := filepath.Join(dataDir, "library", filepath.FromSlash(track.LibraryPath))
+	toRel := "default/moved1"
+	to := filepath.Join(dataDir, "library", filepath.FromSlash(toRel))
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(fsJobPayload{Tracks: []fsJobTrack{{ID: track.ID, From: from, To: to, ToRel: toRel}}})
+	if _, err := manager.store.CreateFSJob(ctx, fsJobMoveTracks, "prepared", string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(from, "index.m3u8")); err != nil {
+		t.Fatalf("uncommitted move was not rolled back: %v", err)
+	}
+	if _, err := os.Stat(to); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("destination still exists: %v", err)
+	}
+	jobs, err := manager.store.ListFSJobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("jobs after recovery = %+v", jobs)
+	}
+}
+
+func TestRecoverMoveJobKeepsCommittedRename(t *testing.T) {
+	ctx := context.Background()
+	manager, cat, dataDir := setupLibrary(t)
+	dir, err := cat.CreateDir(ctx, nil, "default")
+	if err != nil {
+		t.Fatal(err)
+	}
+	track := addTrack(t, cat, dataDir, dir, "recover2")
+	from := filepath.Join(dataDir, "library", filepath.FromSlash(track.LibraryPath))
+	toRel := "default/moved2"
+	to := filepath.Join(dataDir, "library", filepath.FromSlash(toRel))
+	if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(from, to); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := manager.store.DB.ExecContext(ctx, `UPDATE tracks SET library_path = ? WHERE id = ?`, toRel, track.ID); err != nil {
+		t.Fatal(err)
+	}
+	payload, _ := json.Marshal(fsJobPayload{Tracks: []fsJobTrack{{ID: track.ID, From: from, To: to, ToRel: toRel}}})
+	if _, err := manager.store.CreateFSJob(ctx, fsJobMoveTracks, "prepared", string(payload)); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.Recover(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(to, "index.m3u8")); err != nil {
+		t.Fatalf("committed move was lost: %v", err)
+	}
+	jobs, err := manager.store.ListFSJobs(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 0 {
+		t.Fatalf("jobs after recovery = %+v", jobs)
+	}
+}
+
+func TestPendingFileDeletesRespectDataDir(t *testing.T) {
+	ctx := context.Background()
+	manager, _, dataDir := setupLibrary(t)
+	inside := filepath.Join(dataDir, "tmp", "delete-me.txt")
+	if err := os.MkdirAll(filepath.Dir(inside), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(inside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	outside := filepath.Join(t.TempDir(), "keep.txt")
+	if err := os.WriteFile(outside, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.store.QueueFileDelete(ctx, inside); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.store.QueueFileDelete(ctx, outside); err != nil {
+		t.Fatal(err)
+	}
+	if err := manager.processPendingFileDeletes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(inside); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("inside file still exists: %v", err)
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file was removed: %v", err)
+	}
+	pending, err := manager.store.PendingFileDeletes(ctx, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pending) != 1 || pending[0] != outside {
+		t.Fatalf("pending deletes = %v", pending)
 	}
 }

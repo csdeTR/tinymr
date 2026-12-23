@@ -168,6 +168,27 @@ func (c *Catalog) AllTracks(ctx context.Context) ([]Track, error) {
 	return tracks, rows.Err()
 }
 
+func (c *Catalog) AllTracksLite(ctx context.Context) ([]Track, error) {
+	rows, err := c.store.DB.QueryContext(ctx, `SELECT id, dir_id, title, artist, album, duration_ms, bitrate,
+		sample_rate, channels, source_sha256, original_path, original_kept, remote_synced, size_bytes,
+		original_size_bytes, original_storage, original_key, original_name, remote_state, remote_error,
+		'[]' AS segments_json, segment_count, library_path, created_at, updated_at, audio_version
+		FROM tracks ORDER BY created_at`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var tracks []Track
+	for rows.Next() {
+		track, err := scanTrack(rows)
+		if err != nil {
+			return nil, err
+		}
+		tracks = append(tracks, track)
+	}
+	return tracks, rows.Err()
+}
+
 func (c *Catalog) CreateTrack(ctx context.Context, track Track) error {
 	segmentsJSON, err := json.Marshal(track.Segments)
 	if err != nil {
@@ -208,11 +229,36 @@ func (c *Catalog) UpdateTrackMeta(ctx context.Context, id, title, artist, album 
 }
 
 func (c *Catalog) ReplaceTrackAudio(ctx context.Context, track Track) error {
+	return c.replaceTrackAudio(ctx, nil, track)
+}
+
+func (c *Catalog) ReplaceTrackAudioWithDeletes(ctx context.Context, track Track, deletes []string) error {
+	return c.store.WithTx(ctx, func(tx *sql.Tx) error {
+		if err := c.replaceTrackAudio(ctx, tx, track); err != nil {
+			return err
+		}
+		for _, path := range deletes {
+			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO pending_file_deletes (path, created_at) VALUES (?, ?)`,
+				path, time.Now().UnixMilli()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func (c *Catalog) replaceTrackAudio(ctx context.Context, tx *sql.Tx, track Track) error {
 	segmentsJSON, err := json.Marshal(track.Segments)
 	if err != nil {
 		return err
 	}
-	res, err := c.store.DB.ExecContext(ctx, `UPDATE tracks SET
+	exec := func(query string, args ...any) (sql.Result, error) {
+		if tx != nil {
+			return tx.ExecContext(ctx, query, args...)
+		}
+		return c.store.DB.ExecContext(ctx, query, args...)
+	}
+	res, err := exec(`UPDATE tracks SET
 		duration_ms = ?, bitrate = ?, sample_rate = ?, channels = ?,
 		source_sha256 = ?, original_path = ?, original_kept = ?, remote_synced = 0,
 		size_bytes = ?, original_size_bytes = ?, original_storage = ?, original_key = ?, original_name = ?,

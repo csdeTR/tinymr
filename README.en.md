@@ -34,7 +34,7 @@ Download the `tinymr-v<version>-<os>-<arch>.zip` for your platform from [Release
 ./tinymr
 ```
 
-On first start it creates `data/config.json` and the `data/` directory beside the binary, and listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts. Options include `-h`/`--help`, `-config`, `--reset`, `--reset-access`, `-low-memory`, and `-no-low-memory`. Configuration precedence is defaults, JSON, then `TINYMR_*` environment variables; see the deployment document for details (Chinese). On small hosts, set `TINYMR_LOW_MEMORY=1` or add `-low-memory` before the first start.
+On first start it creates `data/config.json` and the `data/` directory beside the binary, and listens on `0.0.0.0:6044` by default. Open `http://127.0.0.1:6044/` in a browser; the admin page is `/admin`. Follow the setup prompts. Options include `-h`/`--help`, `-config`, `--reset`, `--reset-access`, `-low-memory`, `-no-low-memory`, and `-healthcheck`. Configuration precedence is defaults, JSON, then `TINYMR_*` environment variables; see the deployment document for details (Chinese). On small hosts, set `TINYMR_LOW_MEMORY=1` or add `-low-memory` before the first start.
 
 You can also build from source and run it:
 
@@ -57,7 +57,7 @@ docker compose up -d
 
 The address follows the latest pushed commit on `main`; local commits do not appear.
 
-The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag builds and publishes the image and creates a release with prebuilt per-platform binary zip archives; manually running the workflow only updates the image. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
+The command downloads `docker-compose-runner.yml` as `docker-compose.yml`. It maps `6044:6044` by default, runs with UID and GID 1000, and keeps data in `./data`. Edit the downloaded file if the host UID differs or the port is taken. The server timezone is set during setup or on the admin page, not through container environment variables. The image is based on Alpine 3.23, includes ffmpeg and ffprobe, and runs as a non-root user. Docker images are published for linux/amd64 and linux/arm64. Only linux/amd64 has been tested; the arm64 image is built but not runtime-verified. The app shows a one-time notice on arm64. The repository `docker-compose.yml` builds from source; the downloaded runner compose pulls the image from GHCR, with `ghcr.nju.edu.cn/csdetr/tinymr:latest` as the default mirror. Pushing a `v*` tag builds and publishes the multi-architecture image and creates a release with prebuilt per-platform binary zip archives; manually running the workflow only updates the image. If the base images or Go module proxy are unreachable, override them with environment variables. See the deployment document for ports and directory permissions (Chinese).
 
 ## Documentation
 

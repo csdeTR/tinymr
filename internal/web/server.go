@@ -38,6 +38,8 @@ type Options struct {
 	TransferWorkers  int
 	RemoteOptions    remote.Options
 	FreeOSMemory     bool
+	ToolStatus       map[string]any
+	Version          string
 }
 
 type Server struct {
@@ -58,8 +60,13 @@ type Server struct {
 	envLimiter       *auth.Limiter
 	listenLimiter    *auth.Limiter
 	pingLimiter      *auth.Limiter
+	reauthLimiter    *auth.Limiter
 	playback         *playbackHub
 	uploadLocks      sync.Map
+	uploadLocksMu    sync.Mutex
+	uploadSweepMu    sync.Mutex
+	toolStatus       map[string]any
+	version          string
 	handler          http.Handler
 
 	lifecycleMu     sync.Mutex
@@ -123,6 +130,10 @@ func NewWithOptions(cfg config.Config, st *store.Store, opts Options) *Server {
 	})
 	manager := library.New(cfg.DataDir, st, cat)
 	manager.SetTransferQueue(transfers)
+	toolStatus := opts.ToolStatus
+	if toolStatus == nil {
+		toolStatus = map[string]any{}
+	}
 	s := &Server{
 		cfg:              cfg,
 		store:            st,
@@ -141,7 +152,10 @@ func NewWithOptions(cfg config.Config, st *store.Store, opts Options) *Server {
 		envLimiter:       auth.NewLimiter(10, 10),
 		listenLimiter:    auth.NewLimiter(10, 10),
 		pingLimiter:      auth.NewLimiter(600, 200),
+		reauthLimiter:    auth.NewLimiter(5, 5),
 		playback:         newPlaybackHub(),
+		toolStatus:       toolStatus,
+		version:          opts.Version,
 	}
 	s.handler = s.securityHeaders(s.recoverer(s.requestDeadlines(http.HandlerFunc(s.route))))
 	return s
@@ -194,6 +208,11 @@ func (s *Server) Start(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
+	if err := s.library.Recover(serviceCtx); err != nil {
+		cancel()
+		return err
+	}
+	s.library.StartSweeper(serviceCtx)
 	s.startSessionSweeper(serviceCtx)
 	s.startUploadSessionSweeper(serviceCtx)
 	return nil
@@ -225,13 +244,28 @@ func (s *Server) stopServices() bool {
 	cancel := s.serviceCancel
 	s.serviceCancel = nil
 	s.lifecycleMu.Unlock()
-	s.transcode.Stop()
-	s.transfers.Stop()
-	s.engine.Shutdown()
-	s.playback.Close()
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		s.transcode.Stop()
+	}()
+	go func() {
+		defer wg.Done()
+		s.transfers.Stop()
+	}()
+	go func() {
+		defer wg.Done()
+		s.engine.Shutdown()
+	}()
+	go func() {
+		defer wg.Done()
+		s.playback.Close()
+	}()
 	if cancel != nil {
 		cancel()
 	}
+	wg.Wait()
 	return started
 }
 
@@ -262,6 +296,11 @@ func (s *Server) restartServices(ctx context.Context) error {
 	s.lifecycleMu.Lock()
 	s.servicesStarted = true
 	s.lifecycleMu.Unlock()
+	if err := s.library.Recover(serviceCtx); err != nil {
+		cancel()
+		return err
+	}
+	s.library.StartSweeper(serviceCtx)
 	s.startSessionSweeper(serviceCtx)
 	s.startUploadSessionSweeper(serviceCtx)
 	return nil
@@ -361,6 +400,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"app":       "tinymr",
 		"time":      time.Now().UnixMilli(),
 		"lowMemory": s.lowMemory,
+		"tools":     s.toolStatus,
 	})
 }
 

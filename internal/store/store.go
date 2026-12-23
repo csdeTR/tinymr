@@ -36,7 +36,8 @@ func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, er
 
 	u := &url.URL{Scheme: "file", Path: abs}
 	q := u.Query()
-	q.Add("_pragma", "busy_timeout(5000)")
+	q.Add("_txlock", "immediate")
+	q.Add("_pragma", "busy_timeout(10000)")
 	q.Add("_pragma", "journal_mode(WAL)")
 	q.Add("_pragma", "foreign_keys(1)")
 	q.Add("_pragma", "synchronous(NORMAL)")
@@ -81,4 +82,16 @@ func OpenWithOptions(ctx context.Context, path string, opts Options) (*Store, er
 
 func (s *Store) Close() error {
 	return s.DB.Close()
+}
+
+func (s *Store) WithTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := fn(tx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

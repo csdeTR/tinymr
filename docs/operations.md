@@ -15,6 +15,7 @@ Release 提供各平台预编译二进制 zip，解压后把二进制放在单�
 ./tinymr --reset-access
 ./tinymr --reset
 ./tinymr -low-memory
+./tinymr -healthcheck
 ```
 
 | 参数 | 说明 |
@@ -25,6 +26,7 @@ Release 提供各平台预编译二进制 zip，解压后把二进制放在单�
 | `--reset-access` | 服务停止后把管理员重置为 `admin/admin123`，清除收听密码并注销全部管理会话，其他数据保留 |
 | `-low-memory` | 强制低占用模式，覆盖环境变量与内存探测 |
 | `-no-low-memory` | 强制标准模式，覆盖环境变量与内存探测 |
+| `-healthcheck` | 按配置的监听地址访问 `/api/health`，正常时退出 0，供容器健康检查使用 |
 
 未知参数、位置参数或同时传入 `--reset` 与 `--reset-access` 时打印用法并退出 2。两项重置操作仍需通过监听状态检查，服务运行或端口被占用时拒绝执行。`-low-memory` 与 `-no-low-memory` 同时出现、`TINYMR_LOW_MEMORY` 取值非法，或非交互环境内存不足且未显式指定模式时退出 78。不再提供 `start.sh` 与 `config.conf`。
 
@@ -76,7 +78,7 @@ sudo systemctl enable --now tinymr
 
 ### 3.2 Docker
 
-仓库提供 `Dockerfile`、`docker-compose.yml` 与 `docker-compose-runner.yml`，镜像基于 Alpine 3.23，包含 ffmpeg 8、ca-certificates 与 tzdata。`docker-compose.yml` 从源码构建，`docker-compose-runner.yml` 用于服务器直接拉取在线镜像运行，不需要源码与构建环境。镜像默认以 UID 与 GID 均为 10001 的非 root 用户运行；compose 为了绑定 `./data`，默认以宿主 UID 与 GID 1000 运行。
+仓库提供 `Dockerfile`、`docker-compose.yml` 与 `docker-compose-runner.yml`，镜像基于 Alpine 3.23，包含 ffmpeg 8、ca-certificates 与 tzdata。`docker-compose.yml` 从源码构建，`docker-compose-runner.yml` 用于服务器直接拉取在线镜像运行，不需要源码与构建环境。镜像默认以 UID 与 GID 均为 10001 的非 root 用户运行；compose 为了绑定 `./data`，默认以宿主 UID 与 GID 1000 运行。Docker 镜像提供 linux/amd64 与 linux/arm64；目前只有 linux/amd64 相关部分经过测试，arm64 镜像仅完成构建，未做运行验证。应用在 arm64 上会提示一次。
 
 构建并启动：
 
@@ -120,7 +122,7 @@ docker compose up -d --build
 
 构建参数在每次重建时都要提供，避免后续 `up --build` 又回到默认代理。
 
-健康检查访问容器内 `/api/health`，`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，`./data` 会保留；两份 compose 都没有 Docker 卷，`down -v` 也不会删除宿主目录。旧版若使用过命名卷 `tinymr-data`，切换到 `./data` 前先把该卷内容复制到宿主目录；新版 compose 不再读取该卷。
+健康检查调用镜像内的 `tinymr -healthcheck`，按配置监听地址访问 `/api/health`；`docker compose ps` 显示 `healthy` 即表示服务已就绪。停止服务使用 `docker compose down`，`./data` 会保留；两份 compose 都没有 Docker 卷，`down -v` 也不会删除宿主目录。旧版若使用过命名卷 `tinymr-data`，切换到 `./data` 前先把该卷内容复制到宿主目录；新版 compose 不再读取该卷。
 
 两份 compose 都直接绑定 `./data:/data`。首次启动前先执行 `mkdir -p data`，目录属主需要与容器用户一致。两份 compose 都默认使用 UID 与 GID 1000，可用 `TINYMR_UID` 与 `TINYMR_GID` 覆盖：
 
@@ -159,11 +161,11 @@ docker compose -f docker-compose-runner.yml pull
 docker compose -f docker-compose-runner.yml up -d
 ```
 
-GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-<os>-<arch>.zip`，覆盖 Linux、macOS、Windows 的 amd64 与 arm64。每个 zip 内含单个可执行文件（Unix 为 `tinymr`，Windows 为 `tinymr.exe`）与 `LICENSE`，不含源码、测试、迁移、原型、运行时 compose 或文档。下载后解压到单独目录，直接运行二进制即可；容器部署继续使用仓库中的 `docker-compose-runner.yml` 或上方 raw 地址。
+GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-<os>-<arch>.zip`，覆盖 Linux、macOS、Windows 的 amd64 与 arm64。每个 zip 内含单个可执行文件（Unix 为 `tinymr`，Windows 为 `tinymr.exe`）与 `LICENSE`，不含源码、测试、迁移、原型、运行时 compose 或文档。下载后解压到单独目录，直接运行二进制即可；容器部署继续使用仓库中的 `docker-compose-runner.yml` 或上方 raw 地址。Docker 镜像同样发布 linux/amd64 与 linux/arm64，但只有 linux/amd64 相关部分经过测试；arm64 镜像仅完成构建，应用在 arm64 上会提示一次。
 
-进程收到 SIGTERM 后停止接收新请求并关闭后台服务，compose 的停止宽限期为 30 秒。
+进程收到第一个 SIGTERM 后停止接收新请求并并行关闭后台服务，15 秒后强制关闭剩余连接；compose 的停止宽限期为 30 秒，连续第二次信号会立即退出进程。
 
-仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、交叉构建 6 个平台二进制并打成平台 zip（`CGO_ENABLED=0`、`-trimpath -ldflags="-s -w"`），创建或更新 Release 并覆盖同名平台资产；手动触发只更新 `latest`，不创建 Release，也不构建平台包。Release 正文取自附注 tag 的注释，因此发布 tag 时需在注释中写明平台包用途与相对上一版本的变更；轻量 tag 会使 release job 失败。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
+仓库包含 `.github/workflows/docker.yml`。推送 `v*` tag 或手动触发 workflow 时，使用仓库内置 `GITHUB_TOKEN` 构建并推送镜像到 `ghcr.io/<owner>/tinymr`。tag 构建同时更新 `latest`、构建并发布 `linux/amd64` 与 `linux/arm64` 镜像、交叉构建 6 个平台二进制并打成平台 zip（`CGO_ENABLED=0`、`-trimpath -ldflags="-s -w"`），创建或更新 Release 并覆盖同名平台资产；手动触发只更新 `latest`，不创建 Release，也不构建平台包。Release 正文取自附注 tag 的注释，因此发布 tag 时需在注释中写明平台包用途与相对上一版本的变更；轻量 tag 会使 release job 失败。镜像路径会转为小写。GHCR 包默认继承仓库的私有可见性，公开拉取前需要调整包可见性并完成公开审计。
 
 ### 3.3 反向代理
 
@@ -177,7 +179,7 @@ GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-
 
 ### 3.4 低占用模式
 
-低占用模式面向 64MiB 级 LXC、容器或小内存主机，默认关闭，不影响标准模式行为。启用方式按优先级从高到低为：命令行 `-low-memory` 或 `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。内存探测取 cgroup v2 `memory.max`、cgroup v1 `memory.limit_in_bytes` 与 `/proc/meminfo` 的有效值中的最小值；小于 128MiB 且输入为终端时询问是否进入低占用模式，默认 Y；小于 128MiB 且非终端且未显式指定时打印两种指定方式并退出 78。维护命令 `--reset` 与 `--reset-access` 不受该拒绝逻辑影响。
+低占用模式面向 64MiB 级 LXC、容器或小内存主机，默认关闭，不影响标准模式行为。启用方式按优先级从高到低为：命令行 `-low-memory` 或 `-no-low-memory`、环境变量 `TINYMR_LOW_MEMORY`、内存探测。内存探测取当前进程 cgroup 及其父目录、cgroup v2 `memory.max`、cgroup v1 `memory.limit_in_bytes` 与 `/proc/meminfo` 有效值中的最小值；小于 128MiB 且输入为终端时询问是否进入低占用模式，默认 Y；小于 128MiB 且非终端且未显式指定时打印两种指定方式并退出 78。维护命令 `--reset` 与 `--reset-access` 不受该拒绝逻辑影响。
 
 低占用模式下以下六项强制开启并在设置页锁定，数据库中的标准模式偏好不会被覆盖。
 
@@ -194,7 +196,7 @@ GitHub Release 的资产为各平台预编译 zip，文件名为 `tinymr-v<tag>-
 
 标准模式也可以在管理页设置的低占用标签中单独开启六项开关。其中弱密码哈希在下次启动时生效。若检测到现有管理员哈希的内存参数高于当前弱参数，交互式启动会要求选择重设登录信息或关闭弱哈希后继续；非交互启动退出 78，可先执行 `tinymr -reset-access`。低占用模式下若存在超出内存预算的收听密码哈希，会关闭收听密码并提示登录后重新设置。
 
-浏览器上传统一走流式 multipart，不再把整个请求读入内存。小于 8MiB 的文件走单请求；大文件由前端按 4MiB 分片上传，支持乱序、重复分片、断网续传、进程重启后继续与暂停/继续。分片会话默认 30 分钟滑动过期，暂存配额 4GiB，并发会话标准模式 4 个、低占用模式 1 个。接口为 `POST /api/admin/upload/session`、`GET/DELETE /api/admin/upload/session/{id}`、`PUT /api/admin/upload/session/{id}/chunk?index=N` 与 `POST /api/admin/upload/session/{id}/complete`；完成时服务端计算 SHA-256，客户端可在创建会话时提供期望值进行严格比对。
+浏览器上传统一走流式 multipart，不再把整个请求读入内存。小于 8MiB 的文件走单请求；大文件由前端按 4MiB 分片上传，支持乱序、重复分片、断网续传、进程重启后继续与暂停/继续。前端按 1MiB 增量计算 SHA-256，会话指纹由名称、大小、修改时间与 SHA-256 组成，同名不同内容的文件不会复用旧会话；关闭上传窗口视为取消，会中止请求并删除服务端会话与本地续传记录。分片会话默认 30 分钟滑动过期，暂存配额 4GiB，并发会话标准模式 4 个、低占用模式 1 个。接口为 `POST /api/admin/upload/session`、`GET/DELETE /api/admin/upload/session/{id}`、`PUT /api/admin/upload/session/{id}/chunk?index=N` 与 `POST /api/admin/upload/session/{id}/complete`；完成时服务端计算 SHA-256，客户端可在创建会话时提供期望值进行严格比对。
 
 ## 4 维护操作
 
